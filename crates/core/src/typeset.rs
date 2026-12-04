@@ -23,6 +23,8 @@ pub struct PageSpec {
     pub word_spacing: f32,
     /// 正文段落两端对齐；关掉时左对齐。居中的段落不受影响。
     pub justify: bool,
+    /// 每页分几栏。栏宽是正文区宽度减去栏间距再平分，一栏排满接着排下一栏，最后一栏排满才换页。
+    pub columns: usize,
     pub body_font: usize,
     pub heading_font: usize,
 }
@@ -148,6 +150,8 @@ const CAPTION_SIZE: f32 = 0.85;
 /// 图底到图注行框顶的距离（正文 em）。Apple 图书把图片当行内元素排在行框里，
 /// 图下还留着基线到行底的空隙，再加图注的上边距，量自录屏第 6 秒约 14.7pt。
 const CAPTION_GAP: f32 = 0.73;
+/// 两栏之间的空白（正文 em）。
+const COLUMN_GAP: f32 = 2.0;
 
 pub fn layout_chapter(
     blocks: &[Block],
@@ -155,13 +159,19 @@ pub fn layout_chapter(
     shape: &mut dyn FnMut(&str, usize, f32) -> Shaped,
 ) -> Vec<Page> {
     let em = spec.font_size;
-    let width = spec.content.width;
+    let columns = spec.columns.max(1);
+    let column_gap = em * COLUMN_GAP;
+    let width = (spec.content.width - column_gap * (columns - 1) as f32) / columns as f32;
     let mut pager = Pager {
         content: spec.content,
         pages: Vec::new(),
         page: empty_page(0),
         y: 0.0,
         gap: 0.0,
+        column: 0,
+        columns,
+        column_width: width,
+        column_gap,
     };
 
     for block in blocks {
@@ -563,18 +573,29 @@ fn empty_page(offset: usize) -> Page {
     }
 }
 
-/// 往页面上一行行地放内容。`gap` 是待定的块间距，相邻边距取较大的一个；分页之后的页顶不留块间距。
+/// 往页面上一行行地放内容。`gap` 是待定的块间距，相邻边距取较大的一个；分页（或换栏）之后的顶上不留块间距。
 struct Pager {
     content: Rect,
     pages: Vec<Page>,
     page: Page,
     y: f32,
     gap: f32,
+    /// 正在排第几栏。
+    column: usize,
+    columns: usize,
+    column_width: f32,
+    column_gap: f32,
 }
 
 impl Pager {
+    /// 当前这一栏还什么都没放。
     fn is_empty(&self) -> bool {
-        self.page.runs.is_empty() && self.page.images.is_empty() && self.y == 0.0
+        self.y == 0.0
+            && (self.column > 0 || (self.page.runs.is_empty() && self.page.images.is_empty()))
+    }
+
+    fn column_x(&self) -> f32 {
+        self.content.x + self.column as f32 * (self.column_width + self.column_gap)
     }
 
     fn pending_gap(&self) -> f32 {
@@ -589,12 +610,18 @@ impl Pager {
         self.gap = self.gap.max(gap);
     }
 
+    /// 换到下一栏；已经是最后一栏时换页。
     fn break_page(&mut self) {
+        self.y = 0.0;
+        self.gap = 0.0;
+        if self.column + 1 < self.columns {
+            self.column += 1;
+            return;
+        }
+        self.column = 0;
         let end = self.page.end;
         let page = std::mem::replace(&mut self.page, empty_page(end));
         self.pages.push(page);
-        self.y = 0.0;
-        self.gap = 0.0;
     }
 
     fn take_gap(&mut self) {
@@ -614,6 +641,7 @@ impl Pager {
         self.mark(line.start, line.end);
         let top = self.content.y + self.y;
         let baseline = top + line.baseline;
+        let left = self.column_x();
         self.page.lines.push(PageLine {
             start: line.start,
             end: line.end,
@@ -622,12 +650,12 @@ impl Pager {
             baseline,
             ascent: line.ascent,
             descent: line.descent,
-            carets: line.carets.iter().map(|x| self.content.x + x).collect(),
+            carets: line.carets.iter().map(|x| left + x).collect(),
         });
         for glyph in line.glyphs {
             let placed = Glyph {
                 id: glyph.id,
-                x: self.content.x + glyph.x,
+                x: left + glyph.x,
                 y: baseline,
                 offset: glyph.offset,
             };
@@ -713,7 +741,7 @@ impl Pager {
         self.page.images.push(PageImage {
             href: href.to_string(),
             rect: Rect {
-                x: self.content.x + (self.content.width - width) / 2.0,
+                x: self.column_x() + (self.column_width - width) / 2.0,
                 y: self.content.y + self.y,
                 width,
                 height,
@@ -726,7 +754,8 @@ impl Pager {
     }
 
     fn finish(mut self) -> Vec<Page> {
-        if !self.is_empty() || self.pages.is_empty() {
+        let placed = !self.page.runs.is_empty() || !self.page.images.is_empty() || self.y > 0.0;
+        if placed || self.pages.is_empty() {
             self.pages.push(self.page);
         }
         self.pages

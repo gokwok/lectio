@@ -429,7 +429,8 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
 }
 
 /// 在 Customize Theme 里加大行距、字距和页边距、关掉两端对齐：重排后读到的那个字还在当前页上，
-/// 字距真的加在了字与字之间；关掉书库再打开，这个主题的改动还在，Reset Theme 后消失。
+/// 字距真的加在了字与字之间；再改成两栏，字分在左右两栏里，读到的字仍在当前页上。
+/// 关掉书库再打开，这个主题的改动还在，Reset Theme 后消失。
 fn customize_a_theme_and_keep_the_place(text_system: &Arc<TextSystem>) {
     let dir = std::env::temp_dir().join(format!("lectio-customize-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -452,7 +453,7 @@ fn customize_a_theme_and_keep_the_place(text_system: &Arc<TextSystem>) {
         character_spacing: 5.0,
         word_spacing: 0.0,
         margins: 5.0,
-        columns: Columns::Auto,
+        columns: Columns::Two,
         justify: false,
     };
     let library = Library::open(&library_path).unwrap();
@@ -509,6 +510,36 @@ fn customize_a_theme_and_keep_the_place(text_system: &Arc<TextSystem>) {
         assert!((pitch - 20.2 * 1.05).abs() < 0.01, "字距 {pitch}");
     }
 
+    // 两栏：栏宽是正文区减去 2em 栏间距再平分。
+    let two = PageSpec {
+        columns: 2,
+        ..custom
+    };
+    let column = (two.content.width - 2.0 * 20.2) / 2.0;
+    let paired = layout_chapter(&blocks, &two, &mut shape);
+    check_pages(&paired, &two, &text);
+    let page = &paired[page_for(&paired, reading.char_offset)];
+    let glyphs: Vec<f32> = page
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| glyph.x)
+        .collect();
+    let right = two.content.x + column + 2.0 * 20.2;
+    assert!(
+        glyphs
+            .iter()
+            .all(|&x| x < two.content.x + column || x >= right - 0.01)
+    );
+    assert!(glyphs.iter().any(|&x| x >= right - 0.01), "右栏有字");
+    assert!(
+        page.runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .any(|glyph| glyph.offset == reading.char_offset),
+        "两栏时当前页上也要有读到的那个字"
+    );
+
     let library = Library::open(&library_path).unwrap();
     assert_eq!(
         library.theme_customizations().unwrap(),
@@ -535,6 +566,7 @@ fn spec(font_size: f32) -> PageSpec {
         letter_spacing: 0.0,
         word_spacing: 0.0,
         justify: true,
+        columns: 1,
         body_font: 0,
         heading_font: 1,
     }

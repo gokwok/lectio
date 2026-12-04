@@ -128,6 +128,7 @@ struct LayoutKey {
     letter_spacing: f32,
     word_spacing: f32,
     justify: bool,
+    columns: usize,
 }
 
 /// 当前页的水平位移和拖动、回弹状态。`offset` 为负时右边的下一页露出来。
@@ -403,6 +404,11 @@ impl Reader {
             letter_spacing: spacing.map_or(0.0, |custom| custom.character_spacing / 100.0),
             word_spacing: spacing.map_or(0.0, |custom| custom.word_spacing / 100.0),
             justify: custom.justify,
+            // 竖着拿的 iPhone 上 Auto Set 是一栏（清单 I24）。
+            columns: match custom.columns {
+                Columns::Auto | Columns::One => 1,
+                Columns::Two => 2,
+            },
         }
     }
 
@@ -549,6 +555,7 @@ impl Reader {
             letter_spacing: key.letter_spacing,
             word_spacing: key.word_spacing,
             justify: key.justify,
+            columns: key.columns,
             body_font: 0,
             heading_font: 1,
         };
