@@ -9,7 +9,8 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
-use lectio_core::library::{Appearance, PageTurn, ThemeCustomization};
+use lectio_core::library::{Appearance, HighlightStyle, PageTurn, ThemeCustomization};
+use lectio_core::selection::Selection;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
@@ -45,18 +46,20 @@ use objc2_ui_kit::{
     UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
     UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
     UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
-    UITableViewDataSource, UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle,
-    UITapGestureRecognizer, UITextField, UITextInput, UITraitCollection, UITraitEnvironment,
-    UITraitUserInterfaceStyle, UIUserInterfaceStyle, UIView, UIViewAnimationOptions,
-    UIViewAutoresizing, UIViewController, UIVisualEffectView,
+    UITableViewDataSource, UITableViewDelegate, UITableViewRowAnimation, UITableViewScrollPosition,
+    UITableViewStyle, UITapGestureRecognizer, UITextField, UITextInput, UITraitCollection,
+    UITraitEnvironment, UITraitUserInterfaceStyle, UIUserInterfaceStyle, UIView,
+    UIViewAnimationOptions, UIViewAutoresizing, UIViewController, UIVisualEffectView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::reader::{Dimming, Press, Reader};
+use crate::reader::{Dimming, Press, Reader, SelectionAction};
 use crate::theme::Theme;
 
 mod customize;
 pub use customize::{Customize, Preview, close_customize, open_customize, update_customize};
+
+pub mod highlights;
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -72,6 +75,11 @@ pub enum Event {
     SheetDismissed,
     /// 点了目录里的一章或一张书签卡片。
     Jump(Locator),
+    DeleteBookmarks(Vec<Locator>),
+    DeleteHighlights(Vec<Selection>),
+    HighlightStyle(Selection, HighlightStyle),
+    SaveNote(Selection, String),
+    SelectionAction(Selection, SelectionAction),
     FontSmaller,
     FontLarger,
     /// 点了设置面板里的一个主题色块，值是它在主题表里的序号。
@@ -146,6 +154,7 @@ pub struct Contents {
     pub chapters: Vec<Chapter>,
     pub current_chapter: Option<usize>,
     pub bookmarks: Vec<BookmarkCard>,
+    pub highlights: Vec<HighlightCard>,
     pub dark: bool,
 }
 
@@ -201,6 +210,15 @@ pub struct BookmarkCard {
     pub date: String,
     pub page: Option<usize>,
     pub target: Locator,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HighlightCard {
+    pub location: BookmarkCard,
+    pub selection: Selection,
+    pub style: HighlightStyle,
+    pub text: SharedString,
+    pub note: Option<String>,
 }
 
 struct Views {
@@ -1065,6 +1083,7 @@ enum SheetContent {
         table: Retained<UITableView>,
         bar: SearchBar,
     },
+    Note,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1077,6 +1096,8 @@ enum Tab {
 struct ListState {
     contents: RefCell<Contents>,
     tab: Cell<Tab>,
+    multiselect: Weak<UIButton>,
+    delete: Weak<UIButton>,
 }
 
 define_class!(
@@ -1096,17 +1117,13 @@ define_class!(
             let rows = match self.ivars().tab.get() {
                 Tab::Chapters => contents.chapters.len(),
                 Tab::Bookmarks => contents.bookmarks.len(),
-                Tab::Highlights => 0,
+                Tab::Highlights => contents.highlights.len(),
             };
             rows as NSInteger
         }
 
         #[unsafe(method_id(tableView:cellForRowAtIndexPath:))]
-        fn cell(
-            &self,
-            _table: &UITableView,
-            index_path: &NSIndexPath,
-        ) -> Retained<UITableViewCell> {
+        fn cell(&self, table: &UITableView, index_path: &NSIndexPath) -> Retained<UITableViewCell> {
             let mtm = self.mtm();
             let contents = self.ivars().contents.borrow();
             let row = index_path.row() as usize;
@@ -1118,7 +1135,10 @@ define_class!(
                     .bookmarks
                     .get(row)
                     .map(|card| bookmark_cell(card, mtm)),
-                Tab::Highlights => None,
+                Tab::Highlights => contents
+                    .highlights
+                    .get(row)
+                    .map(|card| highlights::highlight_cell(card, table, mtm)),
             };
             cell.unwrap_or_else(|| UITableViewCell::new(mtm))
         }
@@ -1127,8 +1147,27 @@ define_class!(
     unsafe impl UIScrollViewDelegate for ContentsList {}
 
     unsafe impl UITableViewDelegate for ContentsList {
+        #[unsafe(method(tableView:heightForRowAtIndexPath:))]
+        fn height(&self, table: &UITableView, index_path: &NSIndexPath) -> CGFloat {
+            if self.ivars().tab.get() != Tab::Highlights {
+                return table.rowHeight();
+            }
+            self.ivars()
+                .contents
+                .borrow()
+                .highlights
+                .get(index_path.row() as usize)
+                .map_or(CARD + CARD_INSET, |card| {
+                    highlights::highlight_row_height(card, table, self.mtm())
+                })
+        }
+
         #[unsafe(method(tableView:didSelectRowAtIndexPath:))]
         fn select(&self, table: &UITableView, index_path: &NSIndexPath) {
+            if table.isEditing() {
+                update_contents_delete(self, table);
+                return;
+            }
             table.deselectRowAtIndexPath_animated(index_path, true);
             let row = index_path.row() as usize;
             let target = {
@@ -1136,12 +1175,20 @@ define_class!(
                 match self.ivars().tab.get() {
                     Tab::Chapters => contents.chapters.get(row).map(|chapter| chapter.target),
                     Tab::Bookmarks => contents.bookmarks.get(row).map(|card| card.target),
-                    Tab::Highlights => None,
+                    Tab::Highlights => contents
+                        .highlights
+                        .get(row)
+                        .map(|card| card.location.target),
                 }
             };
             if let Some(target) = target {
                 emit(Event::Jump(target));
             }
+        }
+
+        #[unsafe(method(tableView:didDeselectRowAtIndexPath:))]
+        fn deselect(&self, table: &UITableView, _index_path: &NSIndexPath) {
+            update_contents_delete(self, table);
         }
     }
 );
@@ -1211,6 +1258,7 @@ pub fn open_contents(contents: Contents) {
     table.setContentInset(insets);
     table.setVerticalScrollIndicatorInsets(insets);
     table.setEstimatedRowHeight(0.0);
+    table.setAllowsMultipleSelectionDuringEditing(true);
     table.topEdgeEffect().setHidden(true);
     table.setSeparatorInset(UIEdgeInsets {
         top: 0.0,
@@ -1220,9 +1268,13 @@ pub fn open_contents(contents: Contents) {
     });
     let title = contents.title.clone();
     let position = contents.position;
+    let multiselect = UIButton::new(mtm);
+    let delete = UIButton::new(mtm);
     let list = ContentsList::alloc(mtm).set_ivars(ListState {
         contents: RefCell::new(contents),
         tab: Cell::new(Tab::Chapters),
+        multiselect: Weak::new(&multiselect),
+        delete: Weak::new(&delete),
     });
     let list: Retained<ContentsList> = unsafe { msg_send![super(list), init] };
     table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
@@ -1245,6 +1297,46 @@ pub fn open_contents(contents: Contents) {
         CGSize::new(44.0, 44.0),
     ));
     header.addSubview(&close);
+
+    multiselect.setFrame(CGRect::new(
+        CGPoint::new(width - 42.0 - 22.0, SHEET_CLOSE - 22.0),
+        CGSize::new(44.0, 44.0),
+    ));
+    multiselect.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
+    {
+        let (list, table) = (list.clone(), table.clone());
+        multiselect.addAction_forControlEvents(
+            &action(
+                move || set_contents_editing(&list, &table, !table.isEditing()),
+                mtm,
+            ),
+            UIControlEvents::TouchUpInside,
+        );
+    }
+    header.addSubview(&multiselect);
+
+    let trash = symbol("trash", BUTTON_SYMBOL).map(|image| {
+        image.imageWithTintColor_renderingMode(
+            &UIColor::systemRedColor(),
+            UIImageRenderingMode::AlwaysOriginal,
+        )
+    });
+    delete.setConfiguration(Some(&glass_configuration(trash.as_deref(), mtm)));
+    highlights::accessibility_label(&delete, "Delete Selected");
+    delete.setFrame(CGRect::new(
+        CGPoint::new(width - 64.0, view.bounds().size.height - 78.0),
+        CGSize::new(44.0, 44.0),
+    ));
+    delete.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleLeftMargin | UIViewAutoresizing::FlexibleTopMargin,
+    );
+    {
+        let (list, table) = (list.clone(), table.clone());
+        delete.addAction_forControlEvents(
+            &action(move || delete_contents_selection(&list, &table), mtm),
+            UIControlEvents::TouchUpInside,
+        );
+    }
 
     let title = label(
         &title,
@@ -1282,7 +1374,7 @@ pub fn open_contents(contents: Contents) {
             let (list, table) = (list.clone(), table.clone());
             let handler = RcBlock::new(move |_: NonNull<UIAction>| {
                 list.ivars().tab.set(tab);
-                reload(&list, &table, mtm);
+                set_contents_editing(&list, &table, false);
                 scroll_home(&list, &table);
             });
             unsafe {
@@ -1308,8 +1400,9 @@ pub fn open_contents(contents: Contents) {
     segments.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
     header.addSubview(&segments);
     view.addSubview(&header);
+    view.addSubview(&delete);
 
-    reload(&list, &table, mtm);
+    set_contents_editing(&list, &table, false);
     scroll_home(&list, &table);
 
     present(
@@ -1384,10 +1477,15 @@ pub fn update_contents(contents: &Contents) {
     if previous.dark != contents.dark {
         controller.setOverrideUserInterfaceStyle(interface_style(contents.dark));
     }
-    if previous.chapters != contents.chapters
-        || previous.current_chapter != contents.current_chapter
-        || previous.bookmarks != contents.bookmarks
-    {
+    let changed = match list.ivars().tab.get() {
+        Tab::Chapters => {
+            previous.chapters != contents.chapters
+                || previous.current_chapter != contents.current_chapter
+        }
+        Tab::Bookmarks => previous.bookmarks != contents.bookmarks,
+        Tab::Highlights => previous.highlights != contents.highlights,
+    };
+    if changed {
         reload(&list, &table, mtm);
     }
 }
@@ -2869,17 +2967,17 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
     let empty = {
         let contents = list.ivars().contents.borrow();
         match tab {
-            Tab::Chapters => None,
-            Tab::Bookmarks if !contents.bookmarks.is_empty() => None,
-            Tab::Bookmarks => Some((
-                "No Bookmarks",
-                "Tap the bookmark button while reading to mark a page.",
-            )),
-            Tab::Highlights => Some((
-                "No Highlights or Notes",
-                "Touch and hold a word to start a selection, drag to take in a whole passage, \
-                 then choose Highlight or Note. You can add a note to any highlight later.",
-            )),
+            Tab::Bookmarks if contents.bookmarks.is_empty() => {
+                Some(Retained::into_super(empty_state(
+                    "No Bookmarks",
+                    "Tap the bookmark button while reading to mark a page.",
+                    mtm,
+                )))
+            }
+            Tab::Highlights if contents.highlights.is_empty() => {
+                Some(highlights::empty_highlights(table, mtm))
+            }
+            _ => None,
         }
     };
     table.setRowHeight(if tab == Tab::Chapters {
@@ -2892,9 +2990,85 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
     } else {
         UITableViewCellSeparatorStyle::None
     });
-    let empty = empty.map(|(title, detail)| empty_state(title, detail, mtm));
-    table.setBackgroundView(empty.as_deref().map(|view| &**view));
+    table.setEstimatedRowHeight(if tab == Tab::Highlights { 126.0 } else { 0.0 });
+    table.setBackgroundView(empty.as_deref());
+    let selected = table
+        .isEditing()
+        .then(|| table.indexPathsForSelectedRows())
+        .flatten();
     table.reloadData();
+    if let Some(selected) = selected {
+        let rows = table.numberOfRowsInSection(0);
+        for path in selected {
+            if path.row() < rows {
+                table.selectRowAtIndexPath_animated_scrollPosition(
+                    Some(&path),
+                    false,
+                    UITableViewScrollPosition::None,
+                );
+            }
+        }
+    }
+    update_contents_delete(list, table);
+}
+
+fn set_contents_editing(list: &ContentsList, table: &UITableView, editing: bool) {
+    let mtm = list.mtm();
+    if let Some(button) = list.ivars().multiselect.load() {
+        button.setHidden(list.ivars().tab.get() == Tab::Chapters);
+        let icon = if editing { "checkmark" } else { "checklist" };
+        button.setConfiguration(Some(&glass_configuration(
+            symbol(icon, BUTTON_SYMBOL).as_deref(),
+            mtm,
+        )));
+        highlights::accessibility_label(&button, if editing { "Done" } else { "Select Multiple" });
+    }
+    table.setEditing_animated(editing, true);
+    let mut insets = table.contentInset();
+    insets.bottom = if editing {
+        LIST_BOTTOM + 48.0
+    } else {
+        LIST_BOTTOM
+    };
+    table.setContentInset(insets);
+    table.setVerticalScrollIndicatorInsets(insets);
+    reload(list, table, mtm);
+}
+
+fn update_contents_delete(list: &ContentsList, table: &UITableView) {
+    if let Some(delete) = list.ivars().delete.load() {
+        let editing = table.isEditing();
+        delete.setHidden(!editing);
+        delete.setEnabled(
+            editing
+                && table
+                    .indexPathsForSelectedRows()
+                    .is_some_and(|paths| paths.count() > 0),
+        );
+    }
+}
+
+fn delete_contents_selection(list: &ContentsList, table: &UITableView) {
+    let Some(paths) = table.indexPathsForSelectedRows() else {
+        return;
+    };
+    let rows = paths.iter().map(|path| path.row() as usize);
+    let event = {
+        let contents = list.ivars().contents.borrow();
+        match list.ivars().tab.get() {
+            Tab::Bookmarks => Event::DeleteBookmarks(
+                rows.filter_map(|row| contents.bookmarks.get(row).map(|card| card.target))
+                    .collect(),
+            ),
+            Tab::Highlights => Event::DeleteHighlights(
+                rows.filter_map(|row| contents.highlights.get(row).map(|card| card.selection))
+                    .collect(),
+            ),
+            Tab::Chapters => return,
+        }
+    };
+    set_contents_editing(list, table, false);
+    emit(event);
 }
 
 /// 目录让当前章停在第三行，上面露出前两章；书签和高亮从头显示。
@@ -2907,7 +3081,7 @@ fn scroll_home(list: &ContentsList, table: &UITableView) {
                 contents.current_chapter.unwrap_or(0).saturating_sub(2),
             ),
             Tab::Bookmarks => (contents.bookmarks.len(), 0),
-            Tab::Highlights => (0, 0),
+            Tab::Highlights => (contents.highlights.len(), 0),
         }
     };
     let end =
@@ -2985,7 +3159,7 @@ fn bookmark_cell(card: &BookmarkCard, mtm: MainThreadMarker) -> Retained<UITable
         None,
     );
     let background = UIBackgroundConfiguration::clearConfiguration(mtm);
-    background.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
+    background.setBackgroundColor(Some(&UIColor::secondarySystemFillColor()));
     background.setCornerRadius(20.0);
     background.setBackgroundInsets(NSDirectionalEdgeInsets {
         top: 0.0,
@@ -3001,7 +3175,7 @@ fn bookmark_cell(card: &BookmarkCard, mtm: MainThreadMarker) -> Retained<UITable
         &card.page.map(|page| page.to_string()).unwrap_or_default(),
         17.0,
         regular,
-        &UIColor::tertiaryLabelColor(),
+        &UIColor::secondaryLabelColor(),
         mtm,
     );
     page.sizeToFit();
@@ -3022,7 +3196,7 @@ fn bookmark_cell(card: &BookmarkCard, mtm: MainThreadMarker) -> Retained<UITable
         &card.date,
         15.0,
         regular,
-        &UIColor::tertiaryLabelColor(),
+        &UIColor::secondaryLabelColor(),
         mtm,
     );
     date.setFrame(CGRect::new(

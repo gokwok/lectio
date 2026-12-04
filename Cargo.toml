@@ -31,6 +31,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
 gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVSpeechSynthesis"] }
 block2 = "0.6.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPath"] }
@@ -105,7 +106,9 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIPickerView",
     "UIPageViewController",
     "UIPanGestureRecognizer",
+    "UIPasteboard",
     "UIPresentationController",
+    "UIReferenceLibraryViewController",
     "UIResponder",
     "UIScene",
     "UIScreen",
@@ -123,6 +126,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UITextField",
     "UITextInput",
     "UITextInputTraits",
+    "UITextView",
     "UIToolbar",
     "UITrackingLayoutGuide",
     "UITrait",

@@ -25,6 +25,9 @@ use crate::theme::{DARK_THEMES, THEMES, Theme};
 mod chrome;
 #[cfg(target_os = "ios")]
 mod curl;
+mod highlights;
+#[cfg(target_os = "ios")]
+pub use highlights::SelectionAction;
 #[cfg(target_os = "ios")]
 mod probe;
 mod search;
@@ -92,6 +95,19 @@ pub enum Overlay {
     Contents,
     Settings,
     Search,
+    #[cfg(target_os = "ios")]
+    Note,
+}
+
+impl Overlay {
+    fn is_sheet(self) -> bool {
+        match self {
+            Self::Contents | Self::Settings | Self::Search => true,
+            #[cfg(target_os = "ios")]
+            Self::Note => true,
+            Self::None | Self::Chrome => false,
+        }
+    }
 }
 
 /// Line Guide 把其余各行压暗的档位（"…"菜单里的 Background Dimming）。
@@ -249,6 +265,9 @@ pub struct Reader {
     /// 自动亮度开着时，它随环境光变。
     surroundings_dark: bool,
     bookmarks: Vec<Bookmark>,
+    highlights: Vec<highlights::Annotation>,
+    #[cfg(all(target_os = "ios", debug_assertions))]
+    debug_selection: Option<highlights::DebugSelection>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
     font_changed: Option<Instant>,
@@ -288,11 +307,12 @@ impl Reader {
         >,
         cx: &App,
     ) -> Result<Reader> {
-        let epub = Epub::open(path)?;
+        let mut epub = Epub::open(path)?;
         let book_id = book_id(path)?;
         let library = Library::open(library_path)?;
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
         let bookmarks = library.bookmarks(&book_id)?;
+        let highlights = highlights::load_annotations(&library, &book_id, &mut epub, &[])?;
         let settings = library.reader_settings(Self::default_settings())?;
         let theme = THEMES
             .iter()
@@ -336,6 +356,14 @@ impl Reader {
             .map(|&(name, family)| (name.into(), family.into()))
             .collect();
         let now = Instant::now();
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        let debug_selection = highlights::DebugSelection::from_env()
+            .filter(|debug| debug.selection.spine_index() < epub.spine.len());
+        let anchor = saved;
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        let anchor = debug_selection
+            .as_ref()
+            .map_or(anchor, |debug| debug.selection.start_locator());
         Ok(Reader {
             library,
             book_id,
@@ -355,10 +383,10 @@ impl Reader {
             _layout: Task::ready(()),
             // 先停在那一章的第一页，排好后 `accept` 按 `anchor` 找到含它的那一页。
             at: Position {
-                spine: saved.spine_index,
+                spine: anchor.spine_index,
                 page: 0,
             },
-            anchor: saved,
+            anchor,
             turn: Turn {
                 offset: 0.0,
                 velocity: 0.0,
@@ -387,6 +415,9 @@ impl Reader {
             system_dark: false,
             surroundings_dark: false,
             bookmarks,
+            highlights,
+            #[cfg(all(target_os = "ios", debug_assertions))]
+            debug_selection,
             notice: None,
             font_changed: None,
             guide: None,
@@ -842,10 +873,7 @@ impl Reader {
         self.overlay_changed = Instant::now();
         // 菜单收起的空隙里按下、面板出来后才抬起的触摸不再算点按，否则它会把 overlay 改回 None，
         // 面板开着却不再刷新（模拟器上点完 Search Book 立刻点搜索框时遇到过）。
-        if matches!(
-            overlay,
-            Overlay::Contents | Overlay::Settings | Overlay::Search
-        ) {
+        if overlay.is_sheet() {
             self.turn.drag = None;
         }
     }
@@ -1243,10 +1271,7 @@ impl Reader {
             TouchPhase::Started => {
                 // 目录、设置和搜索面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
                 // 这时落下的触摸不能翻书，也不能把 overlay 改回 None、让面板还开着状态却已经关了。
-                if matches!(
-                    self.overlay,
-                    Overlay::Contents | Overlay::Settings | Overlay::Search
-                ) {
+                if self.overlay.is_sheet() {
                     return;
                 }
                 #[cfg(target_os = "ios")]
@@ -1592,6 +1617,7 @@ impl Reader {
                 rect: image.rect,
             });
         }
+        self.paint_highlights(at.spine, page, &text, &mut paint);
         // 搜索命中垫在字底下，像系统的查找高亮。
         if let Some(mark) = mark {
             for rect in page.rects(mark.start.max(page.start), mark.end.min(page.end)) {
@@ -1957,6 +1983,8 @@ impl Render for Reader {
             }
             let bookmark = shown.max(on_page);
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+            #[cfg(debug_assertions)]
+            self.drive_debug_selection(cx);
             self.drive_curl(window, cx);
             if self.overlay == Overlay::Contents {
                 crate::native::update_contents(&self.native_contents());

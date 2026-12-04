@@ -207,6 +207,51 @@ impl Reader {
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
             }
+            Event::DeleteBookmarks(locators) => {
+                match self.library.remove_bookmarks(&self.book_id, &locators) {
+                    Ok(()) => self
+                        .bookmarks
+                        .retain(|item| !locators.contains(&item.locator)),
+                    Err(error) => eprintln!("lectio: 删除书签失败：{error:#}"),
+                }
+            }
+            Event::DeleteHighlights(selections) => {
+                if let Err(error) = self
+                    .library
+                    .remove_highlights(&self.book_id, &selections)
+                    .and_then(|()| self.reload_highlights())
+                {
+                    eprintln!("lectio: 删除高亮失败：{error:#}");
+                }
+            }
+            Event::HighlightStyle(selection, style) => {
+                if let Err(error) = self
+                    .library
+                    .set_highlight_style(&self.book_id, selection, style)
+                    .and_then(|()| self.reload_highlights())
+                {
+                    eprintln!("lectio: 改高亮颜色失败：{error:#}");
+                }
+            }
+            Event::SaveNote(selection, note) => {
+                let note = (!note.trim().is_empty()).then_some(note.as_str());
+                match self
+                    .library
+                    .set_highlight_note(&self.book_id, selection, note)
+                    .and_then(|()| self.reload_highlights())
+                {
+                    Ok(()) => {
+                        crate::native::close_sheet();
+                        self.set_overlay(Overlay::None);
+                    }
+                    Err(error) => eprintln!("lectio: 保存笔记失败：{error:#}"),
+                }
+            }
+            Event::SelectionAction(selection, action) => {
+                if let Err(error) = self.selection_action(action, selection, cx) {
+                    eprintln!("lectio: 选区操作失败：{error:#}");
+                }
+            }
             Event::OpenSearch => {
                 crate::native::open_search(self.native_search());
                 self.set_overlay(Overlay::Search);
@@ -244,7 +289,7 @@ impl Reader {
 
     /// 目录面板要显示的全部内容。
     pub(super) fn native_contents(&self) -> crate::native::Contents {
-        use crate::native::{BookmarkCard, Chapter, Contents};
+        use crate::native::{BookmarkCard, Chapter, Contents, HighlightCard};
         let now = super::unix_now();
         let utc_offset = local_utc_offset(now);
         let chapters = self
@@ -262,23 +307,34 @@ impl Reader {
                 },
             })
             .collect();
+        let location = |target: Locator, created_at| {
+            let title = self
+                .toc
+                .iter()
+                .rfind(|(_, spine)| *spine <= target.spine_index)
+                .map_or_else(|| self.title.clone(), |(title, _)| title.clone());
+            let page = self.page_number(target);
+            BookmarkCard {
+                title,
+                date: bookmark_date(created_at, now, utc_offset),
+                page,
+                target,
+            }
+        };
         let bookmarks = self
             .bookmarks
             .iter()
-            .map(|bookmark| {
-                let target = bookmark.locator;
-                let title = self
-                    .toc
-                    .iter()
-                    .rfind(|(_, spine)| *spine <= target.spine_index)
-                    .map_or_else(|| self.title.clone(), |(title, _)| title.clone());
-                let page = self.page_number(target);
-                BookmarkCard {
-                    title,
-                    date: bookmark_date(bookmark.created_at, now, utc_offset),
-                    page,
-                    target,
-                }
+            .map(|bookmark| location(bookmark.locator, bookmark.created_at))
+            .collect();
+        let highlights = self
+            .highlights
+            .iter()
+            .map(|item| HighlightCard {
+                location: location(item.saved.selection.start_locator(), item.saved.created_at),
+                selection: item.saved.selection,
+                style: item.saved.style,
+                text: item.text.clone(),
+                note: item.saved.note.clone(),
             })
             .collect();
         Contents {
@@ -287,6 +343,7 @@ impl Reader {
             chapters,
             current_chapter: self.current_toc(),
             bookmarks,
+            highlights,
             dark: self.theme().dark,
         }
     }
