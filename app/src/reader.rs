@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -259,6 +259,8 @@ pub struct Reader {
     dimming: Dimming,
     /// 正在进行的长按，从 `Press::Began` 到 `Press::Ended`。
     held: Option<Held>,
+    /// 点按翻页要翻进的相邻一章还在排（刚打开、换字号以后）：先按顺序记着，那章排好再翻（`accept`）。
+    waiting: VecDeque<bool>,
     search: search::Search,
     /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
     mark: Option<(usize, Range<usize>)>,
@@ -390,6 +392,7 @@ impl Reader {
             guide_toggled: (now - FADE, 0),
             dimming: Dimming::High,
             held: None,
+            waiting: VecDeque::new(),
             search: search::Search {
                 query: SharedString::default(),
                 found: Vec::new(),
@@ -495,6 +498,28 @@ impl Reader {
     }
 
     /// 相邻的一页。下一章还没排好时返回 None，翻页就停在这里。
+    /// 从 `at` 往这个方向翻是翻进相邻一章，而那章还没排好。
+    fn unready(&self, at: Position, forward: bool) -> bool {
+        let Some(pages) = self.pages(at.spine) else {
+            return false;
+        };
+        let neighbour = if forward {
+            if at.page + 1 < pages.len() {
+                return false;
+            }
+            at.spine + 1
+        } else {
+            if at.page > 0 {
+                return false;
+            }
+            let Some(spine) = at.spine.checked_sub(1) else {
+                return false;
+            };
+            spine
+        };
+        neighbour < self.chapters.len() && self.pages(neighbour).is_none()
+    }
+
     fn step(&self, at: Position, forward: bool) -> Option<Position> {
         let pages = self.pages(at.spine)?;
         if forward {
@@ -798,6 +823,9 @@ impl Reader {
         if spine == self.anchor.spine_index {
             self.place();
         }
+        for forward in std::mem::take(&mut self.waiting) {
+            self.turn(forward, false);
+        }
         cx.notify();
     }
 
@@ -837,6 +865,15 @@ impl Reader {
         if by_hand && self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
         }
+        #[cfg(target_os = "ios")]
+        if self.page_turn == PageTurn::Curl {
+            self.queue_curl(forward);
+            return;
+        }
+        if !self.waiting.is_empty() || self.unready(self.at, forward) {
+            self.waiting.push_back(forward);
+            return;
+        }
         if self.page_turn == PageTurn::FastFade {
             // 上一次淡变还没走完就又点了：从此刻显示的新页接着淡到再下一页。
             let from = (self.at, self.guide.unwrap_or(self.guide_toggled.1));
@@ -844,11 +881,6 @@ impl Reader {
                 self.turn.faded_from = Some((from.0, from.1, Instant::now()));
                 self.save_progress();
             }
-            return;
-        }
-        #[cfg(target_os = "ios")]
-        if self.page_turn == PageTurn::Curl {
-            self.queue_curl(forward);
             return;
         }
         // 上一次翻页还在走就又点了一下：让它落定，新的一页从屏幕边上进来，每一下都翻一页。

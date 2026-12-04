@@ -177,9 +177,9 @@ impl Reader {
             Event::SystemDark(dark) => self.system_dark = dark,
             // 低于这个亮度算周围暗。自动亮度在室内灯光下通常停在四成以上，关灯后落到两成以下。
             Event::Brightness(brightness) => self.surroundings_dark = brightness < 0.3,
-            // 开启时引导条停在当前页第一行（录屏第 18 秒）。
+            // 开启时引导条停在版心里第一行（录屏第 18 秒）。
             Event::LineGuideOn => {
-                if let Some(start) = self.page(self.at).map(|page| page.start) {
+                if let Some(start) = self.guided_at(usize::MAX).map(|(_, _, line)| line.start) {
                     self.guide = Some(start);
                     self.guide_toggled = (Instant::now(), start);
                     self.notice = Some(("Line Guide: On".into(), Instant::now()));

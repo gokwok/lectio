@@ -200,7 +200,7 @@ impl Reader {
         if !in_place {
             return;
         }
-        // 书的两头那边没有页，这一下就不翻了；手指拖起的卷页正在走，这一下等它落定。
+        // 书的两头那边没有页，这一下就不翻了；相邻一章还在排，或手指拖起的卷页正在走，这一下等着。
         while let Some(&forward) = self.curl.queue.front() {
             match native::curl_turn(forward) {
                 CurlTurn::Started => {
@@ -210,6 +210,7 @@ impl Reader {
                     break;
                 }
                 CurlTurn::Busy => break,
+                CurlTurn::NoPage if self.unready(self.at, forward) => break,
                 CurlTurn::NoPage => {
                     self.curl.queue.pop_front();
                 }
