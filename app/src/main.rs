@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     App, AppContext as _, Context, SharedString, Window, WindowBounds, WindowOptions, div,
@@ -28,7 +28,7 @@ impl Render for Message {
     }
 }
 
-fn open_main_window(book: Option<PathBuf>, cx: &mut App) {
+fn open_main_window(book: Option<PathBuf>, library: &Path, cx: &mut App) {
     // 在 Mac 上调试时按 iPhone 17 Pro Max 的逻辑尺寸开窗；iOS 上窗口总是全屏，这个尺寸不起作用。
     let bounds = WindowBounds::centered(size(px(440.), px(956.)), cx);
     let options = WindowOptions {
@@ -37,7 +37,7 @@ fn open_main_window(book: Option<PathBuf>, cx: &mut App) {
     };
     // 还没有书架和导入，书由环境变量指定；模拟器里用 SIMCTL_CHILD_LECTIO_BOOK 传入（见 app/ios/run-simulator.sh）。
     let reader = match book {
-        Some(path) => Reader::open(&path, cx),
+        Some(path) => Reader::open(&path, library, cx),
         None => Err(anyhow::anyhow!("没有指定要打开的书（LECTIO_BOOK）")),
     };
     let opened = match reader {
@@ -63,12 +63,16 @@ fn main() {
     let book = std::env::var_os("LECTIO_BOOK")
         .map(PathBuf::from)
         .or(bundled_book);
+    // 书库放在 Library/Application Support：iOS 上 HOME 就是 App 的容器，这里不会出现在“文件”App 里被误删；
+    // 在 Mac 上调试时落在用户自己的 ~/Library/Application Support。
+    let library = PathBuf::from(std::env::var_os("HOME").expect("没有 HOME 环境变量"))
+        .join("Library/Application Support/Lectio/library.sqlite");
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx| {
             #[cfg(target_os = "ios")]
             gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-            open_main_window(book, cx);
+            open_main_window(book, &library, cx);
             #[cfg(target_os = "ios")]
             ios::install();
         });

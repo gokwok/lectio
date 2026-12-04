@@ -1,0 +1,164 @@
+use std::fs::File;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
+
+use crate::flow::Locator;
+
+/// 本机书库：一个 SQLite 文件，记着每本书读到哪里和它的书签。
+/// `Locator` 的 (spine_index, char_offset) 原样存盘，所以 `flow` 的字符偏移算法从此是存盘格式。
+pub struct Library {
+    db: Connection,
+}
+
+/// `created_at` 是 Unix 时间（秒）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub locator: Locator,
+    pub created_at: i64,
+}
+
+/// 书的 id 是文件内容的 SHA-256：同一本书换了路径、改了文件名，仍是同一条记录。
+pub fn book_id(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("打不开 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+impl Library {
+    pub fn open(path: &Path) -> Result<Library> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db =
+            Connection::open(path).with_context(|| format!("打不开书库 {}", path.display()))?;
+        // 每次翻页都写一次进度，而写在主线程上：WAL 加 synchronous=NORMAL 时提交不等 fsync，
+        // 只有检查点才落盘；断电最多丢最后几次翻页，库本身不会坏。
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // 按 user_version 依次升级；以后加高亮表就是 `if version < 2`。
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 1 {
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE books (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     spine_index INTEGER NOT NULL,
+                     char_offset INTEGER NOT NULL,
+                     opened_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE bookmarks (
+                     book_id TEXT NOT NULL REFERENCES books(id),
+                     spine_index INTEGER NOT NULL,
+                     char_offset INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (book_id, spine_index, char_offset)
+                 );
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
+        Ok(Library { db })
+    }
+
+    /// 记下这本书在 `now` 打开过，返回上次读到的位置；第一次打开的书从头开始。
+    pub fn open_book(&self, id: &str, title: &str, now: i64) -> Result<Locator> {
+        let locator = self.db.query_row(
+            "INSERT INTO books (id, title, spine_index, char_offset, opened_at)
+             VALUES (?1, ?2, 0, 0, ?3)
+             ON CONFLICT (id) DO UPDATE SET title = excluded.title, opened_at = excluded.opened_at
+             RETURNING spine_index, char_offset",
+            params![id, title, now],
+            |row| {
+                Ok(Locator {
+                    spine_index: row.get(0)?,
+                    char_offset: row.get(1)?,
+                })
+            },
+        )?;
+        Ok(locator)
+    }
+
+    pub fn save_progress(&self, id: &str, locator: Locator) -> Result<()> {
+        self.db.execute(
+            "UPDATE books SET spine_index = ?2, char_offset = ?3 WHERE id = ?1",
+            params![id, locator.spine_index, locator.char_offset],
+        )?;
+        Ok(())
+    }
+
+    /// 按书中顺序排好的书签。
+    pub fn bookmarks(&self, id: &str) -> Result<Vec<Bookmark>> {
+        let mut statement = self.db.prepare(
+            "SELECT spine_index, char_offset, created_at FROM bookmarks
+             WHERE book_id = ?1 ORDER BY spine_index, char_offset",
+        )?;
+        let rows = statement.query_map(params![id], |row| {
+            Ok(Bookmark {
+                locator: Locator {
+                    spine_index: row.get(0)?,
+                    char_offset: row.get(1)?,
+                },
+                created_at: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_bookmark(&self, id: &str, bookmark: Bookmark) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO bookmarks (book_id, spine_index, char_offset, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id,
+                bookmark.locator.spine_index,
+                bookmark.locator.char_offset,
+                bookmark.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_bookmark(&self, id: &str, locator: Locator) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM bookmarks WHERE book_id = ?1 AND spine_index = ?2 AND char_offset = ?3",
+            params![id, locator.spine_index, locator.char_offset],
+        )?;
+        Ok(())
+    }
+}
+
+/// 书签卡片上的日期，照 iOS 英文界面的相对日期：今天、昨天，再早是 "Dec 2, 2026"。
+/// `utc_offset` 是本地时间比 UTC 快的秒数：是不是"今天"按本地日历算。
+pub fn bookmark_date(created_at: i64, now: i64, utc_offset: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local_day = |time: i64| (time + utc_offset).div_euclid(86_400);
+    match local_day(now) - local_day(created_at) {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        _ => {
+            // 从 1970-01-01 起的天数换成公历日期（Howard Hinnant 的 civil_from_days）。
+            let z = local_day(created_at) + 719_468;
+            let era = z.div_euclid(146_097);
+            let day_of_era = z.rem_euclid(146_097);
+            let year_of_era =
+                (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+            let day_of_year =
+                day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+            let shifted_month = (5 * day_of_year + 2) / 153;
+            let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+            let month = if shifted_month < 10 {
+                shifted_month + 3
+            } else {
+                shifted_month - 9
+            };
+            let year = year_of_era + era * 400 + i64::from(month <= 2);
+            format!("{} {day}, {year}", MONTHS[(month - 1) as usize])
+        }
+    }
+}

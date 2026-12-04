@@ -15,6 +15,10 @@ quick-xml = "0.37"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 imagesize = "0.14"
 unicode-linebreak = "0.1.5"
+# bundled：自带 SQLite 源码一起编译，iOS 和 macOS 用同一个版本。fallible_uint：Locator 的 usize 直接读写，越界时报错。
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+sha2 = "0.10.9"
+libc = "0.2.191"
 # gpui-pre 的 iOS 支持依赖内部类名（120Hz、上屏监听），版本必须钉死。
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 # font-kit：macOS 上缺了它就只有空的文字系统，测试里的真实塑形和 Mac 调试窗口都要它。

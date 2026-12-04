@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui::{
@@ -12,6 +12,7 @@ use gpui::{
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
+use lectio_core::library::{Bookmark, Library, book_id};
 use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 use crate::theme::{THEMES, Theme};
@@ -102,6 +103,10 @@ struct ChapterLayout {
 }
 
 pub struct Reader {
+    library: Library,
+    book_id: String,
+    /// 书库里存着的位置，和 `anchor` 不同时才写。
+    saved: Locator,
     title: SharedString,
     /// 目录项的标题和它指向的 spine 项。
     toc: Vec<(SharedString, usize)>,
@@ -127,15 +132,19 @@ pub struct Reader {
     contents_tab: ContentsTab,
     theme: usize,
     font_step: usize,
-    bookmarks: Vec<Locator>,
+    bookmarks: Vec<Bookmark>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
     font_changed: Option<Instant>,
 }
 
 impl Reader {
-    pub fn open(path: &Path, cx: &App) -> Result<Reader> {
+    pub fn open(path: &Path, library_path: &Path, cx: &App) -> Result<Reader> {
         let epub = Epub::open(path)?;
+        let book_id = book_id(path)?;
+        let library = Library::open(library_path)?;
+        let saved = library.open_book(&book_id, &epub.title, unix_now())?;
+        let bookmarks = library.bookmarks(&book_id)?;
         let toc = epub
             .toc
             .iter()
@@ -159,6 +168,9 @@ impl Reader {
             .unwrap_or("PingFang SC");
         let now = Instant::now();
         Ok(Reader {
+            library,
+            book_id,
+            saved,
             title: epub.title.clone().into(),
             chapters: vec![None; epub.spine.len()],
             toc,
@@ -171,11 +183,12 @@ impl Reader {
             generation: 0,
             shown_generation: 0,
             _layout: Task::ready(()),
-            at: Position { spine: 0, page: 0 },
-            anchor: Locator {
-                spine_index: 0,
-                char_offset: 0,
+            // 先停在那一章的第一页，排好后 `accept` 按 `anchor` 找到含它的那一页。
+            at: Position {
+                spine: saved.spine_index,
+                page: 0,
             },
+            anchor: saved,
             turn: Turn {
                 offset: 0.0,
                 velocity: 0.0,
@@ -190,7 +203,7 @@ impl Reader {
             contents_tab: ContentsTab::Chapters,
             theme: DEFAULT_THEME,
             font_step: DEFAULT_FONT_STEP,
-            bookmarks: Vec::new(),
+            bookmarks,
             notice: None,
             font_changed: None,
         })
@@ -271,6 +284,18 @@ impl Reader {
         self.turn.offset = 0.0;
         self.turn.velocity = 0.0;
         self.turn.settling = false;
+        self.save_progress();
+    }
+
+    /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
+    fn save_progress(&mut self) {
+        if self.anchor == self.saved {
+            return;
+        }
+        match self.library.save_progress(&self.book_id, self.anchor) {
+            Ok(()) => self.saved = self.anchor,
+            Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
+        }
     }
 
     /// 当前页所在的目录项：spine 不超过当前页的最后一项。
@@ -555,6 +580,7 @@ impl Reader {
             self.turn.offset = 0.0;
             self.turn.velocity = 0.0;
             self.turn.settling = false;
+            self.save_progress();
             return self.turn.drag.is_some();
         }
         self.turn.offset = state.position;
@@ -567,18 +593,36 @@ impl Reader {
             return;
         };
         let (start, end, spine) = (page.start, page.end.max(page.start + 1), self.at.spine);
-        let before = self.bookmarks.len();
-        self.bookmarks
-            .retain(|b| !(b.spine_index == spine && (start..end).contains(&b.char_offset)));
-        let message = if self.bookmarks.len() < before {
-            "Bookmark: Removed"
-        } else {
-            self.bookmarks.push(Locator {
-                spine_index: spine,
-                char_offset: start,
-            });
-            self.bookmarks.sort();
+        let on_page = |bookmark: &Bookmark| {
+            bookmark.locator.spine_index == spine
+                && (start..end).contains(&bookmark.locator.char_offset)
+        };
+        let removed: Vec<Bookmark> = self.bookmarks.iter().copied().filter(on_page).collect();
+        self.bookmarks.retain(|bookmark| !on_page(bookmark));
+        for bookmark in &removed {
+            if let Err(error) = self
+                .library
+                .remove_bookmark(&self.book_id, bookmark.locator)
+            {
+                eprintln!("lectio: 书签没有删掉：{error:#}");
+            }
+        }
+        let message = if removed.is_empty() {
+            let bookmark = Bookmark {
+                locator: Locator {
+                    spine_index: spine,
+                    char_offset: start,
+                },
+                created_at: unix_now(),
+            };
+            if let Err(error) = self.library.add_bookmark(&self.book_id, bookmark) {
+                eprintln!("lectio: 书签没有存上：{error:#}");
+            }
+            self.bookmarks.push(bookmark);
+            self.bookmarks.sort_by_key(|bookmark| bookmark.locator);
             "Bookmark: Added"
+        } else {
+            "Bookmark: Removed"
         };
         self.notice = Some((message.into(), Instant::now()));
     }
@@ -588,9 +632,10 @@ impl Reader {
             return false;
         };
         let end = page.end.max(page.start + 1);
-        self.bookmarks
-            .iter()
-            .any(|b| b.spine_index == self.at.spine && (page.start..end).contains(&b.char_offset))
+        self.bookmarks.iter().any(|b| {
+            b.locator.spine_index == self.at.spine
+                && (page.start..end).contains(&b.locator.char_offset)
+        })
     }
 
     fn page_view(
@@ -810,6 +855,12 @@ fn centered_line(center_y: f32, size: f32) -> gpui::Div {
         .items_center()
         .justify_center()
         .text_size(px(size))
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 fn page_for(pages: &[Page], offset: usize) -> usize {

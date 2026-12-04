@@ -2,6 +2,7 @@ use gpui::{
     AnyElement, BoxShadow, Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb,
 };
 use lectio_core::flow::Locator;
+use lectio_core::library::bookmark_date;
 
 use super::chrome::{chrome_icon, glass_button, icon};
 use super::{ContentsTab, Overlay, Position, Reader};
@@ -240,6 +241,8 @@ impl Reader {
                 sheet_height,
             );
         }
+        let now = super::unix_now();
+        let utc_offset = local_utc_offset(now);
         div()
             .id("bookmarks")
             .overflow_y_scroll()
@@ -252,7 +255,8 @@ impl Reader {
             .flex_col()
             .gap(px(8.0))
             .children(self.bookmarks.iter().enumerate().map(|(index, bookmark)| {
-                let bookmark = *bookmark;
+                let date = bookmark_date(bookmark.created_at, now, utc_offset);
+                let bookmark = bookmark.locator;
                 let title = self
                     .toc
                     .iter()
@@ -294,7 +298,7 @@ impl Reader {
                             .text_size(px(15.0))
                             .line_height(px(24.0))
                             .text_color(rgb(TERTIARY))
-                            .child("Today"),
+                            .child(date),
                     )
             }))
             .into_any_element()
@@ -334,6 +338,17 @@ fn empty_state(
                 .child(detail),
         )
         .into_any_element()
+}
+
+/// 本地时间比 UTC 快的秒数。标准库没有时区，直接问 C 库；Apple 平台的 localtime_r 线程安全。
+fn local_utc_offset(now: i64) -> i64 {
+    let time: libc::time_t = now;
+    // SAFETY: localtime_r 只写入传进去的 tm；全零的 tm 是合法的初值。
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut local) }.is_null() {
+        return 0;
+    }
+    local.tm_gmtoff
 }
 
 /// 汉字和西文数字之间加四分之一空格，对应 iOS 标签里“第 4 章”那样的自动间距。

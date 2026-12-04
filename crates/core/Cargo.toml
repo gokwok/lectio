@@ -8,6 +8,8 @@ publish.workspace = true
 anyhow.workspace = true
 imagesize.workspace = true
 quick-xml.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
 unicode-linebreak.workspace = true
 zip.workspace = true
 

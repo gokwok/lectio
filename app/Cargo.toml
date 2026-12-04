@@ -9,6 +9,7 @@ lectio_core.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+libc.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_ios.workspace = true

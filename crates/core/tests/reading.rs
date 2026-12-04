@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
 use lectio_core::epub::Epub;
-use lectio_core::flow::{Block, BlockKind, load_chapter};
+use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
+use lectio_core::library::{Bookmark, Library, book_id, bookmark_date};
 use lectio_core::typeset::{Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 // 塑形要用真的 CoreText。macOS 的平台对象只能在主线程创建，所以这个测试不用 libtest 的线程池（harness = false）。
@@ -13,6 +14,7 @@ fn main() {
     ));
     open_book_paginate_and_jump(&text_system);
     paginate_whole_book_like_apple_books(&text_system);
+    reopen_where_the_reader_left_off(&text_system);
     eprintln!("reading: ok");
 }
 
@@ -105,6 +107,98 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
         "章首页码和 Apple 图书不同：{mismatches:?}"
     );
     assert_eq!(next_page - 1, 702, "全书页数");
+}
+
+/// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着。
+fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
+    let path = local_fixture("mowang-vol1.epub");
+    let id = book_id(&path).unwrap();
+    let dir = std::env::temp_dir().join(format!("lectio-reading-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let library_path = dir.join("library.sqlite");
+    // 2026-12-04 21:00 北京时间（13:00 UTC）。
+    let now = 1_796_389_200;
+    let beijing = 8 * 3600;
+    // 字符偏移从此是存盘格式，所以位置写成数字、断言它指向的文字：
+    // 改了 flow 的偏移算法，旧书库里的位置会指错地方，这里就会失败。
+    let saved = Locator {
+        spine_index: 2,
+        char_offset: 2239,
+    };
+    let chapter_start = Locator {
+        spine_index: 2,
+        char_offset: 0,
+    };
+    let chapter_eight = Locator {
+        spine_index: 9,
+        char_offset: 0,
+    };
+
+    let library = Library::open(&library_path).unwrap();
+    let first_open = library
+        .open_book(&id, "魔王奶爸 第一卷", now - 3 * 86_400)
+        .unwrap();
+    let cover = Locator {
+        spine_index: 0,
+        char_offset: 0,
+    };
+    assert_eq!(first_open, cover, "第一次打开从封面开始");
+    library.save_progress(&id, saved).unwrap();
+    let bookmarks = [
+        // 12-03 23:30 UTC 是北京时间 12-04 07:30：按本地日历是今天。
+        (saved, 1_796_340_600),
+        (chapter_start, now - 86_400),
+        (chapter_eight, 1_796_205_600),
+    ];
+    for (locator, created_at) in bookmarks {
+        library
+            .add_bookmark(
+                &id,
+                Bookmark {
+                    locator,
+                    created_at,
+                },
+            )
+            .unwrap();
+    }
+    drop(library);
+
+    let library = Library::open(&library_path).unwrap();
+    let restored = library.open_book(&id, "魔王奶爸 第一卷", now).unwrap();
+    let mut book = Epub::open(&path).unwrap();
+    let blocks = load_chapter(&mut book, restored.spine_index).unwrap();
+    let text = chapter_text(&blocks);
+    let at_restored: String = text[restored.char_offset..].iter().take(9).collect();
+    assert_eq!(at_restored, "随手掏出怀中的小刀");
+    let mut shape = shaper(text_system, calm_fonts());
+    let pages = layout_chapter(&blocks, &spec(20.2), &mut shape);
+    let page = &pages[page_for(&pages, restored.char_offset)];
+    assert!(
+        page.runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .any(|glyph| glyph.offset == restored.char_offset),
+        "重新打开后停的那一页上要有读到的那个字"
+    );
+
+    let cards: Vec<(Locator, String)> = library
+        .bookmarks(&id)
+        .unwrap()
+        .iter()
+        .map(|b| (b.locator, bookmark_date(b.created_at, now, beijing)))
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            (chapter_start, "Yesterday".to_string()),
+            (saved, "Today".to_string()),
+            (chapter_eight, "Dec 2, 2026".to_string()),
+        ]
+    );
+    library.remove_bookmark(&id, chapter_start).unwrap();
+    assert_eq!(library.bookmarks(&id).unwrap().len(), 2);
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// App 的版心：440×956pt 的 Pro Max 屏幕去掉页边（见 app/src/reader.rs）。
