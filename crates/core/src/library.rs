@@ -31,6 +31,31 @@ pub struct Book {
     /// 读到全书的几分之几，0 到 1。
     pub progress: f64,
     pub finished_at: Option<i64>,
+    pub hidden_from_continue: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadingGoalSettings {
+    pub daily_minutes: u16,
+    pub yearly_books: u16,
+    pub coaching_dismissed: bool,
+    pub coaching_hour: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReadingDay {
+    pub start: i64,
+    pub end: i64,
+    pub weekday: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingGoals {
+    pub settings: ReadingGoalSettings,
+    pub week_seconds: [i64; 7],
+    pub weekday: usize,
+    pub streak: usize,
+    pub record: usize,
 }
 
 /// 书库"…"菜单里的 Sort by…（新录屏第 21.5 秒）。
@@ -417,6 +442,23 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 4 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN display_title TEXT;
+                 ALTER TABLE books ADD COLUMN hidden_from_continue INTEGER NOT NULL DEFAULT 0;
+                 CREATE TABLE reading_goals (
+                     id INTEGER PRIMARY KEY CHECK (id = 0),
+                     daily_minutes INTEGER NOT NULL CHECK (daily_minutes BETWEEN 1 AND 1440),
+                     yearly_books INTEGER NOT NULL CHECK (yearly_books BETWEEN 1 AND 365),
+                     coaching_dismissed INTEGER NOT NULL CHECK (coaching_dismissed IN (0, 1)),
+                     coaching_hour INTEGER CHECK (coaching_hour BETWEEN 0 AND 23)
+                 );
+                 INSERT INTO reading_goals VALUES (0, 5, 3, 0, NULL);
+                 PRAGMA user_version = 4;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -498,9 +540,9 @@ impl Library {
     pub fn books(&self, sort: Sort, collection: Option<i64>) -> Result<Vec<Book>> {
         let order = match sort {
             Sort::Recent => "COALESCE(books.last_opened_at, books.added_at) DESC",
-            Sort::Title => "books.title COLLATE NOCASE, books.author COLLATE NOCASE",
+            Sort::Title => "title COLLATE NOCASE, books.author COLLATE NOCASE",
             Sort::Author => {
-                "books.author IS NULL, books.author COLLATE NOCASE, books.title COLLATE NOCASE"
+                "books.author IS NULL, books.author COLLATE NOCASE, title COLLATE NOCASE"
             }
             Sort::Manual => "books.manual_order",
         };
@@ -516,7 +558,8 @@ impl Library {
             }
         };
         let sql = format!(
-            "SELECT id, file, title, author, cover, added_at, last_opened_at, progress, finished_at
+            "SELECT id, file, COALESCE(display_title, books.title) AS title, author, cover,
+                    added_at, last_opened_at, progress, finished_at, hidden_from_continue
              FROM books WHERE file IS NOT NULL {filter} ORDER BY {order}, books.id"
         );
         let mut statement = self.db.prepare(&sql)?;
@@ -533,6 +576,7 @@ impl Library {
                 last_opened_at: row.get(6)?,
                 progress: row.get(7)?,
                 finished_at: row.get(8)?,
+                hidden_from_continue: row.get(9)?,
             })
         };
         let rows = if filter.contains("?1") {
@@ -675,6 +719,130 @@ impl Library {
         Ok(())
     }
 
+    pub fn rename_book(&self, id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            bail!("A book title cannot be empty");
+        }
+        self.db.execute(
+            "UPDATE books SET display_title = ?2 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn hide_from_continue(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE books SET hidden_from_continue = 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_reading(&self, id: &str, started_at: i64, ended_at: i64) -> Result<()> {
+        if ended_at > started_at {
+            self.db.execute(
+                "INSERT INTO reading_sessions (book_id, started_at, ended_at) VALUES (?1, ?2, ?3)",
+                params![id, started_at, ended_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn save_reading_goals(&self, settings: ReadingGoalSettings) -> Result<()> {
+        self.db.execute(
+            "UPDATE reading_goals SET daily_minutes = ?1, yearly_books = ?2,
+                                      coaching_dismissed = ?3, coaching_hour = ?4
+             WHERE id = 0",
+            params![
+                settings.daily_minutes,
+                settings.yearly_books,
+                settings.coaching_dismissed,
+                settings.coaching_hour
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reading_goals(
+        &self,
+        now: i64,
+        local_day: impl Fn(i64) -> ReadingDay,
+    ) -> Result<ReadingGoals> {
+        let settings = self.db.query_row(
+            "SELECT daily_minutes, yearly_books, coaching_dismissed, coaching_hour
+             FROM reading_goals WHERE id = 0",
+            [],
+            |row| {
+                Ok(ReadingGoalSettings {
+                    daily_minutes: row.get(0)?,
+                    yearly_books: row.get(1)?,
+                    coaching_dismissed: row.get(2)?,
+                    coaching_hour: row.get(3)?,
+                })
+            },
+        )?;
+        let today = local_day(now);
+        let yesterday = local_day(today.start - 1);
+        let target = i64::from(settings.daily_minutes) * 60;
+        let mut totals = std::collections::BTreeMap::<i64, (ReadingDay, i64)>::new();
+        let mut sessions = self.db.prepare(
+            "SELECT started_at, ended_at FROM reading_sessions
+             WHERE started_at < ?1 AND ended_at > started_at ORDER BY started_at, ended_at",
+        )?;
+        let mut rows = sessions.query([now])?;
+        let mut counted_until = i64::MIN;
+        while let Some(row) = rows.next()? {
+            let mut start = row.get::<_, i64>(0)?.max(counted_until);
+            let end = row.get::<_, i64>(1)?.min(now);
+            while start < end {
+                let day = local_day(start);
+                let next = end.min(day.end);
+                totals.entry(day.start).or_insert((day, 0)).1 += next - start;
+                start = next;
+            }
+            counted_until = counted_until.max(end);
+        }
+        let mut week_start = today.start;
+        for _ in 0..today.weekday {
+            week_start = local_day(week_start - 1).start;
+        }
+        let mut week_seconds = [0; 7];
+        let mut streak = 0;
+        let mut record = 0;
+        let mut next_day = i64::MIN;
+        for (day, seconds) in totals.into_values() {
+            if day.start >= week_start {
+                week_seconds[day.weekday] = seconds;
+            }
+            if seconds >= target {
+                streak = if day.start == next_day { streak + 1 } else { 1 };
+                record = record.max(streak);
+                next_day = day.end;
+            }
+        }
+        if next_day < yesterday.end {
+            streak = 0;
+        }
+        Ok(ReadingGoals {
+            settings,
+            week_seconds,
+            weekday: today.weekday,
+            streak,
+            record,
+        })
+    }
+
+    pub fn books_read_this_year(&self, year_start: i64, now: i64) -> Result<Vec<Book>> {
+        let mut books = self.books(Sort::Recent, None)?;
+        books.retain(|book| {
+            book.finished_at
+                .is_some_and(|date| (year_start..=now).contains(&date))
+        });
+        books.sort_by_key(|book| std::cmp::Reverse(book.finished_at));
+        Ok(books)
+    }
+
     /// 把书从书库删掉：记录、书签、分类成员、文件和封面一起删。先删记录再删文件，
     /// 删到一半中断时留下的只是没人指着的文件，同一本书再导入时照常复用。
     pub fn remove_books(&self, books: &[String]) -> Result<()> {
@@ -760,7 +928,8 @@ impl Library {
                                 spine_index, char_offset, progress, finished_at, manual_order)
              VALUES (?1, NULL, ?2, NULL, NULL, ?3, ?3, 0, 0, 0, NULL,
                      (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books))
-             ON CONFLICT (id) DO UPDATE SET last_opened_at = excluded.last_opened_at
+             ON CONFLICT (id) DO UPDATE SET last_opened_at = excluded.last_opened_at,
+                                           hidden_from_continue = 0
              RETURNING spine_index, char_offset",
             params![id, title, now],
             |row| {
