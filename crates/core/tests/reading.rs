@@ -367,9 +367,13 @@ fn spec(font_size: f32) -> PageSpec {
     }
 }
 
+/// Calm 主题的正文和标题字体（app/src/theme.rs）。
 fn calm_fonts() -> [Font; 2] {
     [
-        font("PingFang SC"),
+        Font {
+            weight: FontWeight::LIGHT,
+            ..font("PingFang SC")
+        },
         Font {
             weight: FontWeight::SEMIBOLD,
             ..font("PingFang SC")

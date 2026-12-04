@@ -1175,7 +1175,7 @@ fn tile_configuration(
         );
     }
     configuration.setAttributedTitle(Some(&glyphs));
-    let name_weight = if theme.weight == FontWeight::NORMAL {
+    let name_weight = if theme.weight.0 <= FontWeight::NORMAL.0 {
         unsafe { UIFontWeightMedium }
     } else {
         ui_weight(theme.heading_weight)

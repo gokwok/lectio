@@ -95,7 +95,8 @@ pub const THEMES: [Theme; 6] = [
         text: 0x544D3E,
         muted: 0xA9A699,
         serif: false,
-        weight: FontWeight::NORMAL,
+        // 录屏第 8 秒的正文竖笔平均 3.4px（3x），苹方 Regular 4.8px、Light 3.5px。
+        weight: FontWeight::LIGHT,
         heading_weight: FontWeight::SEMIBOLD,
         dark: false,
     },
