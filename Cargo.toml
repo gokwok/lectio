@@ -25,6 +25,36 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
 gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-core-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSIndexPath", "NSLocale", "NSObject", "NSString"] }
+# 版本和 gpui-pre-ios 用的一致；它从 iOS 26 SDK 生成，玻璃按钮、浮动 sheet 都有类型化的绑定。
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "UIAction",
+    "UIActivity",
+    "UIActivityViewController",
+    "UIButton",
+    "UIButtonConfiguration",
+    "UIColor",
+    "UIContextMenuConfiguration",
+    "UIControl",
+    "UIFeedbackGenerator",
+    "UIImage",
+    "UIImageConfiguration",
+    "UIImageSymbolConfiguration",
+    "UIImpactFeedbackGenerator",
+    "UIInterface",
+    "UIMenu",
+    "UIMenuElement",
+    "UIResponder",
+    "UITraitCollection",
+    "UIView",
+    "UIViewController",
+    "UIWindow",
+] }
 raw-window-handle = "0.6.2"
 
 [workspace.lints.rust]

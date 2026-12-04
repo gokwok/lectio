@@ -49,12 +49,11 @@ const NOTICE: Duration = Duration::from_millis(1600);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
 
-/// 页面上面盖着什么。界面栏和菜单可以同时在，所以 Menu 隐含 Chrome。
+/// 页面上面盖着什么。“…”菜单开着时还是 Chrome：菜单是 UIKit 的，开合由它自己管。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Overlay {
     None,
     Chrome,
-    Menu,
     Contents,
     Settings,
 }
@@ -458,7 +457,7 @@ impl Reader {
         } else {
             -self.page_width
         };
-        if matches!(self.overlay, Overlay::Chrome | Overlay::Menu) {
+        if self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
         }
     }
@@ -791,8 +790,7 @@ impl Render for Reader {
             window.request_animation_frame();
         }
 
-        let chrome = self.presence(now, FADE, |o| matches!(o, Overlay::Chrome | Overlay::Menu));
-        let menu = self.presence(now, FADE, |o| o == Overlay::Menu);
+        let chrome = self.presence(now, FADE, |o| o == Overlay::Chrome);
         let contents = self.presence(now, SHEET, |o| o == Overlay::Contents);
         let settings = self.presence(now, SHEET, |o| o == Overlay::Settings);
 
@@ -807,6 +805,11 @@ impl Render for Reader {
                     gpui_ios::StatusBarContentStyle::Dark
                 },
             );
+            // 录屏第 52、72 秒：设置面板开着时右上角的书签还在。
+            let bookmark = self.presence(now, FADE, |o| {
+                matches!(o, Overlay::Chrome | Overlay::Settings)
+            });
+            crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
         }
 
         // 整设备像素对齐：页面停在小数位置时，所有字形都会按新的亚像素位置重新光栅化。
@@ -837,10 +840,7 @@ impl Render for Reader {
             )
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
-                root.child(self.render_chrome(chrome, now, width, height, cx))
-            })
-            .when(menu > 0.0, |root| {
-                root.child(self.render_menu(menu, width, height, cx))
+                root.child(self.render_chrome(chrome, now, height))
             })
             .when(contents > 0.0, |root| {
                 root.child(self.render_contents(contents, width, height, cx))

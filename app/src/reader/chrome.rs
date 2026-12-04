@@ -1,31 +1,33 @@
 use std::time::Instant;
 
 use gpui::{
-    BoxShadow, Context, Div, FontWeight, IntoElement, Rgba, SharedString, Stateful, div,
-    prelude::*, px, rgb, rgba, svg,
+    BoxShadow, Div, FontWeight, IntoElement, Rgba, SharedString, Stateful, div, prelude::*, px,
+    rgb, rgba, svg,
 };
 
-use super::{FADE, HEADER_Y, NOTICE, Overlay, Reader, centered_line};
+use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
+#[cfg(target_os = "ios")]
 const BUTTON: f32 = 44.0;
+#[cfg(target_os = "ios")]
 const BUTTON_CENTER_X: f32 = 42.0;
+#[cfg(target_os = "ios")]
 const MORE_BUTTON: f32 = 48.0;
+#[cfg(target_os = "ios")]
 const MORE_CENTER: (f32, f32) = (387.5, 903.5);
 const PROGRESS_X: (f32, f32) = (122.4, 317.0);
 const PROGRESS_Y: f32 = 896.5;
 const POSITION_Y: f32 = 916.0;
-const BOOKMARK_RED: u32 = 0xF2483B;
 
 impl Reader {
+    /// 界面栏里 GPUI 画的部分：顶上的状态文字，底下的进度条和页码。按钮是原生的（`native_chrome`）。
     pub(super) fn render_chrome(
         &self,
         presence: f32,
         now: Instant,
-        width: f32,
         height: f32,
-        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme();
         let left = self
@@ -61,12 +63,6 @@ impl Reader {
             .inset_0()
             .opacity(presence)
             .child(
-                glass_button("close", BUTTON, theme.dark)
-                    .left(px(BUTTON_CENTER_X - BUTTON / 2.0))
-                    .top(px(HEADER_Y - BUTTON / 2.0))
-                    .child(icon("close", 20.0, chrome_icon(theme.dark))),
-            )
-            .child(
                 centered_line(HEADER_Y, 15.0)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted())
@@ -80,7 +76,6 @@ impl Reader {
                     .opacity(notice_opacity)
                     .child(notice),
             )
-            .child(self.bookmark_button(width, cx))
             .child(
                 div()
                     .absolute()
@@ -104,145 +99,49 @@ impl Reader {
                     .text_color(theme.muted())
                     .child(label)
             }))
-            .child(
-                glass_button("more", MORE_BUTTON, theme.dark)
-                    .left(px(width - 440.0 + MORE_CENTER.0 - MORE_BUTTON / 2.0))
-                    .top(px(bottom + MORE_CENTER.1 - MORE_BUTTON / 2.0))
-                    .on_click(cx.listener(|reader, _, _, cx| {
-                        let next = if reader.overlay == Overlay::Menu {
-                            Overlay::Chrome
-                        } else {
-                            Overlay::Menu
-                        };
-                        reader.set_overlay(next);
-                        cx.notify();
-                    }))
-                    .child(icon("ellipsis", 22.0, chrome_icon(theme.dark))),
-            )
-    }
-
-    /// “…”菜单：从“…”按钮的位置长出来，右下角与按钮对齐（量自录屏第 16、24 秒）。
-    /// 上面一排 Line Guide / Share 第一阶段不做。
-    pub(super) fn render_menu(
-        &self,
-        presence: f32,
-        width: f32,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = self.theme();
-        let (label, faint) = if theme.dark {
-            (rgb(0xF2F2F7), rgba(0xF2F2F74D))
-        } else {
-            (rgb(0x1C1C1E), rgba(0x1C1C1E4D))
-        };
-        let row = |id: &'static str| {
-            div()
-                .id(id)
-                .h(px(44.0))
-                .px(px(22.0))
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .text_size(px(17.0))
-        };
-        let right = 440.0 - 412.0;
-        let bottom = 35.0;
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                div()
-                    .id("menu-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_click(cx.listener(|reader, _, _, cx| {
-                        reader.set_overlay(Overlay::Chrome);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("menu")
-                    .absolute()
-                    .left(px(width - right - 245.0))
-                    .top(px(height - bottom - 156.0 + 12.0 * (1.0 - presence)))
-                    .w(px(245.0))
-                    .py(px(12.0))
-                    .rounded(px(30.0))
-                    .bg(if theme.dark {
-                        rgba(0x2C2C2EF5)
-                    } else {
-                        rgba(0xFAFAFAF7)
-                    })
-                    .shadow(vec![BoxShadow {
-                        color: gpui::hsla(0.0, 0.0, 0.0, 0.18),
-                        offset: gpui::point(px(0.0), px(8.0)),
-                        blur_radius: px(30.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }])
-                    .occlude()
-                    .opacity(presence)
-                    .text_color(label)
-                    .child(
-                        row("menu-contents")
-                            .on_click(cx.listener(|reader, _, _, cx| {
-                                reader.open_contents();
-                                cx.notify();
-                            }))
-                            .child(icon("contents", 22.0, label))
-                            .child("Contents"),
-                    )
-                    .child(
-                        row("menu-search")
-                            .text_color(faint)
-                            .child(icon("search", 22.0, faint))
-                            .child("Search Book"),
-                    )
-                    .child(
-                        row("menu-settings")
-                            .on_click(cx.listener(|reader, _, _, cx| {
-                                reader.set_overlay(Overlay::Settings);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_center()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(div().text_size(px(12.0)).child("A"))
-                                    .child(div().text_size(px(16.0)).child("A")),
-                            )
-                            .child("Themes & Settings"),
-                    ),
-            )
     }
 }
 
+#[cfg(target_os = "ios")]
 impl Reader {
-    /// 书签按钮：界面栏和设置面板打开时都在右上角。
-    pub(super) fn bookmark_button(&self, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let dark = self.theme().dark;
-        glass_button("bookmark", BUTTON, dark)
-            .left(px(width - BUTTON_CENTER_X - BUTTON / 2.0))
-            .top(px(HEADER_Y - BUTTON / 2.0))
-            .on_click(cx.listener(|reader, _, window, cx| {
-                reader.toggle_bookmark();
-                #[cfg(target_os = "ios")]
-                crate::ios::light_impact(window);
-                #[cfg(not(target_os = "ios"))]
-                let _ = window;
-                cx.notify();
-            }))
-            .child(if self.is_bookmarked() {
-                icon("bookmark.fill", 24.0, rgb(BOOKMARK_RED))
-            } else {
-                icon("bookmark", 24.0, chrome_icon(dark))
-            })
+    pub fn on_native(&mut self, event: crate::native::Event, cx: &mut gpui::Context<Self>) {
+        use crate::native::Event;
+        match event {
+            Event::ToggleBookmark => self.toggle_bookmark(),
+            Event::Share => crate::native::share(&self.title),
+            Event::OpenContents => self.open_contents(),
+            Event::OpenSettings => self.set_overlay(super::Overlay::Settings),
+        }
+        cx.notify();
+    }
+
+    /// 原生玻璃按钮的位置和样子。`controls` 是 ✕ 和“…”的显现程度，`bookmark` 是书签的。
+    pub(super) fn native_chrome(
+        &self,
+        controls: f32,
+        bookmark: f32,
+        width: f32,
+        height: f32,
+    ) -> crate::native::Chrome {
+        let circle = |center_x: f32, center_y: f32, diameter: f32| {
+            gpui::bounds(
+                gpui::point(px(center_x - diameter / 2.0), px(center_y - diameter / 2.0)),
+                gpui::size(px(diameter), px(diameter)),
+            )
+        };
+        crate::native::Chrome {
+            close: circle(BUTTON_CENTER_X, HEADER_Y, BUTTON),
+            bookmark: circle(width - BUTTON_CENTER_X, HEADER_Y, BUTTON),
+            more: circle(
+                width - 440.0 + MORE_CENTER.0,
+                height - 956.0 + MORE_CENTER.1,
+                MORE_BUTTON,
+            ),
+            opacity: controls,
+            bookmark_opacity: bookmark,
+            bookmarked: self.is_bookmarked(),
+            dark: self.theme().dark,
+        }
     }
 }
 

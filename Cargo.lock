@@ -2540,12 +2540,16 @@ name = "lectio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "gpui-pre",
  "gpui-pre-ios",
  "gpui-pre-platform",
  "lectio_core",
  "libc",
  "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-ui-kit",
  "raw-window-handle",
 ]
 

@@ -99,7 +99,6 @@ impl Reader {
                         cx.notify();
                     })),
             )
-            .child(self.bookmark_button(width, cx).opacity(presence))
             .child(
                 div()
                     .id("settings")

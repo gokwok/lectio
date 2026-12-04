@@ -8,6 +8,11 @@ use gpui::{
 mod icons;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(target_os = "ios")]
+mod native;
+// 阅读界面的按钮、菜单、面板都是 UIKit 视图（native.rs），Mac 上的调试窗口里没有它们，
+// 只有它们才调用的方法在 Mac 上没人用。真正的死代码检查看 iOS 目标的 clippy。
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod reader;
 mod theme;
 
@@ -50,8 +55,11 @@ fn open_main_window(
             .open_window(options, |_, cx| {
                 cx.new(|cx| {
                     #[cfg(target_os = "ios")]
-                    if let Some(log) = probe_log {
-                        Reader::start_probe(log, cx);
+                    {
+                        native::listen(cx);
+                        if let Some(log) = probe_log {
+                            Reader::start_probe(log, cx);
+                        }
                     }
                     #[cfg(not(target_os = "ios"))]
                     let _ = (probe_log, cx);
