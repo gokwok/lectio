@@ -31,7 +31,7 @@ use objc2_ui_kit::{
 
 use crate::native::{action, label, symbol};
 use crate::shell::{Shelf, ShellEvent};
-use crate::tabs::{emit, pick_books, show_collections, top_controller};
+use crate::tabs::{emit, open_book_from_cover, pick_books, show_collections, top_controller};
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
 // 右列 x 232–408，封面框高是宽的 1.5 倍，封面保持原比例、底对齐；封面下面一行（中心约在封面底下 20pt）
@@ -250,6 +250,18 @@ impl LibraryList {
         self.source.ivars().chrome.collections.clone()
     }
 
+    pub fn cover(&self, book: &str) -> Option<Retained<UIView>> {
+        self.grid.layoutIfNeeded();
+        let index = self
+            .source
+            .with_books(|books| books.iter().position(|item| item.id == book))?;
+        let index = NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0);
+        self.grid
+            .cellForItemAtIndexPath(&index)?
+            .contentView()
+            .viewWithTag(COVER)
+    }
+
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
     /// 多选态下已经不在这一页的书从选中里去掉。
     pub fn show(&self, shelf: Rc<Shelf>) {
@@ -315,6 +327,7 @@ impl LibraryList {
 
 const CELL: &str = "book";
 const REORDER_HANDLE: NSInteger = 1;
+const COVER: NSInteger = 2;
 
 define_class!(
     /// 书目的数据源和代理。UIKit 随时会来要格子，所以它留着正显示的那份 `Shelf`。
@@ -421,7 +434,13 @@ define_class!(
                 None => false,
             };
             if !toggled {
-                emit(ShellEvent::OpenBook(id));
+                if let Some(cover) = view.cellForItemAtIndexPath(index_path)
+                    .and_then(|cell| cell.contentView().viewWithTag(COVER))
+                {
+                    open_book_from_cover(&id, &cover);
+                } else {
+                    emit(ShellEvent::OpenBook(id));
+                }
                 return;
             }
             view.reloadItemsAtIndexPaths(&NSArray::from_slice(&[index_path]));
@@ -1358,6 +1377,7 @@ pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> R
             view
         }
     };
+    view.setTag(COVER);
     let layer = view.layer();
     layer.setCornerRadius(COVER_RADIUS);
     layer.setShadowOpacity(0.18);

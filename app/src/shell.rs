@@ -185,6 +185,10 @@ impl Shell {
             }
             ShellEvent::OpenBook(id) => {
                 self.open_book(&id, cx);
+                #[cfg(target_os = "ios")]
+                if self.reader.is_none() {
+                    crate::tabs::cancel_cover_open();
+                }
                 Ok(())
             }
             ShellEvent::Import(paths) => {
@@ -566,7 +570,14 @@ fn local_reading_day(time: i64) -> ReadingDay {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
-        crate::tabs::sync(window, self.reader.is_some(), &self.shelf);
+        crate::tabs::sync(
+            window,
+            self.state
+                .open_book
+                .as_deref()
+                .filter(|_| self.reader.is_some()),
+            &self.shelf,
+        );
         if let Some((reader, _)) = &self.reader {
             return div().size_full().child(reader.clone());
         }

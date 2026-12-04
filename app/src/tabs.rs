@@ -14,21 +14,24 @@ use gpui::{AsyncApp, Context, WeakEntity, Window};
 use lectio_core::library::{Collection, Tab};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSString, NSURL,
 };
 use objc2_ui_kit::{
-    NSFontAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, UIAlertAction,
-    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIApplication,
-    UIApplicationDidBecomeActiveNotification, UIApplicationSignificantTimeChangeNotification,
-    UIApplicationState, UIApplicationWillResignActiveNotification, UIColor,
-    UIContentUnavailableConfiguration, UIContentUnavailableView, UIDocumentPickerDelegate,
-    UIDocumentPickerViewController, UIFontWeightBold, UIModalPresentationStyle,
-    UIModalTransitionStyle, UINavigationController, UINavigationControllerDelegate,
-    UINavigationItemLargeTitleDisplayMode, UITabBarController, UITabBarControllerDelegate,
-    UITabBarItem, UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewController,
-    UIViewControllerTransition, UIZoomTransitionSourceViewProviderContext,
+    NSFontAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIApplication, UIApplicationDidBecomeActiveNotification,
+    UIApplicationSignificantTimeChangeNotification, UIApplicationState,
+    UIApplicationWillResignActiveNotification, UIColor, UIContentUnavailableConfiguration,
+    UIContentUnavailableView, UIDocumentPickerDelegate, UIDocumentPickerViewController,
+    UIFontWeightBold, UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView,
+    UIModalPresentationStyle, UIModalTransitionStyle, UINavigationController,
+    UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode, UITabBarController,
+    UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAnimationOptions, UIViewAutoresizing,
+    UIViewController, UIViewControllerTransition, UIWindow,
+    UIZoomTransitionSourceViewProviderContext,
 };
 use objc2_uniform_type_identifiers::UTType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -75,6 +78,13 @@ struct Views {
     page: Option<LibraryList>,
     presented: bool,
     shelf: Rc<Shelf>,
+    cover: Option<CoverOrigin>,
+}
+
+struct CoverOrigin {
+    book: String,
+    frame: CGRect,
+    snapshot: Option<Retained<UIView>>,
 }
 
 thread_local! {
@@ -161,8 +171,39 @@ pub(crate) fn redownload(edition: lectio_core::library::StoreEdition) {
     }
 }
 
+pub(crate) fn open_book_from_cover(book: &str, cover: &UIView) {
+    let origin = if UIAccessibilityIsReduceMotionEnabled() {
+        None
+    } else {
+        cover.window().and_then(|window| {
+            let frame = visible_cover_frame(cover, &window)?;
+            let snapshot = cover.snapshotViewAfterScreenUpdates(false)?;
+            snapshot.setFrame(frame);
+            Some(CoverOrigin {
+                book: book.to_owned(),
+                frame,
+                snapshot: Some(snapshot),
+            })
+        })
+    };
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut() {
+            views.cover = origin;
+        }
+    });
+    emit(ShellEvent::OpenBook(book.to_owned()));
+}
+
+pub(crate) fn cancel_cover_open() {
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut() {
+            views.cover = None;
+        }
+    });
+}
+
 /// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
-pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
+pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -187,7 +228,7 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         let changed = !Rc::ptr_eq(&views.shelf, shelf);
         views.shelf = shelf.clone();
         let presented = views.presented;
-        views.presented = !reading;
+        views.presented = reading.is_none();
         Some((views.root.clone(), views.tabs.clone(), presented, changed))
     }) else {
         return;
@@ -212,35 +253,171 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
     match (reading, presented) {
         // 动画的模态退场在整段过渡里吞掉触摸，书已经露出来了第一下点按却没反应。
         // 改成立刻退场，再让一张不接触摸的快照淡出。
-        (true, true) => {
-            let snapshot = tabs
-                .view()
-                .and_then(|view| view.snapshotViewAfterScreenUpdates(false));
+        (Some(book), true) => {
+            let snapshot = top_controller().and_then(|controller| {
+                let view = controller.view()?;
+                let snapshot = view.snapshotViewAfterScreenUpdates(false)?;
+                snapshot.setFrame(view.convertRect_toView(
+                    view.bounds(),
+                    view.window().as_deref().map(|window| &**window),
+                ));
+                Some(snapshot)
+            });
+            let cover = VIEWS.with(|views| {
+                let mut views = views.borrow_mut();
+                let views = views.as_mut()?;
+                let mut origin = views.cover.take().filter(|origin| origin.book == book)?;
+                let snapshot = origin.snapshot.take();
+                views.cover = Some(origin);
+                snapshot
+            });
             root.dismissViewControllerAnimated_completion(false, None);
-            let Some(snapshot) = snapshot else {
-                return;
-            };
             let Some(window) = root.view().and_then(|view| view.window()) else {
                 return;
             };
+            let zoom = cover.map(|cover| {
+                let screen = window.bounds();
+                let size = cover.bounds().size;
+                let scale = (screen.size.width / size.width)
+                    .min((screen.size.height - window.safeAreaInsets().top) / size.height);
+                let size = CGSize::new(size.width * scale, size.height * scale);
+                let center = screen.mid();
+                let destination = CGRect::new(
+                    CGPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
+                    size,
+                );
+                (cover, destination)
+            });
+            animate_cover(&window, snapshot, zoom);
+        }
+        (None, false) => {
+            let origin = VIEWS
+                .with(|views| views.borrow_mut().as_mut()?.cover.take())
+                .filter(|_| !UIAccessibilityIsReduceMotionEnabled());
+            let window = root.view().and_then(|view| view.window());
+            let Some((origin, window)) = origin.zip(window) else {
+                root.presentViewController_animated_completion(&tabs, built, None);
+                return;
+            };
+            let frame = window.bounds();
+            let renderer =
+                UIGraphicsImageRenderer::initWithSize(UIGraphicsImageRenderer::alloc(), frame.size);
+            let surface = window.clone();
+            let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+                surface.drawViewHierarchyInRect_afterScreenUpdates(frame, false);
+            });
+            let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+            let snapshot = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+            snapshot.setFrame(frame);
             snapshot.setUserInteractionEnabled(false);
             window.addSubview(&snapshot);
-            let fading = snapshot.clone();
-            let fade = RcBlock::new(move || fading.setAlpha(0.0));
-            let remove = RcBlock::new(move |_: Bool| snapshot.removeFromSuperview());
-            UIView::animateWithDuration_delay_options_animations_completion(
-                0.35,
-                0.0,
-                UIViewAnimationOptions::CurveEaseInOut,
-                &fade,
-                Some(&remove),
-                mtm,
-            );
+            let tab = shelf.tab;
+            let shown = RcBlock::new(move || {
+                window.layoutIfNeeded();
+                let destination = VIEWS.with(|views| {
+                    let views = views.borrow();
+                    let views = views.as_ref()?;
+                    match tab {
+                        Tab::Home => views
+                            .home
+                            .cover_views(&origin.book)
+                            .iter()
+                            .filter_map(|cover| visible_cover_frame(cover, &window))
+                            .min_by(|a, b| {
+                                let previous = origin.frame.mid();
+                                let distance = |frame: &CGRect| {
+                                    let center = frame.mid();
+                                    (center.x - previous.x).hypot(center.y - previous.y)
+                                };
+                                distance(a).total_cmp(&distance(b))
+                            }),
+                        Tab::Library => views
+                            .page
+                            .as_ref()
+                            .unwrap_or(&views.library)
+                            .cover(&origin.book)
+                            .and_then(|cover| visible_cover_frame(&cover, &window)),
+                        _ => None,
+                    }
+                });
+                if let Some(destination) = destination {
+                    animate_cover(
+                        &window,
+                        None,
+                        Some((Retained::into_super(snapshot.clone()), destination)),
+                    );
+                } else {
+                    animate_cover(&window, Some(Retained::into_super(snapshot.clone())), None);
+                }
+            });
+            root.presentViewController_animated_completion(&tabs, false, Some(&shown));
         }
-        // 启动时直接盖上，不要过渡：否则先露出一帧空白的 GPUI 视图。
-        (false, false) => root.presentViewController_animated_completion(&tabs, built, None),
         _ => {}
     }
+}
+
+fn visible_cover_frame(cover: &UIView, window: &UIWindow) -> Option<CGRect> {
+    let frame = cover.convertRect_toView(cover.bounds(), Some(window));
+    if frame.is_empty() {
+        return None;
+    }
+    let mut surface = cover.superview();
+    while let Some(view) = surface {
+        let bounds = view.convertRect_toView(view.bounds(), Some(window));
+        if view.isHidden()
+            || (view.clipsToBounds() || std::ptr::eq(&*view, &**window))
+                && (frame.max().x <= bounds.min().x
+                    || frame.min().x >= bounds.max().x
+                    || frame.max().y <= bounds.min().y
+                    || frame.min().y >= bounds.max().y)
+        {
+            return None;
+        }
+        surface = view.superview();
+    }
+    cover.window().map(|_| frame)
+}
+
+fn animate_cover(
+    window: &UIWindow,
+    backdrop: Option<Retained<UIView>>,
+    zoom: Option<(Retained<UIView>, CGRect)>,
+) {
+    if backdrop.is_none() && zoom.is_none() {
+        return;
+    }
+    let mtm = window.mtm();
+    let overlay = UIView::initWithFrame(UIView::alloc(mtm), window.bounds());
+    overlay.setUserInteractionEnabled(false);
+    if let Some(backdrop) = &backdrop {
+        overlay.addSubview(backdrop);
+    }
+    if let Some((moving, _)) = &zoom {
+        overlay.addSubview(moving);
+    }
+    window.addSubview(&overlay);
+    let transition = RcBlock::new(move || {
+        if let Some(backdrop) = &backdrop {
+            backdrop.setAlpha(0.0);
+        }
+        if let Some((moving, destination)) = &zoom {
+            moving.setFrame(*destination);
+            moving.setAlpha(0.0);
+        }
+    });
+    let finish = RcBlock::new(move |_: Bool| overlay.removeFromSuperview());
+    UIView::animateWithDuration_delay_options_animations_completion(
+        if UIAccessibilityIsReduceMotionEnabled() {
+            0.15
+        } else {
+            0.35
+        },
+        0.0,
+        UIViewAnimationOptions::CurveEaseInOut | UIViewAnimationOptions::AllowUserInteraction,
+        &transition,
+        Some(&finish),
+        mtm,
+    );
 }
 
 fn root_controller(window: &Window) -> Option<Retained<UIViewController>> {
@@ -351,6 +528,7 @@ fn build(
         page: None,
         presented: false,
         shelf: shelf.clone(),
+        cover: None,
     }
 }
 
