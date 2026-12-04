@@ -31,6 +31,7 @@ pub enum BlockKind {
         width: u32,
         height: u32,
         caption: Option<String>,
+        caption_centered: bool,
     },
 }
 
@@ -97,7 +98,10 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                     "p" | "li" | "blockquote" => {
                         let in_figure = figure_depth.is_some_and(|depth| stack.len() >= depth);
                         building = Some(if in_figure {
-                            Building::Caption(String::new())
+                            Building::Caption {
+                                text: String::new(),
+                                centered: is_centered,
+                            }
                         } else {
                             Building::Paragraph {
                                 text: String::new(),
@@ -133,6 +137,7 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                                 width: size.width as u32,
                                 height: size.height as u32,
                                 caption: None,
+                                caption_centered: false,
                             });
                             figure_depth = Some(stack.len());
                         }
@@ -208,12 +213,17 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                     ("p" | "li" | "blockquote", Some(Building::Paragraph { text, centered })) => {
                         push_paragraph(&mut kinds, text, centered);
                     }
-                    ("p" | "li" | "blockquote", Some(Building::Caption(text))) => {
+                    ("p" | "li" | "blockquote", Some(Building::Caption { text, centered })) => {
                         let text = text.trim().to_string();
-                        if let Some(BlockKind::Image { caption, .. }) = kinds.last_mut()
+                        if let Some(BlockKind::Image {
+                            caption,
+                            caption_centered,
+                            ..
+                        }) = kinds.last_mut()
                             && !text.is_empty()
                         {
                             *caption = Some(text);
+                            *caption_centered = centered;
                         }
                     }
                     (_, unfinished) => building = unfinished,
@@ -246,7 +256,10 @@ enum Building {
         text: String,
         centered: bool,
     },
-    Caption(String),
+    Caption {
+        text: String,
+        centered: bool,
+    },
 }
 
 impl Building {
@@ -254,7 +267,7 @@ impl Building {
         match self {
             Building::Heading { title, .. } => title,
             Building::Paragraph { text, .. } => text,
-            Building::Caption(text) => text,
+            Building::Caption { text, .. } => text,
         }
     }
 }

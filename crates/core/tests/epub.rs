@@ -67,7 +67,7 @@ fn open_book_and_read_first_chapter() {
         blocks[2][..4],
         [
             "heading 1 centered 第1章|冰寒的序曲",
-            "image OEBPS/images/illu01.jpg 832x1216 雪夜小巷",
+            "image OEBPS/images/illu01.jpg 832x1216 left 雪夜小巷",
             "paragraph justified 黑暗的城市，肮脏的城市。",
             "paragraph justified 塞纳格，这样一座小小的边境都市，却仿佛正是这个世界的缩写。享有金钱者，掌握权势者，全都拥有那些华丽的住宅，环绕的侍从，可口的食物，以及到了晚上可以享受的温暖床铺。而如果没有金钱与权势，那么，你就是一条狗，一只虫。有时候，你甚至连虫和狗都不如，就和垃圾没什么分别。而这样的人，基本上就只能被那些高高在上的富人贬斥为穷人，或者——",
         ]
@@ -97,12 +97,14 @@ fn describe(block: &Block) -> String {
             width,
             height,
             caption,
-        } => format!(
-            "image {href} {width}x{height}{}",
-            caption
-                .as_deref()
-                .map(|c| format!(" {c}"))
-                .unwrap_or_default()
-        ),
+            caption_centered,
+        } => {
+            let caption = match caption {
+                Some(caption) if *caption_centered => format!(" centered {caption}"),
+                Some(caption) => format!(" left {caption}"),
+                None => String::new(),
+            };
+            format!("image {href} {width}x{height}{caption}")
+        }
     }
 }

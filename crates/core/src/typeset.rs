@@ -12,6 +12,7 @@ pub struct Rect {
 
 /// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数。
 /// 字体 id 是 app 的句柄，排版时原样交回 `shape`。
+#[derive(Clone, Copy, Debug)]
 pub struct PageSpec {
     pub content: Rect,
     pub font_size: f32,
@@ -80,7 +81,9 @@ const HEADING_NUMBER_GAP: f32 = 0.3;
 const HEADING_SPACE_AFTER: f32 = 1.0;
 const FIGURE_MARGIN: f32 = 1.2;
 const CAPTION_SIZE: f32 = 0.85;
-const CAPTION_GAP: f32 = 0.4;
+/// 图底到图注行框顶的距离（正文 em）。Apple 图书把图片当行内元素排在行框里，
+/// 图下还留着基线到行底的空隙，再加图注的上边距，量自录屏第 6 秒约 14.7pt。
+const CAPTION_GAP: f32 = 0.73;
 
 pub fn layout_chapter(
     blocks: &[Block],
@@ -175,21 +178,26 @@ pub fn layout_chapter(
                 width: pixel_width,
                 height: pixel_height,
                 caption,
+                caption_centered,
             } => {
                 let mut caption_lines = Vec::new();
                 if let Some(caption) = caption {
-                    let size = em * CAPTION_SIZE;
+                    // 行高继承正文的行框高度，不随图注字号缩小（与录屏一致）。
                     let style = TextStyle {
                         font: spec.body_font,
-                        size,
-                        line_height: size * spec.line_height,
+                        size: em * CAPTION_SIZE,
+                        line_height: em * spec.line_height,
                         ink: Ink::Muted,
-                        align: Align::Center,
+                        align: if *caption_centered {
+                            Align::Center
+                        } else {
+                            Align::Start
+                        },
                         indent: false,
                     };
                     caption_lines = set_text(caption, block.offset + 1, &style, width, shape);
                     if let Some(first) = caption_lines.first_mut() {
-                        first.space_before = size * CAPTION_GAP;
+                        first.space_before = em * CAPTION_GAP;
                     }
                 }
                 let caption_height: f32 = caption_lines.iter().map(Line::total_height).sum();
