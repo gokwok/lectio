@@ -26,10 +26,12 @@ impl Theme {
         rgb(self.muted)
     }
 
-    /// 章节编号。录屏第 4 秒的编号落在正文色到底色之间约 27% 处（页眉约 54%）。
-    pub fn secondary(&self) -> Rgba {
+    /// 出版方 CSS 的灰字落在正文色到底色之间：录屏里 #444 约在 17% 处（扉页副标题，第 2.6 秒），
+    /// #555 约 27%（章节编号，第 4 秒），#666 约 37%（扉页作者和简介），每 0x11 深浅差 10%。
+    pub fn grey(&self, level: u8) -> Rgba {
+        let share = ((f32::from(level) - 39.0) / 170.0).clamp(0.0, 1.0);
         let (text, background) = (self.text(), self.background());
-        let toward = |from: f32, to: f32| from + (to - from) * 0.27;
+        let toward = |from: f32, to: f32| from + (to - from) * share;
         Rgba {
             r: toward(text.r, background.r),
             g: toward(text.g, background.g),

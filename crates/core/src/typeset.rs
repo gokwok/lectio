@@ -60,10 +60,11 @@ pub struct Glyph {
     pub offset: usize,
 }
 
+/// `Grey` 是出版方 CSS 的灰字（`color: #555` 记作 0x55），由主题换算成正文色和底色之间的颜色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Text,
-    Secondary,
+    Grey(u8),
     Muted,
 }
 
@@ -102,13 +103,20 @@ pub fn layout_chapter(
     };
 
     for block in blocks {
+        let container_margin = block
+            .container_margin_top
+            .map_or(0.0, |share| share * width);
         match &block.kind {
-            BlockKind::Paragraph { text, centered } => {
+            BlockKind::Paragraph {
+                text,
+                centered,
+                grey,
+            } => {
                 let style = TextStyle {
                     font: spec.body_font,
                     size: em,
                     line_height: em * spec.line_height,
-                    ink: Ink::Text,
+                    ink: grey.map_or(Ink::Text, Ink::Grey),
                     align: if *centered {
                         Align::Center
                     } else {
@@ -118,6 +126,7 @@ pub fn layout_chapter(
                 };
                 let lines = set_text(text, block.offset, &style, width, shape);
                 pager.add_gap(em * spec.paragraph_spacing);
+                pager.add_gap(container_margin);
                 pager.place_paragraph(lines);
             }
             BlockKind::Heading {
@@ -125,38 +134,49 @@ pub fn layout_chapter(
                 number,
                 title,
                 centered,
+                bold,
+                grey,
             } => {
                 let align = if *centered {
                     Align::Center
                 } else {
                     Align::Start
                 };
+                let font = if *bold {
+                    spec.heading_font
+                } else {
+                    spec.body_font
+                };
                 let mut lines = Vec::new();
                 let mut offset = block.offset;
                 if let Some(number) = number {
-                    // 编号在 h1 里，继承粗体；CSS 给它 #555，比页眉页码深得多。
+                    // 编号在 h1 里，继承标题的字重。颜色是 `h1.ct .num` 的 #555，写在这里：
+                    // flow 不读行内元素的样式。
                     let style = TextStyle {
-                        font: spec.heading_font,
+                        font,
                         size: em,
                         line_height: em * spec.line_height,
-                        ink: Ink::Secondary,
+                        ink: Ink::Grey(0x55),
                         align,
                         indent: false,
                     };
                     lines.extend(set_text(number, offset, &style, width, shape));
                     offset += number.chars().count();
                 }
-                let scale = match (number, level) {
-                    (Some(_), _) => 1.25,
-                    (None, 1) => 2.0,
-                    (None, 2) => 1.1,
-                    (None, _) => 1.0,
+                // 边距是正文 em 的倍数。章标题（带编号）的边距对着 Apple 图书量（t004），
+                // 比 h1.ct 的 CSS 低约 2pt，原因没查清；扉页标题照 `div.tp h1`、`div.tp h2` 的
+                // margin（0.4em、0.3em，按自己的字号），量自录屏第 2.6 秒。
+                let (scale, space_before, space_after) = match (number, level) {
+                    (Some(_), _) => (1.25, HEADING_SPACE_BEFORE, HEADING_SPACE_AFTER),
+                    (None, 1) => (2.0, 2.0 * 0.4, 2.0 * 0.4),
+                    (None, 2) => (1.1, 1.1 * 0.3, 1.1 * 0.3),
+                    (None, _) => (1.0, HEADING_SPACE_BEFORE, HEADING_SPACE_AFTER),
                 };
                 let style = TextStyle {
-                    font: spec.heading_font,
+                    font,
                     size: em * scale,
                     line_height: em * scale * spec.line_height,
-                    ink: Ink::Text,
+                    ink: grey.map_or(Ink::Text, Ink::Grey),
                     align,
                     indent: false,
                 };
@@ -168,12 +188,10 @@ pub fn layout_chapter(
                 {
                     line.space_before = em * HEADING_NUMBER_GAP;
                 }
-                // 标题的上边距在页顶也保留：章首是强制分页，按 CSS 分页规则不截断边距。
-                if let Some(first) = lines.first_mut() {
-                    first.space_before += em * HEADING_SPACE_BEFORE;
-                }
-                pager.place_heading(lines, 2.0 * em * spec.line_height);
-                pager.add_gap(em * HEADING_SPACE_AFTER);
+                // 父元素的上边距和第一个子元素的折叠（CSS 2.1 §8.3.1）。
+                let space_before = (em * space_before).max(container_margin);
+                pager.place_heading(lines, space_before, 2.0 * em * spec.line_height);
+                pager.add_gap(em * space_after);
             }
             BlockKind::Image {
                 href,
@@ -213,6 +231,7 @@ pub fn layout_chapter(
                     image_width = natural_width * image_height / natural_height;
                 }
                 pager.add_gap(em * FIGURE_MARGIN);
+                pager.add_gap(container_margin);
                 pager.place_figure(
                     href,
                     block.offset,
@@ -543,12 +562,15 @@ impl Pager {
     }
 
     /// 标题不跨页，并且要和后面至少 `keep_with_next` 高的正文留在同一页。
-    fn place_heading(&mut self, lines: Vec<Line>, keep_with_next: f32) {
+    /// 上边距和前一块的下边距折叠，在页顶也保留：章首是强制分页，按 CSS 分页规则不截断边距。
+    fn place_heading(&mut self, lines: Vec<Line>, space_before: f32, keep_with_next: f32) {
         let height: f32 = lines.iter().map(Line::total_height).sum();
-        if !self.is_empty() && self.room() < height + keep_with_next {
+        let room = self.content.height - self.y - self.pending_gap().max(space_before);
+        if !self.is_empty() && room < height + keep_with_next {
             self.break_page();
         }
-        self.take_gap();
+        self.y += self.pending_gap().max(space_before);
+        self.gap = 0.0;
         for line in lines {
             self.place_line(line);
         }

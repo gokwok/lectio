@@ -5,7 +5,7 @@ use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font,
 use lectio_core::epub::Epub;
 use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
 use lectio_core::library::{Bookmark, Library, book_id, bookmark_date};
-use lectio_core::typeset::{Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
+use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 // 塑形要用真的 CoreText。macOS 的平台对象只能在主线程创建，所以这个测试不用 libtest 的线程池（harness = false）。
 fn main() {
@@ -89,11 +89,20 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
     let mut shape = shaper(text_system, calm_fonts());
     let spec = spec(20.2);
     let mut starts = Vec::new();
+    let mut title_page = Vec::new();
     let mut next_page = 1;
     for spine in 0..book.spine.len() {
         let blocks = load_chapter(&mut book, spine).unwrap();
         starts.push(next_page);
-        next_page += layout_chapter(&blocks, &spec, &mut shape).len();
+        let pages = layout_chapter(&blocks, &spec, &mut shape);
+        if spine == 1 {
+            title_page = pages[0]
+                .runs
+                .iter()
+                .map(|run| (run.ink, run.glyphs[0].y))
+                .collect();
+        }
+        next_page += pages.len();
     }
     // spine 0 是封面，1 是扉页，第 n 章在 spine n + 1。
     let mismatches: Vec<String> = apple_starts
@@ -107,6 +116,27 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
         "章首页码和 Apple 图书不同：{mismatches:?}"
     );
     assert_eq!(next_page - 1, 702, "全书页数");
+
+    // 扉页的书名、副标题、作者和简介（同一个字形串）：颜色照 CSS，书名顶上是 `div.tp` 的
+    // 28% 边距。这几条基线在模拟器上的墨迹中心是 259.2、326.0、373.0pt，
+    // 录屏第 2.6 秒是 259.2、327.2、374.0pt。
+    let expected = [
+        (Ink::Text, 273.8),
+        (Ink::Grey(0x44), 334.0),
+        (Ink::Grey(0x66), 380.3),
+    ];
+    assert_eq!(
+        title_page.len(),
+        expected.len(),
+        "扉页的字形串 {title_page:?}"
+    );
+    for ((ink, baseline), (expected_ink, expected_baseline)) in title_page.iter().zip(expected) {
+        assert_eq!(*ink, expected_ink);
+        assert!(
+            (baseline - expected_baseline).abs() < 0.5,
+            "扉页基线 {baseline} ≠ {expected_baseline}"
+        );
+    }
 }
 
 /// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着。
