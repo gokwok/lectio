@@ -5,14 +5,16 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, PlatformTextSystem, Render, SharedString,
-    Subscription, Window, div, prelude::*, px, rgb,
+    Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use lectio_core::library::{
-    Book, Collection, CollectionKind, Library, LibraryView, ShellState, Sort, Tab,
+    Book, Collection, CollectionKind, Library, LibraryView, ReadingDay, ReadingGoalSettings,
+    ReadingGoals, ShellState, Sort, Tab,
 };
 
 use crate::reader::{CloseBook, Reader, unix_now};
@@ -29,6 +31,15 @@ pub struct Shelf {
     pub want_to_read: Vec<String>,
     /// 从 Collections 面板点开的那个分类和它的书。
     pub collection: Option<(Collection, Vec<Book>)>,
+    pub home: Option<HomeShelf>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct HomeShelf {
+    pub continuing: Vec<Book>,
+    pub previous: Vec<Book>,
+    pub finished: Vec<Book>,
+    pub goals: ReadingGoals,
 }
 
 impl Shelf {
@@ -63,6 +74,23 @@ pub enum ShellEvent {
     SetFinished(Vec<String>, bool),
     /// 手动排序时拖动换了位置：书库里全部书的新顺序。
     Reorder(Vec<String>),
+    RenameBook(String, String),
+    HideFromContinue(String),
+    SetReadingGoals(ReadingGoalSettings),
+    Foreground(bool),
+    ReadingActivity,
+    ReadingDateChanged,
+}
+
+const READING_IDLE: Duration = Duration::from_secs(5 * 60);
+
+struct ReadingSession {
+    id: i64,
+    started: Instant,
+    started_at: i64,
+    recorded_until: i64,
+    last_activity: Instant,
+    _checkpoint: Task<()>,
 }
 
 pub struct Shell {
@@ -73,6 +101,8 @@ pub struct Shell {
     shelf: Rc<Shelf>,
     collection: Option<i64>,
     reader: Option<(Entity<Reader>, Subscription)>,
+    foreground: bool,
+    reading: Option<ReadingSession>,
     /// LECTIO_PROBE 打开时给第一次打开的书用的探针日志。
     probe_log: Option<PathBuf>,
     /// 书库本身打不开时显示的说明。
@@ -108,9 +138,12 @@ impl Shell {
                 collections: Vec::new(),
                 want_to_read: Vec::new(),
                 collection: None,
+                home: None,
             }),
             collection: None,
             reader: None,
+            foreground: false,
+            reading: None,
             probe_log,
             error: None,
         };
@@ -127,6 +160,13 @@ impl Shell {
     }
 
     pub fn on_native(&mut self, event: ShellEvent, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let update_coaching = matches!(
+            event,
+            ShellEvent::SetReadingGoals(_)
+                | ShellEvent::Foreground(true)
+                | ShellEvent::ReadingDateChanged
+        );
         let result = match event {
             ShellEvent::SelectTab(tab) => {
                 self.state.tab = tab;
@@ -173,11 +213,52 @@ impl Shell {
             ShellEvent::SetFinished(ids, finished) => {
                 self.library.set_finished(&ids, finished.then(unix_now))
             }
+            ShellEvent::RenameBook(id, title) => self.library.rename_book(&id, &title),
+            ShellEvent::HideFromContinue(id) => self.library.hide_from_continue(&id),
+            ShellEvent::SetReadingGoals(settings) => self.library.save_reading_goals(settings),
+            ShellEvent::Foreground(active) => {
+                self.foreground = active;
+                if active {
+                    self.reading_activity(cx);
+                } else {
+                    self.checkpoint_reading(Instant::now(), true);
+                    #[cfg(target_os = "ios")]
+                    if self.reader.is_some() {
+                        self.schedule_coaching();
+                    }
+                    return;
+                }
+                Ok(())
+            }
+            ShellEvent::ReadingActivity => {
+                self.reading_activity(cx);
+                return;
+            }
+            ShellEvent::ReadingDateChanged => {
+                let now = Instant::now();
+                let activity = self
+                    .reading
+                    .as_ref()
+                    .map(|reading| reading.last_activity)
+                    .filter(|activity| now.duration_since(*activity) < READING_IDLE);
+                self.checkpoint_reading(now, true);
+                if let Some(activity) = activity {
+                    self.reading_activity(cx);
+                    if let Some(reading) = &mut self.reading {
+                        reading.last_activity = activity;
+                    }
+                }
+                Ok(())
+            }
         };
         if let Err(error) = result {
             eprintln!("lectio: {error:#}");
         }
         self.refresh();
+        #[cfg(target_os = "ios")]
+        if update_coaching {
+            self.schedule_coaching();
+        }
         cx.notify();
     }
 
@@ -210,19 +291,24 @@ impl Shell {
             let _ = self.save_state();
             return;
         };
-        let reader =
-            match Reader::open(&book.file, &self.library_path, self.text_system.clone(), cx) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    eprintln!("lectio: 打不开 {}：{error:#}", book.title);
-                    #[cfg(target_os = "ios")]
-                    crate::tabs::alert(
-                        &format!("Can't Open \u{201c}{}\u{201d}", book.title),
-                        &format!("{error:#}"),
-                    );
-                    return;
-                }
-            };
+        let reader = match Reader::open(
+            &book.file,
+            &book.title,
+            &self.library_path,
+            self.text_system.clone(),
+            cx,
+        ) {
+            Ok(reader) => reader,
+            Err(error) => {
+                eprintln!("lectio: 打不开 {}：{error:#}", book.title);
+                #[cfg(target_os = "ios")]
+                crate::tabs::alert(
+                    &format!("Can't Open \u{201c}{}\u{201d}", book.title),
+                    &format!("{error:#}"),
+                );
+                return;
+            }
+        };
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))]
         let probe_log = self.probe_log.take();
         let reader = cx.new(
@@ -239,6 +325,7 @@ impl Shell {
             },
         );
         let closed = cx.subscribe(&reader, |shell, _, _: &CloseBook, cx| {
+            shell.checkpoint_reading(Instant::now(), true);
             shell.reader = None;
             shell.state.open_book = None;
             if let Err(error) = shell.save_state() {
@@ -246,10 +333,14 @@ impl Shell {
             }
             // 读过之后进度和最近顺序都变了。
             shell.refresh();
+            #[cfg(target_os = "ios")]
+            shell.schedule_coaching();
             cx.notify();
         });
+        self.checkpoint_reading(Instant::now(), true);
         self.reader = Some((reader, closed));
         self.state.open_book = Some(book.id);
+        self.reading_activity(cx);
         if let Err(error) = self.save_state() {
             eprintln!("lectio: {error:#}");
         }
@@ -259,6 +350,79 @@ impl Shell {
 
     fn save_state(&self) -> Result<()> {
         self.library.save_shell_state(&self.state)
+    }
+
+    fn reading_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.foreground {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(reading) = &mut self.reading
+            && now.duration_since(reading.last_activity) < READING_IDLE
+        {
+            reading.last_activity = now;
+            return;
+        }
+        self.checkpoint_reading(now, true);
+        let Some(book) = self.state.open_book.as_deref() else {
+            return;
+        };
+        let started_at = unix_now();
+        let id = match self.library.begin_reading(book, started_at) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("lectio: {error:#}");
+                return;
+            }
+        };
+        let checkpoint = cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                let still_reading = shell.update(cx, |shell, _| {
+                    shell.checkpoint_reading(Instant::now(), false);
+                    shell.reading.is_some()
+                });
+                if !matches!(still_reading, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.reading = Some(ReadingSession {
+            id,
+            started: now,
+            started_at,
+            recorded_until: started_at,
+            last_activity: now,
+            _checkpoint: checkpoint,
+        });
+    }
+
+    fn checkpoint_reading(&mut self, now: Instant, stop: bool) {
+        let Some(reading) = &mut self.reading else {
+            return;
+        };
+        let idle = reading.last_activity + READING_IDLE;
+        let end =
+            reading.started_at + now.min(idle).duration_since(reading.started).as_secs() as i64;
+        if end > reading.recorded_until {
+            match self.library.checkpoint_reading(reading.id, end) {
+                Ok(()) => reading.recorded_until = end,
+                Err(error) => eprintln!("lectio: {error:#}"),
+            }
+        }
+        if stop || now >= idle {
+            self.reading = None;
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn schedule_coaching(&self) {
+        match self.library.reading_goals(unix_now(), local_reading_day) {
+            Ok(goals) => crate::home::schedule_coaching(&goals),
+            Err(error) => eprintln!("lectio: {error:#}"),
+        }
     }
 
     /// 从书库重新整理一份 `Shelf`。读不出来时留着上一份。
@@ -295,6 +459,9 @@ impl Shell {
                 collections,
                 want_to_read,
                 collection,
+                home: (self.state.tab == Tab::Home && self.reader.is_none())
+                    .then(|| self.home_shelf())
+                    .transpose()?,
             })
         })();
         match shelf {
@@ -304,6 +471,63 @@ impl Shell {
                 self.error = Some(format!("{error:#}").into());
             }
         }
+    }
+
+    fn home_shelf(&self) -> Result<HomeShelf> {
+        let now = unix_now();
+        let mut continuing = Vec::new();
+        let mut previous = Vec::new();
+        for book in self.library.books(Sort::Recent, None)? {
+            if book.last_opened_at.is_none() && book.finished_at.is_none() {
+                continue;
+            }
+            if book.last_opened_at.is_some()
+                && book.finished_at.is_none()
+                && !book.hidden_from_continue
+                && continuing.len() < 5
+            {
+                continuing.push(book);
+            } else {
+                previous.push(book);
+            }
+        }
+        let mut year = local_calendar(now);
+        year.tm_sec = 0;
+        year.tm_min = 0;
+        year.tm_hour = 0;
+        year.tm_mday = 1;
+        year.tm_mon = 0;
+        year.tm_isdst = -1;
+        let year_start = unsafe { libc::mktime(&mut year) };
+        Ok(HomeShelf {
+            continuing,
+            previous,
+            finished: self.library.books_read_this_year(year_start, now)?,
+            goals: self.library.reading_goals(now, local_reading_day)?,
+        })
+    }
+}
+
+pub(crate) fn local_calendar(time: i64) -> libc::tm {
+    let mut date = std::mem::MaybeUninit::uninit();
+    let result = unsafe { libc::localtime_r(&time, date.as_mut_ptr()) };
+    assert!(!result.is_null(), "Invalid reading date");
+    unsafe { date.assume_init() }
+}
+
+fn local_reading_day(time: i64) -> ReadingDay {
+    let mut day = local_calendar(time);
+    let weekday = day.tm_wday as usize;
+    day.tm_hour = 0;
+    day.tm_min = 0;
+    day.tm_sec = 0;
+    day.tm_isdst = -1;
+    let mut tomorrow = day;
+    tomorrow.tm_mday += 1;
+    ReadingDay {
+        start: unsafe { libc::mktime(&mut day) },
+        end: unsafe { libc::mktime(&mut tomorrow) },
+        weekday,
     }
 }
 

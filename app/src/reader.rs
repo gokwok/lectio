@@ -224,6 +224,7 @@ impl Reader {
     /// `text_system` 是 GPUI 窗口用的那个平台文字系统：卷页的整页图要它的字形蒙版。
     pub fn open(
         path: &Path,
+        title: &str,
         library_path: &Path,
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))] text_system: Arc<
             dyn PlatformTextSystem,
@@ -287,7 +288,7 @@ impl Reader {
             library,
             book_id,
             saved,
-            title: epub.title.clone().into(),
+            title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
             toc,
             epub: Arc::new(Mutex::new(epub)),
@@ -836,6 +837,8 @@ impl Reader {
                 ) {
                     return;
                 }
+                #[cfg(target_os = "ios")]
+                crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
                 self.turn.drag = Some(Drag {
                     start_x: f32::from(event.start_position.x),

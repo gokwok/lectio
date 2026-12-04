@@ -739,13 +739,20 @@ impl Library {
         Ok(())
     }
 
-    pub fn record_reading(&self, id: &str, started_at: i64, ended_at: i64) -> Result<()> {
-        if ended_at > started_at {
-            self.db.execute(
-                "INSERT INTO reading_sessions (book_id, started_at, ended_at) VALUES (?1, ?2, ?3)",
-                params![id, started_at, ended_at],
-            )?;
-        }
+    pub fn begin_reading(&self, book: &str, started_at: i64) -> Result<i64> {
+        Ok(self.db.query_row(
+            "INSERT INTO reading_sessions (book_id, started_at, ended_at) VALUES (?1, ?2, ?2)
+             RETURNING id",
+            params![book, started_at],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn checkpoint_reading(&self, session: i64, ended_at: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE reading_sessions SET ended_at = ?2 WHERE id = ?1 AND ended_at < ?2",
+            params![session, ended_at],
+        )?;
         Ok(())
     }
 

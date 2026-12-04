@@ -6,6 +6,8 @@ use gpui::{App, AppContext as _, PlatformTextSystem, WindowBounds, WindowOptions
 #[cfg(target_os = "ios")]
 mod collections;
 #[cfg(target_os = "ios")]
+mod home;
+#[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
 mod native;

@@ -361,9 +361,8 @@ fn continue_reading_and_finish_a_book_this_year() {
     library
         .open_book(&id, "The Lantern Keeper", sunday - 300)
         .unwrap();
-    library
-        .record_reading(&id, sunday - 300, sunday + 180)
-        .unwrap();
+    let session = library.begin_reading(&id, sunday - 300).unwrap();
+    library.checkpoint_reading(session, sunday + 180).unwrap();
     drop(library);
 
     // A v3 library can already contain reading sessions.
@@ -385,12 +384,10 @@ fn continue_reading_and_finish_a_book_this_year() {
     library
         .open_book(&id, "The Lantern Keeper", sunday + 200)
         .unwrap();
-    library
-        .record_reading(&id, sunday + 200, sunday + 320)
-        .unwrap();
-    library
-        .record_reading(&id, sunday + 300, sunday + 320)
-        .unwrap();
+    let session = library.begin_reading(&id, sunday + 200).unwrap();
+    library.checkpoint_reading(session, sunday + 320).unwrap();
+    let session = library.begin_reading(&id, sunday + 300).unwrap();
+    library.checkpoint_reading(session, sunday + 320).unwrap();
     let goals = library.reading_goals(sunday + 320, local_day).unwrap();
     assert_eq!(goals.week_seconds[goals.weekday], 5 * 60);
     assert_eq!((goals.streak, goals.record), (2, 2));
