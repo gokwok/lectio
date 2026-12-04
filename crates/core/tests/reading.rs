@@ -22,7 +22,8 @@ fn main() {
     search_the_book_like_apple_books(&book);
     reopen_where_the_reader_left_off(&text_system);
     customize_a_theme_and_keep_the_place(&text_system);
-    eprintln!("reading: ok");
+    let pages: usize = book.iter().map(|chapter| chapter.pages.len()).sum();
+    eprintln!("reading: ok ({pages} pages)");
 }
 
 fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
