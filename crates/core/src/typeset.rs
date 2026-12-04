@@ -1,6 +1,8 @@
+use objc2_core_foundation::{CFLocale, CFRange, CFString};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::flow::{Block, BlockKind};
+use crate::flow::{Block, BlockKind, TextIndent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -173,6 +175,20 @@ pub fn layout_chapter(
         column_width: width,
         column_gap,
     };
+    let locale = if spec.justify {
+        blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Paragraph {
+                    words: Some(words), ..
+                } if words.justify => Some(&words.language),
+                _ => None,
+            })
+            .and_then(|language| CFLocale::new(None, Some(&CFString::from_str(language))))
+            .filter(|locale| CFString::is_hyphenation_available_for_locale(Some(locale)))
+    } else {
+        None
+    };
 
     for block in blocks {
         let container_margin = block
@@ -183,18 +199,34 @@ pub fn layout_chapter(
                 text,
                 centered,
                 grey,
+                words,
             } => {
+                let align = match (
+                    *centered,
+                    spec.justify && words.as_ref().is_none_or(|p| p.justify),
+                ) {
+                    (true, _) => Align::Center,
+                    (false, true) => Align::Justify,
+                    (false, false) => Align::Start,
+                };
+                let indent = match (centered, words.as_ref().map(|p| p.indent)) {
+                    (true, None) => 0.0,
+                    (false, None) => INDENT_EMS * em,
+                    (_, Some(TextIndent::Em(indent))) => indent * em,
+                    (_, Some(TextIndent::Px(indent))) => indent,
+                    (_, Some(TextIndent::Fraction(indent))) => indent * width,
+                };
                 let style = TextStyle {
                     font: spec.body_font,
                     size: em,
                     line_height: em * spec.line_height,
                     ink: grey.map_or(Ink::Text, Ink::Grey),
-                    align: match (*centered, spec.justify) {
-                        (true, _) => Align::Center,
-                        (false, true) => Align::Justify,
-                        (false, false) => Align::Start,
-                    },
-                    indent: !centered,
+                    align,
+                    indent,
+                    word_based: words.is_some(),
+                    hyphenation: locale
+                        .as_deref()
+                        .filter(|_| words.is_some() && align == Align::Justify),
                     letter_spacing: spec.letter_spacing,
                     word_spacing: spec.word_spacing,
                 };
@@ -232,7 +264,9 @@ pub fn layout_chapter(
                         line_height: em * spec.line_height,
                         ink: Ink::Grey(0x55),
                         align,
-                        indent: false,
+                        indent: 0.0,
+                        word_based: false,
+                        hyphenation: None,
                         letter_spacing: spec.letter_spacing,
                         word_spacing: spec.word_spacing,
                     };
@@ -254,7 +288,9 @@ pub fn layout_chapter(
                     line_height: em * scale * spec.line_height,
                     ink: grey.map_or(Ink::Text, Ink::Grey),
                     align,
-                    indent: false,
+                    indent: 0.0,
+                    word_based: false,
+                    hyphenation: None,
                     letter_spacing: spec.letter_spacing,
                     word_spacing: spec.word_spacing,
                 };
@@ -291,7 +327,9 @@ pub fn layout_chapter(
                         } else {
                             Align::Start
                         },
-                        indent: false,
+                        indent: 0.0,
+                        word_based: false,
+                        hyphenation: None,
                         letter_spacing: spec.letter_spacing,
                         word_spacing: spec.word_spacing,
                     };
@@ -334,13 +372,15 @@ enum Align {
     Start,
 }
 
-struct TextStyle {
+struct TextStyle<'a> {
     font: usize,
     size: f32,
     line_height: f32,
     ink: Ink,
     align: Align,
-    indent: bool,
+    indent: f32,
+    word_based: bool,
+    hyphenation: Option<&'a CFLocale>,
     letter_spacing: f32,
     word_spacing: f32,
 }
@@ -385,7 +425,20 @@ fn set_text(
     let mut segment_offset = offset;
     for segment in text.split('\n') {
         let char_count = segment.chars().count();
-        set_segment(segment, segment_offset, style, width, shape, &mut lines);
+        let indent = if !style.word_based || segment_offset == offset {
+            style.indent
+        } else {
+            0.0
+        };
+        set_segment(
+            segment,
+            segment_offset,
+            style,
+            width,
+            indent,
+            shape,
+            &mut lines,
+        );
         segment_offset += char_count + 1;
     }
     lines
@@ -396,6 +449,7 @@ fn set_segment(
     offset: usize,
     style: &TextStyle,
     width: f32,
+    first_indent: f32,
     shape: &mut dyn FnMut(&str, usize, f32) -> Shaped,
     lines: &mut Vec<Line>,
 ) {
@@ -404,14 +458,9 @@ fn set_segment(
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let char_count = chars.len();
     if char_count == 0 {
-        let indent = if style.indent {
-            INDENT_EMS * style.size
-        } else {
-            0.0
-        };
         let x = match style.align {
-            Align::Center => width / 2.0,
-            Align::Justify | Align::Start => indent,
+            Align::Center => (width + first_indent) / 2.0,
+            Align::Justify | Align::Start => first_indent,
         };
         lines.push(Line {
             space_before: 0.0,
@@ -439,6 +488,16 @@ fn set_segment(
             char_x[index] = glyph.x;
         }
     }
+    let mut cluster_starts = Vec::new();
+    if style.word_based {
+        cluster_starts.resize(char_count + 1, false);
+        cluster_starts[char_count] = true;
+        for (byte, _) in text.grapheme_indices(true) {
+            let index = char_of_byte(byte);
+            cluster_starts[index] = !char_x[index].is_nan();
+        }
+    }
+    let can_break = |index| !style.word_based || cluster_starts[index];
     for index in (0..char_count).rev() {
         if char_x[index].is_nan() {
             char_x[index] = char_x[index + 1];
@@ -467,6 +526,7 @@ fn set_segment(
             )
         })
         .map(|(byte, _)| char_of_byte(byte))
+        .filter(|&index| can_break(index))
         .collect();
     let trim_end = |mut end: usize, start: usize| {
         while end > start && chars[end - 1].1 == ' ' {
@@ -474,18 +534,22 @@ fn set_segment(
         }
         end
     };
+    let words: Vec<_> = if style.hyphenation.is_some() {
+        text.unicode_word_indices().collect()
+    } else {
+        Vec::new()
+    };
+    let max_word_stretch = 0.25 * style.size;
+    let mut hyphen = None;
 
     let mut start = 0;
     let mut next_break = 0;
+    let mut previous_hyphenated = false;
     while start < char_count {
-        let first = start == 0;
-        let indent = if first && style.indent {
-            INDENT_EMS * style.size
-        } else {
-            0.0
-        };
+        let indent = if start == 0 { first_indent } else { 0.0 };
         let available = width - indent;
-        let fits = |end: usize| char_x[trim_end(end, start)] - char_x[start] <= available + 0.01;
+        let natural_width = |end: usize| char_x[trim_end(end, start)] - char_x[start];
+        let fits = |end| natural_width(end) <= available + 0.01;
 
         while next_break < breaks.len() && breaks[next_break] <= start {
             next_break += 1;
@@ -496,27 +560,75 @@ fn set_segment(
             end = Some(breaks[candidate]);
             candidate += 1;
         }
+        let stretchable = |c: usize| {
+            c > start
+                && if style.word_based {
+                    chars[c - 1].1 == ' '
+                } else {
+                    !(chars[c - 1].1.is_ascii_alphanumeric() && chars[c].1.is_ascii_alphanumeric())
+                }
+        };
+        // 缩进的两个全角位也参与中日韩字间的分配，量自 Apple 图书（t008 首行缩进约 2.1em）。
+        let indent_slots = if !style.word_based && indent > 0.0 {
+            INDENT_EMS
+        } else {
+            0.0
+        };
+        let gaps = |end| {
+            (start..trim_end(end, start))
+                .filter(|&c| stretchable(c))
+                .count() as f32
+        };
+        let mut hyphenated = false;
+        if let Some(locale) = style.hyphenation
+            && end.is_none_or(|end| {
+                !previous_hyphenated
+                    && end < char_count
+                    && available - natural_width(end) > gaps(end) * max_word_stretch
+            })
+        {
+            let next_byte = chars[end.unwrap_or(start)].0;
+            let next_word = words.partition_point(|&(byte, word)| byte + word.len() <= next_byte);
+            if let Some(&(byte, word)) = words.get(next_word) {
+                let word_start = char_of_byte(byte);
+                let word_end = char_of_byte(byte + word.len());
+                if let Some(limit) = (word_start.max(start) + 2..word_end.saturating_sub(1))
+                    .take_while(|&index| fits(index))
+                    .last()
+                {
+                    let mark = hyphen.get_or_insert_with(|| shape("‐", style.font, style.size));
+                    if let Some(split) = hyphenate(word, limit - word_start, locale, |index| {
+                        let split = word_start + index;
+                        split >= start + 2
+                            && can_break(split)
+                            && natural_width(split) + mark.width <= available + 0.01
+                    }) {
+                        end = Some(word_start + split);
+                        hyphenated = true;
+                    }
+                }
+            }
+        }
         // 一个断不开的片段比整行还宽（长单词、长串数字）：在能放下的最后一个字符后硬断。
         let end = end.unwrap_or_else(|| {
-            let mut end = start + 1;
-            while end < char_count && fits(end + 1) {
-                end += 1;
-            }
-            end
+            let first_break = (start + 1..=char_count)
+                .find(|&index| can_break(index))
+                .unwrap_or(char_count);
+            (first_break + 1..=char_count)
+                .take_while(|&index| fits(index))
+                .filter(|&index| can_break(index))
+                .last()
+                .unwrap_or(first_break)
         });
         let last = end == char_count;
         let visible_end = trim_end(end, start);
-        let natural = char_x[visible_end] - char_x[start];
-
-        // 两端对齐：余量平均分到字间；拉丁字母、数字之间不加，免得单词被拉散。
-        // 缩进的两个全角位也参与分配，量自 Apple 图书（t008 首行缩进约 2.1em）。
-        let stretchable = |c: usize| {
-            c > start
-                && !(chars[c - 1].1.is_ascii_alphanumeric() && chars[c].1.is_ascii_alphanumeric())
-        };
-        let indent_slots = if indent > 0.0 { INDENT_EMS } else { 0.0 };
-        let gaps = (start..visible_end).filter(|&c| stretchable(c)).count() as f32 + indent_slots;
+        let mark = hyphen.as_ref().filter(|_| hyphenated);
+        let natural = natural_width(end) + mark.map_or(0.0, |mark| mark.width);
+        let gaps = gaps(end) + indent_slots;
         let (shift, extra) = match style.align {
+            Align::Justify if style.word_based && available - natural > gaps * max_word_stretch => {
+                (0.0, 0.0)
+            }
             Align::Justify if !last && gaps > 0.0 => (0.0, (available - natural) / gaps),
             Align::Center => ((available - natural) / 2.0, 0.0),
             Align::Justify | Align::Start => (0.0, 0.0),
@@ -533,7 +645,7 @@ fn set_segment(
         }
         carets.resize(end - start + 1, indent + shift + natural + extra * slots);
 
-        let glyphs = (0..shaped.glyphs.len())
+        let mut glyphs: Vec<_> = (0..shaped.glyphs.len())
             .filter(|&g| glyph_chars[g] >= start && glyph_chars[g] < visible_end)
             .map(|g| {
                 let glyph = &shaped.glyphs[g];
@@ -546,6 +658,15 @@ fn set_segment(
                 }
             })
             .collect();
+        if let Some(mark) = mark {
+            let x = carets[end - start] - mark.width;
+            glyphs.extend(mark.glyphs.iter().map(|glyph| LineGlyph {
+                font: glyph.font,
+                id: glyph.id,
+                x: x + glyph.x,
+                offset: offset + end - 1,
+            }));
+        }
         lines.push(Line {
             space_before: 0.0,
             height: style.line_height,
@@ -560,7 +681,47 @@ fn set_segment(
             carets,
         });
         start = end;
+        previous_hyphenated = hyphenated;
     }
+}
+
+fn hyphenate(
+    word: &str,
+    limit: usize,
+    locale: &CFLocale,
+    fits: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let string = CFString::from_str(word);
+    let utf16: Vec<_> = std::iter::once(0)
+        .chain(word.chars().scan(0, |index, c| {
+            *index += c.len_utf16() as isize;
+            Some(*index)
+        }))
+        .collect();
+    let range = CFRange {
+        location: 0,
+        length: *utf16.last()?,
+    };
+    let mut before = utf16[limit + 1];
+    while before > 0 {
+        // CFString 用 UTF-16 偏移，书签和选择用 Rust 字符偏移。
+        before = unsafe {
+            string.hyphenation_location_before_index(
+                before,
+                range,
+                0,
+                Some(locale),
+                std::ptr::null_mut(),
+            )
+        };
+        let Ok(index) = utf16.binary_search(&before) else {
+            continue;
+        };
+        if index >= 2 && fits(index) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn empty_page(offset: usize) -> Page {

@@ -12,7 +12,7 @@ use gpui::{
     WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
-use lectio_core::flow::{BlockKind, Locator, load_chapter};
+use lectio_core::flow::{BlockKind, Locator, load_chapter_with_fonts};
 use lectio_core::library::{
     Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
 };
@@ -161,6 +161,7 @@ struct LayoutKey {
     height: f32,
     font_size: f32,
     family: SharedString,
+    use_publisher_font: bool,
     weight: FontWeight,
     heading_weight: FontWeight,
     margin: f32,
@@ -226,6 +227,7 @@ pub struct Reader {
     /// 目录项的标题和它指向的 spine 项。
     toc: Vec<(SharedString, usize)>,
     epub: Arc<Mutex<Epub>>,
+    latin_layout: bool,
     serif_family: SharedString,
     /// 设备上有的字体：(名字, 字体族)。
     fonts: Vec<(SharedString, SharedString)>,
@@ -372,6 +374,7 @@ impl Reader {
             chapters: vec![None; epub.spine.len()],
             folios: vec![None; epub.spine.len()],
             toc,
+            latin_layout: epub.latin_language().is_some(),
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
             fonts,
@@ -446,9 +449,11 @@ impl Reader {
         }
     }
 
-    /// 主题自己的字体：衬线主题用宋体（没装时退回苹方），其余用苹方。
+    /// 主题自己的字体，读者选的字体在 layout_for 里覆盖它。
     fn theme_family(&self) -> SharedString {
-        if self.theme().serif {
+        if self.latin_layout {
+            "Palatino".into()
+        } else if self.theme().serif {
             self.serif_family.clone()
         } else {
             "PingFang SC".into()
@@ -487,6 +492,7 @@ impl Reader {
                 .font
                 .clone()
                 .map_or_else(|| self.theme_family(), SharedString::from),
+            use_publisher_font: self.latin_layout && custom.font.is_none(),
             weight: if custom.bold {
                 FontWeight::BOLD
             } else {
@@ -778,6 +784,7 @@ impl Reader {
         ]);
         let text_system = cx.text_system().clone();
         let epub = self.epub.clone();
+        let use_publisher_font = key.use_publisher_font;
         let known_images: Arc<HashSet<String>> = Arc::new(self.images.keys().cloned().collect());
         self.layout_key = Some(key);
         self._layout = cx.spawn(async move |this, cx| {
@@ -796,7 +803,11 @@ impl Reader {
                             spine,
                             &spec,
                             folio_spec.as_ref(),
-                            &fonts,
+                            if use_publisher_font {
+                                ChapterFonts::PublisherElse(&fonts)
+                            } else {
+                                ChapterFonts::Theme(&fonts)
+                            },
                             &text_system,
                             &known_images,
                         )
@@ -2358,18 +2369,28 @@ fn guided_line(page: &Page, offset: usize) -> Option<&PageLine> {
 }
 
 /// 在后台线程读出一章、排版。`folio_spec` 是数页码用的翻页排法，和 `spec` 一样时为 None。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。
+/// 正文用主题的字体，还是先找出版者在 CSS 里写的字体（装了才用，没装就退回主题字体）。
+enum ChapterFonts<'a> {
+    Theme(&'a [Font; 2]),
+    PublisherElse(&'a [Font; 2]),
+}
+
 fn lay_out(
     epub: &Mutex<Epub>,
     spine: usize,
     spec: &PageSpec,
     folio_spec: Option<&PageSpec>,
-    fonts: &[Font; 2],
+    fonts: ChapterFonts,
     text_system: &Arc<TextSystem>,
     known_images: &HashSet<String>,
 ) -> Result<ChapterLayout> {
-    let (blocks, images) = {
+    let (fonts, use_publisher_font) = match fonts {
+        ChapterFonts::Theme(fonts) => (fonts, false),
+        ChapterFonts::PublisherElse(fonts) => (fonts, true),
+    };
+    let (blocks, images, families) = {
         let mut epub = epub.lock().map_err(|_| anyhow!("EPUB 锁已损坏"))?;
-        let blocks = load_chapter(&mut epub, spine)?;
+        let (blocks, families) = load_chapter_with_fonts(&mut epub, spine)?;
         let mut images = Vec::new();
         for block in &blocks {
             let BlockKind::Image { href, .. } = &block.kind else {
@@ -2393,8 +2414,33 @@ fn lay_out(
             };
             images.push((href.clone(), Arc::new(Image::from_bytes(format, bytes))));
         }
-        (blocks, images)
+        (blocks, images, families)
     };
+    let publisher_fonts = if use_publisher_font && !families.is_empty() {
+        let installed = text_system.all_font_names();
+        families
+            .iter()
+            .find_map(|family| {
+                let family = match family.to_ascii_lowercase().as_str() {
+                    "serif" => "Palatino",
+                    "sans-serif" => "Helvetica Neue",
+                    "monospace" => "Menlo",
+                    _ => family,
+                };
+                installed
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(family))
+            })
+            .map(|family| {
+                fonts.clone().map(|mut font| {
+                    font.family = family.clone().into();
+                    font
+                })
+            })
+    } else {
+        None
+    };
+    let fonts = publisher_fonts.as_ref().unwrap_or(fonts);
     let shaper = WindowTextSystem::new(text_system.clone());
     let mut shape = |text: &str, font: usize, size: f32| {
         let run = TextRun {

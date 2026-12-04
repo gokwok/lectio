@@ -104,6 +104,7 @@ fn describe(block: &Block) -> String {
             text,
             centered,
             grey: paragraph_grey,
+            ..
         } => {
             let align = if *centered { "centered" } else { "justified" };
             format!("paragraph {align}{} {text}", grey(paragraph_grey))

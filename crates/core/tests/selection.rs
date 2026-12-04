@@ -114,6 +114,7 @@ fn keep_character_offsets_at_utf16_boundary() {
             text: "😀黑暗的𠀀城市".to_string(),
             centered: false,
             grey: None,
+            words: None,
         },
     }];
     let spine_index = 0;
