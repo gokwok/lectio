@@ -142,9 +142,10 @@ impl Reader {
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
             }
+            // 录屏第 36.3、48.4、91 秒：关掉目录、搜索、设置后界面栏还在。
             Event::CloseSheet | Event::SheetDismissed => {
                 crate::native::close_sheet();
-                self.set_overlay(Overlay::None);
+                self.set_overlay(Overlay::Chrome);
             }
         }
         cx.notify();

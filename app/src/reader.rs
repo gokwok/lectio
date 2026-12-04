@@ -767,10 +767,17 @@ impl Render for Reader {
                     gpui_ios::StatusBarContentStyle::Dark
                 },
             );
-            // 录屏第 52、72 秒：设置面板开着时右上角的书签还在。
-            let bookmark = self.presence(now, FADE, |o| {
+            // 录屏第 52、72 秒：设置面板开着时右上角的书签还在。界面栏收着时，有书签的页也留着它，
+            // 随这一页滑进来显现（第 92.5 秒）。
+            let shown = self.presence(now, FADE, |o| {
                 matches!(o, Overlay::Chrome | Overlay::Settings)
             });
+            let on_page = if self.overlay == Overlay::None && self.is_bookmarked() {
+                1.0 - (self.turn.offset.abs() / width).min(1.0)
+            } else {
+                0.0
+            };
+            let bookmark = shown.max(on_page);
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
             if self.overlay == Overlay::Contents {
                 crate::native::update_contents(&self.native_contents());
