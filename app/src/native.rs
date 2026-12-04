@@ -2975,7 +2975,12 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
                 )))
             }
             Tab::Highlights if contents.highlights.is_empty() => {
-                Some(highlights::empty_highlights(table, mtm))
+                Some(Retained::into_super(empty_state(
+                    "No Highlights or Notes",
+                    "Touch and hold a word to start a selection, drag to take in a whole passage, \
+                     then choose Highlight or Note. You can add a note to any highlight later.",
+                    mtm,
+                )))
             }
             _ => None,
         }

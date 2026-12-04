@@ -8,19 +8,19 @@ use objc2_avf_audio::{
     AVSpeechBoundary, AVSpeechSynthesisVoice, AVSpeechSynthesizer, AVSpeechUtterance,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSRange, NSString};
+use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{
-    NSLayoutConstraint, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSTextAlignment,
-    UIButton, UIButtonConfiguration, UIColor, UICornerConfiguration, UIFont, UIFontWeightRegular,
-    UIFontWeightSemibold, UIGlassEffect, UIGlassEffectStyle, UIImageRenderingMode, UILabel,
-    UIPasteboard, UIReferenceLibraryViewController, UITableView, UITableViewCell, UITextView,
-    UIView, UIViewAutoresizing, UIViewController, UIVisualEffectView,
+    NSLayoutConstraint, NSTextAlignment, UIButton, UIButtonConfiguration, UIColor,
+    UICornerConfiguration, UIFont, UIFontWeightRegular, UIFontWeightSemibold, UIGlassEffect,
+    UIGlassEffectStyle, UIImageRenderingMode, UILabel, UIPasteboard,
+    UIReferenceLibraryViewController, UITableView, UITableViewCell, UITextView, UIView,
+    UIViewAutoresizing, UIViewController, UIVisualEffectView,
 };
 
 use super::{
-    BUTTON_SYMBOL, CARD_INSET, Event, HighlightCard, LIST_INSET, LIST_TOP, SHEET_TOP, SheetContent,
-    VIEWS, action, bookmark_cell, capsule, emit, glass_configuration, interface_style, label,
-    present, root_controller, serif_font, styled, symbol,
+    BUTTON_SYMBOL, CARD_INSET, Event, HighlightCard, LIST_INSET, SHEET_TOP, SheetContent, VIEWS,
+    action, bookmark_cell, capsule, emit, glass_configuration, interface_style, label, present,
+    root_controller, symbol,
 };
 use crate::reader::SelectionAction;
 
@@ -114,79 +114,6 @@ pub(super) fn highlight_row_height(
     mtm: MainThreadMarker,
 ) -> CGFloat {
     highlight_details(card, highlight_cell_width(table), mtm).2
-}
-
-pub(super) fn empty_highlights(table: &UITableView, mtm: MainThreadMarker) -> Retained<UIView> {
-    let size = table.bounds().size;
-    let view = UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, size));
-    let title_center = (size.height - LIST_TOP) / 2.0 + 1.0;
-    let card_width = size.width - 32.0;
-    let card = UIView::initWithFrame(
-        UIView::alloc(mtm),
-        CGRect::new(
-            CGPoint::new(16.0, title_center - 35.0),
-            CGSize::new(card_width, 150.0),
-        ),
-    );
-    card.setCornerConfiguration(
-        &UICornerConfiguration::capsuleConfigurationWithMaximumRadius(24.0),
-    );
-    card.setBackgroundColor(Some(&UIColor::secondarySystemFillColor()));
-    card.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleWidth
-            | UIViewAutoresizing::FlexibleTopMargin
-            | UIViewAutoresizing::FlexibleBottomMargin,
-    );
-    view.addSubview(&card);
-    let weight = unsafe { UIFontWeightRegular };
-    let title = label(
-        "No Highlights or Notes",
-        22.0,
-        weight,
-        &UIColor::labelColor(),
-        mtm,
-    );
-    unsafe { title.setFont(Some(&serif_font(22.0, weight))) };
-    title.setTextAlignment(NSTextAlignment::Center);
-    title.setFrame(CGRect::new(
-        CGPoint::new(0.0, 20.0),
-        CGSize::new(card_width, 30.0),
-    ));
-
-    let detail = label("", 15.0, weight, &UIColor::secondaryLabelColor(), mtm);
-    let copy = concat!(
-        "Tap and hold on a word. You can extend the selection\n",
-        "to include an entire passage. Then tap “Highlight” or\n",
-        "“Note”. You can add notes to highlighted passages\n",
-        "later by tapping the highlight and then “Note”.",
-    );
-    let text = styled(
-        copy,
-        &UIFont::systemFontOfSize_weight(15.0, weight),
-        &UIColor::secondaryLabelColor(),
-    );
-    let paragraph = NSMutableParagraphStyle::new();
-    paragraph.setAlignment(NSTextAlignment::Center);
-    paragraph.setMinimumLineHeight(20.0);
-    paragraph.setMaximumLineHeight(20.0);
-    unsafe {
-        text.addAttribute_value_range(
-            NSParagraphStyleAttributeName,
-            &paragraph,
-            NSRange::new(0, text.length()),
-        );
-    }
-    detail.setAttributedText(Some(&text));
-    detail.setNumberOfLines(4);
-    detail.setFrame(CGRect::new(
-        CGPoint::new(8.0, 49.5),
-        CGSize::new(card_width - 16.0, 80.0),
-    ));
-    for label in [&title, &detail] {
-        label.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
-        card.addSubview(label);
-    }
-    view
 }
 
 pub fn open_palette(highlight: &Highlight, anchor: Rect) -> bool {
