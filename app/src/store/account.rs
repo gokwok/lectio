@@ -217,8 +217,7 @@ impl Store {
                     pending_store.signing_in.set(false);
                     let error = match result {
                         Ok(session) => {
-                            *pending_store.session.borrow_mut() = Ok(Some(session));
-                            pending_store.account_changed();
+                            pending_store.update_session(Ok(Some(session)));
                             if let Some(owner) = owner.load() {
                                 owner.dismissViewControllerAnimated_completion(true, None);
                             }
@@ -338,8 +337,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
                 let query = item_query(&account_store.domain);
                 let status = unsafe { SecItemDelete(query.as_opaque()) };
                 if status == errSecSuccess || status == errSecItemNotFound {
-                    *account_store.session.borrow_mut() = Ok(None);
-                    account_store.account_changed();
+                    account_store.update_session(Ok(None));
                 } else if let Some(owner) = owner.load() {
                     alert(
                         &owner,
@@ -355,8 +353,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
             "Try Again",
             false,
             move || {
-                *account_store.session.borrow_mut() = read_session(&account_store.domain);
-                account_store.account_changed();
+                account_store.update_session(read_session(&account_store.domain));
             },
             mtm,
         ));

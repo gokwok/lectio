@@ -154,7 +154,7 @@ fn product_header(
     let book = resolved.borrow();
     let top = vertical(8.0, mtm);
     top.setAlignment(UIStackViewAlignment::Center);
-    let cover = cover_view(store, &book, 232.0, 306.0, mtm);
+    let cover = cover_view(store, &book, 232.0, 306.0, CoverStyle::Fit, mtm);
     top.addArrangedSubview(&cover);
     top.setCustomSpacing_afterView(28.0, &cover);
     if let Some(series) = &book.series {

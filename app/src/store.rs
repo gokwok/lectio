@@ -50,6 +50,7 @@ pub(crate) struct Store {
     session: RefCell<anyhow::Result<Option<Session>>>,
     signing_in: Cell<bool>,
     account_observers: RefCell<Vec<AccountObserver>>,
+    catalog: catalog::Catalog,
     downloads: RefCell<HashSet<(u64, String)>>,
     covers: Retained<NSCache<NSString, UIImage>>,
     cover_queue: RefCell<VecDeque<String>>,
@@ -95,6 +96,7 @@ impl Store {
             history: RefCell::new(history),
             signing_in: Cell::new(false),
             account_observers: RefCell::new(Vec::new()),
+            catalog: catalog::Catalog::new(),
             downloads: RefCell::new(HashSet::new()),
             covers: cache,
             cover_queue: RefCell::new(VecDeque::new()),
@@ -119,6 +121,16 @@ impl Store {
 
     fn session(&self) -> Option<Session> {
         self.session.borrow().as_ref().ok()?.clone()
+    }
+
+    fn update_session(&self, result: anyhow::Result<Option<Session>>) {
+        let changed = self.session.borrow().as_ref().ok().and_then(Option::as_ref)
+            != result.as_ref().ok().and_then(Option::as_ref);
+        *self.session.borrow_mut() = result;
+        if changed {
+            self.catalog.forget_recommendations();
+        }
+        self.account_changed();
     }
 
     fn observe_account(&self, owner: &UIViewController, refresh: impl Fn() + 'static) {
@@ -587,20 +599,31 @@ fn page_loading(scroll: &UIScrollView, content: &UIStackView) -> Retained<UIView
     holder
 }
 
+#[derive(Clone, Copy)]
+enum CoverStyle {
+    Fit,
+    Fill,
+}
+
 fn cover_view(
     store: &Rc<Store>,
     book: &BookSummary,
     width: f64,
     height: f64,
+    style: CoverStyle,
     mtm: MainThreadMarker,
 ) -> Retained<UIImageView> {
-    let view = UIImageView::initWithImage(
-        UIImageView::alloc(mtm),
-        symbol("book.closed.fill", width.min(28.0) * 0.7).as_deref(),
-    );
+    let (placeholder, mode) = match style {
+        CoverStyle::Fit => (
+            symbol("book.closed.fill", width.min(28.0) * 0.7),
+            UIViewContentMode::ScaleAspectFit,
+        ),
+        CoverStyle::Fill => (None, UIViewContentMode::ScaleAspectFill),
+    };
+    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), placeholder.as_deref());
     unsafe { view.setTintColor(Some(&UIColor::tertiaryLabelColor())) };
     view.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
-    view.setContentMode(UIViewContentMode::ScaleAspectFit);
+    view.setContentMode(mode);
     view.setClipsToBounds(true);
     view.layer().setCornerRadius(3.0);
     activate(
@@ -679,7 +702,7 @@ fn book_row(
     book: &BookSummary,
 ) -> Retained<UIStackView> {
     let mtm = controller.mtm();
-    let cover = cover_view(store, book, 52.0, 76.0, mtm);
+    let cover = cover_view(store, book, 52.0, 76.0, CoverStyle::Fit, mtm);
     let text_block = vertical(2.0, mtm);
     let title = label(
         &book.title,
@@ -769,39 +792,12 @@ fn shelf(
     width: f64,
 ) -> Retained<UIScrollView> {
     let mtm = controller.mtm();
-    let scroll = UIScrollView::new(mtm);
-    scroll.setShowsHorizontalScrollIndicator(false);
-    scroll.setDirectionalLockEnabled(true);
-    let row = horizontal(16.0, mtm);
-    row.setAlignment(UIStackViewAlignment::Top);
-    row.setDirectionalLayoutMargins(insets(0.0, 32.0, 0.0, 32.0));
-    row.setLayoutMarginsRelativeArrangement(true);
-    row.setTranslatesAutoresizingMaskIntoConstraints(false);
-    scroll.addSubview(&row);
-    let content = scroll.contentLayoutGuide();
     let height = (width * 1.5).round();
-    activate(
-        &[
-            scroll
-                .heightAnchor()
-                .constraintEqualToConstant(height + 85.0),
-            row.topAnchor()
-                .constraintEqualToAnchor(&content.topAnchor()),
-            row.bottomAnchor()
-                .constraintEqualToAnchor(&content.bottomAnchor()),
-            row.leadingAnchor()
-                .constraintEqualToAnchor(&content.leadingAnchor()),
-            row.trailingAnchor()
-                .constraintEqualToAnchor(&content.trailingAnchor()),
-            row.heightAnchor()
-                .constraintEqualToAnchor(&scroll.frameLayoutGuide().heightAnchor()),
-        ],
-        mtm,
-    );
+    let (scroll, row) = cover_rail(height + 85.0, 16.0, mtm);
     for book in books {
         let tile = vertical(5.0, mtm);
         tile.setAlignment(UIStackViewAlignment::Leading);
-        let cover = cover_view(store, book, width, height, mtm);
+        let cover = cover_view(store, book, width, height, CoverStyle::Fit, mtm);
         let info = vertical(6.0, mtm);
         info.addArrangedSubview(&cover);
         let labels = vertical(2.0, mtm);
@@ -820,4 +816,38 @@ fn shelf(
         row.addArrangedSubview(&tile);
     }
     scroll
+}
+
+fn cover_rail(
+    height: f64,
+    spacing: f64,
+    mtm: MainThreadMarker,
+) -> (Retained<UIScrollView>, Retained<UIStackView>) {
+    let scroll = UIScrollView::new(mtm);
+    scroll.setShowsHorizontalScrollIndicator(false);
+    scroll.setDirectionalLockEnabled(true);
+    let row = horizontal(spacing, mtm);
+    row.setAlignment(UIStackViewAlignment::Top);
+    row.setDirectionalLayoutMargins(insets(0.0, 32.0, 0.0, 32.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    row.setTranslatesAutoresizingMaskIntoConstraints(false);
+    scroll.addSubview(&row);
+    let content = scroll.contentLayoutGuide();
+    activate(
+        &[
+            scroll.heightAnchor().constraintEqualToConstant(height),
+            row.topAnchor()
+                .constraintEqualToAnchor(&content.topAnchor()),
+            row.bottomAnchor()
+                .constraintEqualToAnchor(&content.bottomAnchor()),
+            row.leadingAnchor()
+                .constraintEqualToAnchor(&content.leadingAnchor()),
+            row.trailingAnchor()
+                .constraintEqualToAnchor(&content.trailingAnchor()),
+            row.heightAnchor()
+                .constraintEqualToAnchor(&scroll.frameLayoutGuide().heightAnchor()),
+        ],
+        mtm,
+    );
+    (scroll, row)
 }
