@@ -72,6 +72,11 @@ fn main() {
 
     let contents = load_chapter(&mut book, 2).unwrap();
     let pages = layout_chapter(&contents, &spec, &mut shape);
+    assert!(
+        contents.iter().any(|block| matches!(&block.kind,
+            BlockKind::Paragraph { text, .. } if text == "Comments & Questions")),
+        "contents entries should decode XML entities"
+    );
     for phrase in ["Brontë", "EDITOR’S", "[1850]", "‘WUTHERING"] {
         let mut seen = false;
         for block in &contents {

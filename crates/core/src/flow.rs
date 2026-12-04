@@ -517,24 +517,10 @@ fn push_collapsed(buffer: &mut String, text: &str) {
     }
 }
 
-/// XHTML 里常见的 HTML 命名实体，XML 解析器本身不认识。
+// XHTML 正文常用 HTML 的命名实体（`&nbsp;`、`&mdash;`），XML 只认五个预定义实体，
+// 所以开着 quick-xml 的 `escape-html`，两套一起认。
 fn unescape(text: &BytesText) -> String {
-    let unescaped = text.unescape_with(|entity| match entity {
-        "nbsp" => Some("\u{a0}"),
-        "ensp" => Some("\u{2002}"),
-        "emsp" => Some("\u{2003}"),
-        "mdash" => Some("—"),
-        "ndash" => Some("–"),
-        "hellip" => Some("…"),
-        "ldquo" => Some("“"),
-        "rdquo" => Some("”"),
-        "lsquo" => Some("‘"),
-        "rsquo" => Some("’"),
-        "middot" => Some("·"),
-        "copy" => Some("©"),
-        _ => None,
-    });
-    match unescaped {
+    match text.unescape() {
         Ok(text) => text.into_owned(),
         Err(_) => String::from_utf8_lossy(text).into_owned(),
     }
