@@ -2585,6 +2585,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "imagesize",
+ "objc2-core-foundation",
  "percent-encoding",
  "quick-xml 0.37.5",
  "rusqlite",

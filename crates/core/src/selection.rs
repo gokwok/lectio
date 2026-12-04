@@ -1,0 +1,194 @@
+use std::ops::Range;
+
+use objc2_core_foundation::{
+    CFIndex, CFLocale, CFRange, CFString, CFStringTokenizer, kCFStringTokenizerUnitWordBoundary,
+};
+
+use crate::flow::{Block, BlockKind, Locator};
+
+/// 一章内的半开字符区间，使用与 `Locator` 和 `Page` 相同的偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    spine_index: usize,
+    start: usize,
+    end: usize,
+}
+
+impl Selection {
+    pub fn new(spine_index: usize, range: Range<usize>) -> Option<Self> {
+        (range.start <= range.end).then_some(Self {
+            spine_index,
+            start: range.start,
+            end: range.end,
+        })
+    }
+
+    pub fn spine_index(self) -> usize {
+        self.spine_index
+    }
+
+    pub fn range(self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    pub fn start_locator(self) -> Locator {
+        Locator {
+            spine_index: self.spine_index,
+            char_offset: self.start,
+        }
+    }
+
+    pub fn end_locator(self) -> Locator {
+        Locator {
+            spine_index: self.spine_index,
+            char_offset: self.end,
+        }
+    }
+
+    pub fn extend(fixed: Locator, dragged: usize) -> Self {
+        Self {
+            spine_index: fixed.spine_index,
+            start: fixed.char_offset.min(dragged),
+            end: fixed.char_offset.max(dragged),
+        }
+    }
+
+    pub fn text(self, blocks: &[Block]) -> String {
+        if self.start == self.end {
+            return String::new();
+        }
+        let first = blocks
+            .partition_point(|block| block.offset <= self.start)
+            .saturating_sub(1);
+        let mut selected = String::new();
+        for block in &blocks[first..] {
+            if block.offset >= self.end {
+                break;
+            }
+            for (offset, text) in text_segments(block).into_iter().flatten() {
+                if offset >= self.end {
+                    break;
+                }
+                let start = self.start.saturating_sub(offset);
+                let end = self.end - offset;
+                let mut indices = text.char_indices();
+                let Some((start_byte, _)) = indices.nth(start) else {
+                    continue;
+                };
+                let end_byte = indices
+                    .nth(end - start - 1)
+                    .map_or(text.len(), |(byte, _)| byte);
+                if !selected.is_empty() {
+                    selected.push('\n');
+                }
+                selected.push_str(&text[start_byte..end_byte]);
+            }
+        }
+        selected
+    }
+}
+
+pub fn word_at(blocks: &[Block], at: Locator) -> Option<Selection> {
+    let last = blocks.last()?;
+    let chapter_end = last.offset + last.char_len();
+    if at.char_offset > chapter_end {
+        return None;
+    }
+    // 页面的章末插入点落在最后一个字符之后。
+    let target = at.char_offset.min(chapter_end.checked_sub(1)?);
+    let index = blocks
+        .partition_point(|block| block.offset <= target)
+        .checked_sub(1)?;
+    let (offset, text) = text_segments(&blocks[index])
+        .into_iter()
+        .flatten()
+        .take_while(|&(offset, _)| offset <= target)
+        .last()?;
+    let range = word_range(text, target - offset)?;
+    Selection::new(at.spine_index, offset + range.start..offset + range.end)
+}
+
+fn word_range(text: &str, target: usize) -> Option<Range<usize>> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.get(target)?;
+
+    let mut utf16_offsets = Vec::with_capacity(chars.len() + 1);
+    let mut utf16_offset: CFIndex = 0;
+    for c in &chars {
+        utf16_offsets.push(utf16_offset);
+        utf16_offset += c.len_utf16() as CFIndex;
+    }
+    utf16_offsets.push(utf16_offset);
+
+    let string = CFString::from_str(text);
+    let locale_id = CFString::from_static_str("zh-Hans");
+    let locale = CFLocale::new(None, Some(&locale_id))?;
+    // SAFETY: 字符串和区域设置有效，范围是整个字符串，None 使用系统分配器。
+    let tokenizer = unsafe {
+        CFStringTokenizer::new(
+            None,
+            Some(&string),
+            CFRange {
+                location: 0,
+                length: string.length(),
+            },
+            kCFStringTokenizerUnitWordBoundary,
+            Some(&locale),
+        )
+    }?;
+
+    let token_at = |index: usize| {
+        if tokenizer
+            .go_to_token_at_index(utf16_offsets[index])
+            .is_empty()
+        {
+            return None;
+        }
+        let range = tokenizer.current_token_range();
+        let start = utf16_offsets.binary_search(&range.location).ok()?;
+        let end = utf16_offsets
+            .binary_search(&range.location.checked_add(range.length)?)
+            .ok()?;
+        let range = start..end;
+        range.contains(&index).then_some(range)
+    };
+    let current = token_at(target);
+    if current
+        .as_ref()
+        .is_some_and(|range| chars[range.clone()].iter().any(|c| c.is_alphanumeric()))
+    {
+        return current;
+    }
+
+    // 标点或空白就近取词，等距取前一个；整段无词时才取最近的可见符号。
+    let nearest = |matches: fn(char) -> bool| {
+        let before = chars[..target].iter().rposition(|&c| matches(c));
+        let after = chars[target..]
+            .iter()
+            .position(|&c| matches(c))
+            .map(|index| target + index);
+        before
+            .into_iter()
+            .chain(after)
+            .min_by_key(|&index| index.abs_diff(target))
+    };
+    token_at(nearest(char::is_alphanumeric).or_else(|| nearest(|c| !c.is_whitespace()))?)
+}
+
+fn text_segments(block: &Block) -> [Option<(usize, &str)>; 2] {
+    match &block.kind {
+        BlockKind::Heading { number, title, .. } => {
+            let number = number.as_deref();
+            let title_offset = block.offset + number.map_or(0, |text| text.chars().count());
+            [
+                number.map(|text| (block.offset, text)),
+                Some((title_offset, title)),
+            ]
+        }
+        BlockKind::Paragraph { text, .. } => [Some((block.offset, text)), None],
+        BlockKind::Image { caption, .. } => [
+            caption.as_deref().map(|text| (block.offset + 1, text)),
+            None,
+        ],
+    }
+}
