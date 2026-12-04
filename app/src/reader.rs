@@ -23,6 +23,7 @@ use crate::theme::{THEMES, Theme};
 mod chrome;
 #[cfg(target_os = "ios")]
 mod probe;
+mod search;
 
 pub const FONT_SIZES: [f32; 9] = [14.0, 15.5, 17.0, 18.5, 20.2, 22.0, 24.0, 26.5, 29.0];
 const DEFAULT_FONT_STEP: usize = 4;
@@ -58,6 +59,7 @@ pub enum Overlay {
     Chrome,
     Contents,
     Settings,
+    Search,
 }
 
 /// Line Guide 把其余各行压暗的档位（"…"菜单里的 Background Dimming）。
@@ -158,6 +160,9 @@ pub struct Reader {
     /// 上一次开或关 Line Guide 的时刻和那时引导条所在的行：压暗照着它淡入淡出。
     guide_toggled: (Instant, usize),
     dimming: Dimming,
+    search: search::Search,
+    /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
+    mark: Option<(usize, Range<usize>)>,
 }
 
 impl Reader {
@@ -223,6 +228,14 @@ impl Reader {
             guide: None,
             guide_toggled: (now - FADE, 0),
             dimming: Dimming::High,
+            search: search::Search {
+                query: SharedString::default(),
+                found: Vec::new(),
+                searching: false,
+                recent: Vec::new(),
+                task: Task::ready(()),
+            },
+            mark: None,
         })
     }
 
@@ -438,6 +451,14 @@ impl Reader {
         self.overlay_from = self.overlay;
         self.overlay = overlay;
         self.overlay_changed = Instant::now();
+        // 菜单收起的空隙里按下、面板出来后才抬起的触摸不再算点按，否则它会把 overlay 改回 None，
+        // 面板开着却不再刷新（模拟器上点完 Search Book 立刻点搜索框时遇到过）。
+        if matches!(
+            overlay,
+            Overlay::Contents | Overlay::Settings | Overlay::Search
+        ) {
+            self.turn.drag = None;
+        }
     }
 
     /// 界面栏或书签按钮此刻显现了多少，0 到 1，过渡期间按 ease-out 走完 `duration`。
@@ -458,6 +479,7 @@ impl Reader {
             return;
         };
         self.go_to(next);
+        self.mark = None;
         // 往回翻时引导条接着读的顺序停在上一页的末行。
         if !forward
             && self.guide.is_some()
@@ -526,9 +548,12 @@ impl Reader {
         let x = f32::from(event.position.x);
         match event.phase {
             TouchPhase::Started => {
-                // 目录和设置面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
+                // 目录、设置和搜索面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
                 // 这时落下的触摸不能翻书，也不能把 overlay 改回 None、让面板还开着状态却已经关了。
-                if matches!(self.overlay, Overlay::Contents | Overlay::Settings) {
+                if matches!(
+                    self.overlay,
+                    Overlay::Contents | Overlay::Settings | Overlay::Search
+                ) {
                     return;
                 }
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
@@ -765,6 +790,7 @@ impl Reader {
         folio_opacity: f32,
         height: f32,
         band: Option<Band>,
+        mark: Option<Range<usize>>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme();
         let pages = self.pages(at.spine).cloned();
@@ -825,6 +851,29 @@ impl Reader {
                                 }
                             }
                         };
+                        // 搜索命中垫在字底下，像系统的查找高亮。
+                        if let Some(mark) = mark {
+                            for rect in
+                                page.rects(mark.start.max(page.start), mark.end.min(page.end))
+                            {
+                                window.paint_quad(
+                                    gpui::fill(
+                                        gpui::Bounds::new(
+                                            bounds.origin
+                                                + point(px(rect.x - 1.0), px(rect.y - 1.0)),
+                                            gpui::size(px(rect.width + 2.0), px(rect.height + 2.0)),
+                                        ),
+                                        Rgba {
+                                            r: 1.0,
+                                            g: 0.8,
+                                            b: 0.0,
+                                            a: 0.4,
+                                        },
+                                    )
+                                    .corner_radii(px(3.0)),
+                                );
+                            }
+                        }
                         paint_glyphs(window, 0..usize::MAX);
                         let Some(band) = band else {
                             return;
@@ -997,6 +1046,9 @@ impl Render for Reader {
             if self.overlay == Overlay::Settings {
                 crate::native::update_settings(self.native_settings(now));
             }
+            if self.overlay == Overlay::Search {
+                crate::native::update_search(&self.native_search());
+            }
         }
 
         // 整设备像素对齐：页面停在小数位置时，所有字形都会按新的亚像素位置重新光栅化。
@@ -1053,11 +1105,14 @@ impl Render for Reader {
             .relative()
             .overflow_hidden()
             .bg(theme.background())
-            .children(
-                pages
-                    .into_iter()
-                    .map(|(at, dx, band)| self.page_view(at, dx, folio, height, band)),
-            )
+            .children(pages.into_iter().map(|(at, dx, band)| {
+                let mark = self
+                    .mark
+                    .as_ref()
+                    .filter(|(spine, _)| *spine == at.spine)
+                    .map(|(_, range)| range.clone());
+                self.page_view(at, dx, folio, height, band, mark)
+            }))
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))

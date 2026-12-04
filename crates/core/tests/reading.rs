@@ -5,6 +5,7 @@ use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font,
 use lectio_core::epub::Epub;
 use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
 use lectio_core::library::{Bookmark, Library, book_id, bookmark_date};
+use lectio_core::search::search_chapter;
 use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 // 塑形要用真的 CoreText。macOS 的平台对象只能在主线程创建，所以这个测试不用 libtest 的线程池（harness = false）。
@@ -15,6 +16,7 @@ fn main() {
     open_book_paginate_and_jump(&text_system);
     let book = paginate_whole_book_like_apple_books(&text_system);
     point_at_lines_and_phrases(&book);
+    search_the_book_like_apple_books(&book);
     reopen_where_the_reader_left_off(&text_system);
     eprintln!("reading: ok");
 }
@@ -62,8 +64,9 @@ fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
     assert!(more_pages[page].start <= target && target < more_pages[page].end);
 }
 
-/// 排好的一章：纯文本和各页。
+/// 排好的一章：块流、纯文本和各页。
 struct Chapter {
+    blocks: Vec<Block>,
     text: Vec<char>,
     pages: Vec<Page>,
 }
@@ -113,6 +116,7 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) -> Vec<Ch
         next_page += pages.len();
         chapters.push(Chapter {
             text: chapter_text(&blocks),
+            blocks,
             pages,
         });
     }
@@ -150,6 +154,55 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) -> Vec<Ch
         );
     }
     chapters
+}
+
+/// 搜“白痴”：结果按书中顺序，页码和所在句子与录屏第 44–47 秒的列表一致，命中处能在页上画出来，
+/// 一处不漏（主角后来就叫这个名字，全书 771 处）。
+fn search_the_book_like_apple_books(book: &[Chapter]) {
+    let mut results = Vec::new();
+    let mut first_page = 1;
+    for chapter in book {
+        let hits = search_chapter(&chapter.blocks, "白痴");
+        let query: Vec<char> = "白痴".chars().collect();
+        let occurrences = chapter.text.windows(2).filter(|w| *w == query).count();
+        assert_eq!(hits.len(), occurrences, "每一处都找到");
+        for hit in hits {
+            assert_eq!(chapter.text[hit.start..hit.end], query);
+            assert_eq!(&hit.sentence[hit.hit.clone()], "白痴");
+            let page = page_for(&chapter.pages, hit.start);
+            let rects = chapter.pages[page].rects(hit.start, hit.end);
+            assert!((1..=2).contains(&rects.len()) && rects.iter().all(|r| r.width > 0.0));
+            results.push((first_page + page, hit.sentence));
+        }
+        first_page += chapter.pages.len();
+    }
+    let expected = [
+        (
+            55,
+            "那个女人已经走了，自己就是一个白痴，跑到这种没有一个人在的地方。",
+        ),
+        (
+            77,
+            "刚才莫名其妙的就把这个小女婴带了过来，可就算再白痴的人也知道，他是不可能带着这个女婴到处跑的。",
+        ),
+        (100, "「白痴，狗娘养的，兔崽子，吃白饭的。」"),
+        (259, "「呵，不会是个白痴吧？」"),
+        (
+            260,
+            "店主人看这小乞丐莫非真的是一个白痴不成，也没心思和他搅，随手拿了一个手提袋扔向小乞丐，呵斥他快点滚。",
+        ),
+        (264, "「你这个白痴！"),
+        (265, "他们呵斥道：「妈的白痴，冷的东西还拿出来？"),
+    ];
+    let shown: Vec<(usize, &str)> = results
+        .iter()
+        .take(expected.len())
+        .map(|(page, sentence)| (*page, sentence.as_str()))
+        .collect();
+    assert_eq!(shown, expected);
+    // 第八条在录屏里只露出页码。
+    assert_eq!(results[7].0, 266);
+    assert_eq!(results.len(), 771);
 }
 
 /// 行引导、搜索命中和选择都靠页上的行：每一页的行从上到下首尾相接，覆盖页上的全部文字；

@@ -1,17 +1,18 @@
 //! 原生 UIKit 视图层。GPUI 画不到原生视图上面，所以玻璃按钮和按钮上的图标、菜单、分享面板、
-//! 目录和设置两个面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
+//! 目录、搜索和设置三个面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
 //! 用户的操作作为 `Event` 交回 Reader。
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -19,28 +20,32 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSIndexPathUIKitAdditions, NSTextAlignment, UIAction, UIActivityViewController,
+    NSIndexPathUIKitAdditions, NSLayoutConstraint, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSTextAlignment, UIAction, UIActivityIndicatorView,
+    UIActivityIndicatorViewStyle, UIActivityViewController,
     UIAdaptivePresentationControllerDelegate, UIBackgroundConfiguration, UIButton,
     UIButtonConfiguration, UIButtonConfigurationCornerStyle, UIButtonConfigurationTitleAlignment,
     UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
     UIContextMenuConfigurationElementOrder, UIControlEvents, UICornerConfiguration, UIEdgeInsets,
     UIEvent, UIFont, UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightBold,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageRenderingMode,
-    UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator,
-    UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits,
-    UIPresentationController, UIScreen, UIScrollViewContentInsetAdjustmentBehavior,
-    UIScrollViewDelegate, UISegmentedControl, UISheetPresentationControllerDetent, UISlider,
-    UITableView, UITableViewCell, UITableViewCellSeparatorStyle, UITableViewCellStyle,
-    UITableViewDataSource, UITableViewDelegate, UITableViewStyle, UIUserInterfaceStyle, UIView,
-    UIViewAutoresizing, UIViewController,
+    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGlassEffect,
+    UIGlassEffectStyle, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
+    UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel,
+    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
+    UIMenuOptions, UIMutableTraits, UIPresentationController, UIScreen,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
+    UIScrollViewKeyboardDismissMode, UISegmentedControl, UISheetPresentationControllerDetent,
+    UISlider, UITableView, UITableViewCell, UITableViewCellSelectionStyle,
+    UITableViewCellSeparatorStyle, UITableViewCellStyle, UITableViewDataSource,
+    UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle, UITextField, UITextInput,
+    UIUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController, UIVisualEffectView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::reader::{Dimming, Reader};
 use crate::theme::Theme;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Event {
     ToggleBookmark,
     Share,
@@ -59,6 +64,12 @@ pub enum Event {
     LineGuideOn,
     Dimming(Dimming),
     LineGuideOff,
+    OpenSearch,
+    /// 在搜索框里按了搜索键或点了一条最近搜索。空串表示框被清空了，列表回到最近搜索。
+    Search(SharedString),
+    ClearRecentSearches,
+    /// 点了一条搜索结果：命中从 `Locator` 起，到章内偏移 `end` 止。
+    OpenHit(Locator, usize),
 }
 
 /// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -97,6 +108,28 @@ pub struct Settings {
     pub dots: f32,
     pub theme: usize,
     pub dark: bool,
+}
+
+/// 搜索面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新列表。
+#[derive(Clone, PartialEq)]
+pub struct Search {
+    /// 正在显示结果的查询；空串时列表是最近搜索。
+    pub query: SharedString,
+    pub results: Vec<SearchResult>,
+    pub searching: bool,
+    pub recent: Vec<SharedString>,
+    pub dark: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SearchResult {
+    pub chapter: SharedString,
+    pub page: Option<usize>,
+    pub sentence: SharedString,
+    /// 命中在 `sentence` 里的字节范围，加粗。
+    pub hit: Range<usize>,
+    pub target: Locator,
+    pub end: usize,
 }
 
 #[derive(Clone, PartialEq)]
@@ -304,13 +337,13 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
 }
 
 /// “…”菜单，照录屏第 16 秒：上面一排 Line Guide、Share，下面 Contents、Search Book、Themes & Settings。
-/// 搜索还没做，先灰着。Line Guide 开着时那一项展开成子菜单（录屏第 24 秒）：压暗档位和 Turn Off Line Guide。
+/// Line Guide 开着时那一项展开成子菜单（录屏第 24 秒）：压暗档位和 Turn Off Line Guide。
 fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIMenu> {
     let line_guide = match line_guide {
         None => Retained::into_super(menu_item(
             "Line Guide",
             LINE_GUIDE_SYMBOL,
-            Some(Event::LineGuideOn),
+            Event::LineGuideOn,
             mtm,
         )),
         Some(current) => {
@@ -322,7 +355,7 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
             ]
             .into_iter()
             .map(|(dimming, title)| {
-                let item = menu_item(title, "", Some(Event::Dimming(dimming)), mtm);
+                let item = menu_item(title, "", Event::Dimming(dimming), mtm);
                 if dimming == current {
                     item.setState(UIMenuElementState::On);
                 }
@@ -339,7 +372,7 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
                     mtm,
                 ))
             };
-            let turn_off = menu_item("Turn Off Line Guide", "", Some(Event::LineGuideOff), mtm);
+            let turn_off = menu_item("Turn Off Line Guide", "", Event::LineGuideOff, mtm);
             Retained::into_super(UIMenu::menuWithTitle_image_identifier_options_children(
                 &NSString::from_str("Line Guide"),
                 symbol(LINE_GUIDE_SYMBOL, MENU_SYMBOL).as_deref(),
@@ -360,12 +393,7 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
         UIMenuOptions::DisplayInline,
         &NSArray::from_retained_slice(&[
             line_guide,
-            Retained::into_super(menu_item(
-                "Share",
-                "square.and.arrow.up",
-                Some(Event::Share),
-                mtm,
-            )),
+            Retained::into_super(menu_item("Share", "square.and.arrow.up", Event::Share, mtm)),
         ]),
         mtm,
     );
@@ -376,14 +404,19 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
             Retained::into_super(menu_item(
                 "Contents",
                 "list.bullet.rectangle.portrait",
-                Some(Event::OpenContents),
+                Event::OpenContents,
                 mtm,
             )),
-            Retained::into_super(menu_item("Search Book", "magnifyingglass", None, mtm)),
+            Retained::into_super(menu_item(
+                "Search Book",
+                "magnifyingglass",
+                Event::OpenSearch,
+                mtm,
+            )),
             Retained::into_super(menu_item(
                 "Themes & Settings",
                 "textformat.size",
-                Some(Event::OpenSettings),
+                Event::OpenSettings,
                 mtm,
             )),
         ]),
@@ -393,24 +426,15 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
 
 const LINE_GUIDE_SYMBOL: &str = "text.line.magnify";
 
-/// `event` 为 None 的项是还没做的功能，显示成禁用。`symbol` 为空时不带图标。
-fn menu_item(
-    title: &str,
-    symbol: &str,
-    event: Option<Event>,
-    mtm: MainThreadMarker,
-) -> Retained<UIAction> {
-    let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-        if let Some(event) = event {
-            emit(event);
-        }
-    });
+/// `symbol` 为空时不带图标。
+fn menu_item(title: &str, symbol: &str, event: Event, mtm: MainThreadMarker) -> Retained<UIAction> {
+    let handler = RcBlock::new(move |_: NonNull<UIAction>| emit(event.clone()));
     let image = if symbol.is_empty() {
         None
     } else {
         self::symbol(symbol, MENU_SYMBOL)
     };
-    let item = unsafe {
+    unsafe {
         UIAction::actionWithTitle_image_identifier_handler(
             &NSString::from_str(title),
             image.as_deref(),
@@ -418,11 +442,7 @@ fn menu_item(
             RcBlock::as_ptr(&handler),
             mtm,
         )
-    };
-    if event.is_none() {
-        item.setAttributes(UIMenuElementAttributes::Disabled);
     }
-    item
 }
 
 fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {
@@ -522,6 +542,11 @@ enum SheetContent {
     Settings {
         views: SettingsViews,
         shown: Settings,
+    },
+    Search {
+        list: Retained<SearchList>,
+        table: Retained<UITableView>,
+        bar: SearchBar,
     },
 }
 
@@ -869,6 +894,756 @@ pub fn close_sheet() {
     }
 }
 
+// 搜索面板，量自录屏第 38.5–48.4 秒（f038500、f043750、f046000，crops/search_*）。面板顶边 y≈63，以下相对面板：
+// 标题“Search Book”17pt 中心 y=42；标题下 y=74 一条分隔线，列表从这里起。
+// 结果行：章名 15pt 粗体，中心离行顶 33；页码灰色，右缘离屏幕右边 37；句子 15pt，首行中心离行顶 58，
+// 末行中心离下一条分隔线 30；文字左缘 36，分隔线 x 36–420。“Searching...”一行高 68。
+// 搜索框是玻璃胶囊，高 48：空闲时 x 28–412、底边离屏幕底 28；有字或在输入时右边让出一个 48 的玻璃 ✕，隔 12；
+// 键盘起来时左右缩到 8，底边在键盘顶上 8。框里放大镜中心离左边 21，文字从 42 起，麦克风中心离右边 29，⊗ 离右边 24。
+const SEARCH_TITLE_Y: f64 = 42.0;
+const SEARCH_LIST_TOP: f64 = 74.0;
+const RESULT_INSET: f64 = 36.0;
+const RESULT_SEPARATOR_TRAILING: f64 = 20.0;
+const RESULT_PAGE_TRAILING: f64 = 37.0;
+const RESULT_TITLE_TOP: f64 = 22.0;
+const RESULT_SENTENCE_TOP: f64 = 47.0;
+const RESULT_BOTTOM: f64 = 23.0;
+const STATUS_ROW: f64 = 68.0;
+const RECENT_ROW: f64 = 48.0;
+const RECENT_HEADER: f64 = 56.0;
+const SEARCH_BAR: f64 = 48.0;
+const SEARCH_INSET: f64 = 28.0;
+const SEARCH_EDITING_INSET: f64 = 8.0;
+const SEARCH_GAP: f64 = 12.0;
+const ABOVE_KEYBOARD: f64 = 8.0;
+const SEARCH_TEXT_X: f64 = 42.0;
+
+/// 搜索框和它旁边的 ✕。框里的几样东西跟着框的宽度伸缩，框和 ✕ 的位置由 `lay_out_search_bar` 摆。
+#[derive(Clone)]
+struct SearchBar {
+    sheet: Retained<UIView>,
+    glass: Retained<UIVisualEffectView>,
+    field: Retained<UITextField>,
+    mic: Retained<UIButton>,
+    clear: Retained<UIButton>,
+    close: Retained<UIButton>,
+}
+
+define_class!(
+    /// 搜索列表的数据源和代理：第 0 节是结果（没有查询时是最近搜索），第 1 节是“Searching...”或“No Results”。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioSearchList"]
+    #[ivars = RefCell<Search>]
+    struct SearchList;
+
+    unsafe impl NSObjectProtocol for SearchList {}
+
+    unsafe impl UITableViewDataSource for SearchList {
+        #[unsafe(method(numberOfSectionsInTableView:))]
+        fn sections(&self, _table: &UITableView) -> NSInteger {
+            2
+        }
+
+        #[unsafe(method(tableView:numberOfRowsInSection:))]
+        fn rows(&self, _table: &UITableView, section: NSInteger) -> NSInteger {
+            let search = self.ivars().borrow();
+            let rows = match section {
+                0 if search.query.is_empty() => search.recent.len(),
+                0 => search.results.len(),
+                _ => usize::from(has_status_row(&search)),
+            };
+            rows as NSInteger
+        }
+
+        #[unsafe(method_id(tableView:cellForRowAtIndexPath:))]
+        fn cell(&self, table: &UITableView, index_path: &NSIndexPath) -> Retained<UITableViewCell> {
+            let mtm = self.mtm();
+            let search = self.ivars().borrow();
+            let width = table.bounds().size.width;
+            let row = index_path.row() as usize;
+            let cell = match index_path.section() {
+                0 if search.query.is_empty() => {
+                    search.recent.get(row).map(|query| recent_cell(query, mtm))
+                }
+                0 => search
+                    .results
+                    .get(row)
+                    .map(|result| result_cell(result, width, mtm)),
+                _ => Some(status_cell(search.searching, width, mtm)),
+            };
+            cell.unwrap_or_else(|| UITableViewCell::new(mtm))
+        }
+    }
+
+    unsafe impl UIScrollViewDelegate for SearchList {}
+
+    unsafe impl UITableViewDelegate for SearchList {
+        #[unsafe(method(tableView:heightForRowAtIndexPath:))]
+        fn height(&self, table: &UITableView, index_path: &NSIndexPath) -> CGFloat {
+            let search = self.ivars().borrow();
+            match index_path.section() {
+                0 if search.query.is_empty() => RECENT_ROW,
+                0 => search.results.get(index_path.row() as usize).map_or(0.0, |result| {
+                    RESULT_SENTENCE_TOP
+                        + sentence_height(result, table.bounds().size.width, self.mtm())
+                        + RESULT_BOTTOM
+                }),
+                _ => STATUS_ROW,
+            }
+        }
+
+        #[unsafe(method(tableView:didSelectRowAtIndexPath:))]
+        fn select(&self, table: &UITableView, index_path: &NSIndexPath) {
+            table.deselectRowAtIndexPath_animated(index_path, true);
+            if index_path.section() != 0 {
+                return;
+            }
+            let row = index_path.row() as usize;
+            let event = {
+                let search = self.ivars().borrow();
+                if search.query.is_empty() {
+                    search.recent.get(row).cloned().map(Event::Search)
+                } else {
+                    search
+                        .results
+                        .get(row)
+                        .map(|result| Event::OpenHit(result.target, result.end))
+                }
+            };
+            let Some(event) = event else {
+                return;
+            };
+            // 点最近搜索：查询填回框里再搜一遍。
+            if let (Event::Search(query), Some(bar)) = (&event, search_bar()) {
+                bar.field.setText(Some(&NSString::from_str(query)));
+                bar.field.resignFirstResponder();
+                lay_out_search_bar(&bar);
+            }
+            emit(event);
+        }
+    }
+);
+
+fn has_status_row(search: &Search) -> bool {
+    !search.query.is_empty() && (search.searching || search.results.is_empty())
+}
+
+/// 从底部弹出搜索面板：标题，下面是列表，底部是玻璃搜索框。框不自动聚焦：录屏里面板落定后
+/// 框在底部停了半秒（38.6–39.0），点了它键盘才起来。
+pub fn open_search(search: Search) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(root) = root_controller() else {
+        return;
+    };
+    let Some(root_view) = root.view() else {
+        return;
+    };
+    let controller = UIViewController::new(mtm);
+    let Some(view) = controller.view() else {
+        return;
+    };
+    let width = root_view.bounds().size.width;
+    view.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(width, root_view.bounds().size.height - SHEET_TOP),
+    ));
+    controller.setOverrideUserInterfaceStyle(interface_style(search.dark));
+    view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+
+    let title = label(
+        "Search Book",
+        17.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(
+        CGPoint::new(0.0, SEARCH_TITLE_Y - 11.0),
+        CGSize::new(width, 22.0),
+    ));
+    title.setTextAlignment(NSTextAlignment::Center);
+    title.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    view.addSubview(&title);
+    let rule = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(RESULT_INSET, SEARCH_LIST_TOP - 0.5),
+            CGSize::new(width - RESULT_INSET - RESULT_SEPARATOR_TRAILING, 0.5),
+        ),
+    );
+    rule.setBackgroundColor(Some(&UIColor::separatorColor()));
+    rule.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    view.addSubview(&rule);
+
+    // 列表一直伸到屏幕底，从玻璃搜索框后面滚过（录屏第 46 秒）。
+    let table = UITableView::initWithFrame_style(
+        UITableView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(0.0, SEARCH_LIST_TOP),
+            CGSize::new(width, view.bounds().size.height - SEARCH_LIST_TOP),
+        ),
+        UITableViewStyle::Plain,
+    );
+    table.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    table.setBackgroundColor(Some(&UIColor::clearColor()));
+    table.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
+    let insets = UIEdgeInsets {
+        top: 0.0,
+        left: 0.0,
+        bottom: SEARCH_INSET + SEARCH_BAR + 16.0,
+        right: 0.0,
+    };
+    table.setContentInset(insets);
+    table.setVerticalScrollIndicatorInsets(insets);
+    table.setEstimatedRowHeight(100.0);
+    table.topEdgeEffect().setHidden(true);
+    table.bottomEdgeEffect().setHidden(true);
+    table.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::OnDrag);
+    table.setSeparatorInset(UIEdgeInsets {
+        top: 0.0,
+        left: RESULT_INSET,
+        bottom: 0.0,
+        right: RESULT_SEPARATOR_TRAILING,
+    });
+    let query = search.query.clone();
+    let list = SearchList::alloc(mtm).set_ivars(RefCell::new(search));
+    let list: Retained<SearchList> = unsafe { msg_send![super(list), init] };
+    table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
+    // SAFETY: `list` 由 SHEET 拿着，活得比面板长。
+    unsafe { table.setDelegate(Some(ProtocolObject::from_ref(&*list))) };
+    view.addSubview(&table);
+
+    let bar = search_bar_views(&view, &query, mtm);
+    reload_search(&list, &table, mtm);
+    present(
+        &root,
+        &controller,
+        SheetContent::Search { list, table, bar },
+        mtm,
+    );
+}
+
+/// 建好搜索框和 ✕，竖直位置交给自动布局：平时贴底，键盘起来时跟着键盘顶走，动画也随键盘。
+fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker) -> SearchBar {
+    // 框两边的空白不挡列表：透明浮层只把落在框和 ✕ 上的触摸留下。
+    let row: Retained<Overlay> = unsafe { msg_send![Overlay::alloc(mtm), init] };
+    row.setTranslatesAutoresizingMaskIntoConstraints(false);
+    sheet.addSubview(&row);
+    let keyboard = sheet.keyboardLayoutGuide();
+    keyboard.setUsesBottomSafeArea(false);
+    let resting = row
+        .bottomAnchor()
+        .constraintEqualToAnchor_constant(&sheet.bottomAnchor(), -SEARCH_INSET);
+    resting.setPriority(250.0);
+    NSLayoutConstraint::activateConstraints(
+        &NSArray::from_retained_slice(&[
+            row.leadingAnchor()
+                .constraintEqualToAnchor(&sheet.leadingAnchor()),
+            row.trailingAnchor()
+                .constraintEqualToAnchor(&sheet.trailingAnchor()),
+            row.heightAnchor().constraintEqualToConstant(SEARCH_BAR),
+            row.bottomAnchor()
+                .constraintLessThanOrEqualToAnchor_constant(&keyboard.topAnchor(), -ABOVE_KEYBOARD),
+            row.bottomAnchor()
+                .constraintLessThanOrEqualToAnchor_constant(&sheet.bottomAnchor(), -SEARCH_INSET),
+            resting,
+        ]),
+        mtm,
+    );
+
+    let glass = UIVisualEffectView::initWithEffect(
+        UIVisualEffectView::alloc(mtm),
+        Some(&UIGlassEffect::effectWithStyle(
+            UIGlassEffectStyle::Regular,
+            mtm,
+        )),
+    );
+    glass.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+    // 框里的东西先按 100 宽摆好，之后随框伸缩。
+    glass.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(100.0, SEARCH_BAR),
+    ));
+    let content = glass.contentView();
+    let icon = |name: &str, center_x: f64, mask: UIViewAutoresizing| {
+        let image =
+            UIImageView::initWithImage(UIImageView::alloc(mtm), symbol(name, 17.0).as_deref());
+        // SAFETY: 系统颜色。
+        unsafe { image.setTintColor(Some(&UIColor::labelColor())) };
+        image.setCenter(CGPoint::new(center_x, SEARCH_BAR / 2.0));
+        image.setAutoresizingMask(mask);
+        image
+    };
+    content.addSubview(&icon(
+        "magnifyingglass",
+        21.0,
+        UIViewAutoresizing::FlexibleRightMargin,
+    ));
+
+    let field = UITextField::new(mtm);
+    field.setFrame(CGRect::new(
+        CGPoint::new(SEARCH_TEXT_X, 0.0),
+        CGSize::new(100.0 - SEARCH_TEXT_X - 44.0, SEARCH_BAR),
+    ));
+    field.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    field.setPlaceholder(Some(&NSString::from_str("In this book")));
+    field.setText(Some(&NSString::from_str(query)));
+    field.setFont(Some(&UIFont::systemFontOfSize(17.0)));
+    // UITextField 把 UITextInputTraits 的 setter 转发给内部对象，类上查不到这个方法，objc2 的调试检查会 panic，
+    // 只能不经检查直接发（原型分支实测）。6 是 UIReturnKeySearch；框里没字时搜索键是灰的（录屏第 40 秒）。
+    unsafe {
+        let send: unsafe extern "C" fn(*const AnyObject, Sel, isize) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(Retained::as_ptr(&field).cast(), sel!(setReturnKeyType:), 6);
+        let send: unsafe extern "C" fn(*const AnyObject, Sel, bool) =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(
+            Retained::as_ptr(&field).cast(),
+            sel!(setEnablesReturnKeyAutomatically:),
+            true,
+        );
+    }
+    content.addSubview(&field);
+
+    let trailing = |name: &str, from_right: f64, handler: Box<dyn Fn()>| {
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setImage(symbol(name, 17.0).as_deref());
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        let button = UIButton::buttonWithConfiguration_primaryAction(
+            &configuration,
+            Some(&action(handler, mtm)),
+        );
+        button.setFrame(CGRect::new(
+            CGPoint::new(100.0 - from_right - 20.0, SEARCH_BAR / 2.0 - 20.0),
+            CGSize::new(40.0, 40.0),
+        ));
+        button.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
+        content.addSubview(&button);
+        button
+    };
+    // 麦克风：Apple 图书点它直接听写；UIKit 没有开始听写的公开接口，这里点它只是聚焦，听写用键盘上的麦克风。
+    let mic = trailing(
+        "mic",
+        29.0,
+        Box::new(|| {
+            if let Some(bar) = search_bar() {
+                bar.field.becomeFirstResponder();
+            }
+        }),
+    );
+    let clear = trailing(
+        "xmark.circle.fill",
+        24.0,
+        Box::new(|| {
+            if let Some(bar) = search_bar() {
+                bar.field.setText(None);
+                lay_out_search_bar(&bar);
+                emit(Event::Search(SharedString::default()));
+            }
+        }),
+    );
+    row.addSubview(&glass);
+
+    let close = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
+        Some(&action(|| emit(Event::CloseSheet), mtm)),
+    );
+    row.addSubview(&close);
+
+    let relayout = |field: &UITextField, events: UIControlEvents| {
+        field.addAction_forControlEvents(
+            &action(
+                || {
+                    if let Some(bar) = search_bar() {
+                        lay_out_search_bar(&bar);
+                    }
+                },
+                mtm,
+            ),
+            events,
+        );
+    };
+    relayout(
+        &field,
+        UIControlEvents::EditingDidBegin | UIControlEvents::EditingDidEnd,
+    );
+    // 拼音组字时框里已经有字，⊗ 就换下麦克风（录屏第 41 秒），但选好字之前不算改了查询。
+    field.addAction_forControlEvents(
+        &action(
+            || {
+                let Some(bar) = search_bar() else {
+                    return;
+                };
+                lay_out_search_bar(&bar);
+                if bar.field.markedTextRange().is_none() && field_text(&bar.field).is_empty() {
+                    emit(Event::Search(SharedString::default()));
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::EditingChanged,
+    );
+    // 按键盘上的搜索键：键盘收起，开始搜（录屏第 43.5 秒）。
+    field.addAction_forControlEvents(
+        &action(
+            || {
+                let Some(bar) = search_bar() else {
+                    return;
+                };
+                let text = field_text(&bar.field);
+                if bar.field.markedTextRange().is_none() && !text.is_empty() {
+                    emit(Event::Search(text.into()));
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::EditingDidEndOnExit,
+    );
+
+    let bar = SearchBar {
+        sheet: sheet.clone(),
+        glass,
+        field,
+        mic,
+        clear,
+        close,
+    };
+    lay_out_search_bar_now(&bar);
+    bar
+}
+
+fn field_text(field: &UITextField) -> String {
+    field
+        .text()
+        .map(|text| text.to_string())
+        .unwrap_or_default()
+}
+
+/// 开着的搜索面板的搜索框。只短暂借用 SHEET：框上的回调可能在别处改 SHEET 的途中进来。
+fn search_bar() -> Option<SearchBar> {
+    SHEET.with(|slot| match &slot.borrow().as_ref()?.content {
+        SheetContent::Search { bar, .. } => Some(bar.clone()),
+        _ => None,
+    })
+}
+
+/// 按框里有没有字、在不在输入，摆框、✕、麦克风和 ⊗，带一点动画。
+fn lay_out_search_bar(bar: &SearchBar) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let bar = bar.clone();
+    let animations = RcBlock::new(move || lay_out_search_bar_now(&bar));
+    UIView::animateWithDuration_animations(0.25, &animations, mtm);
+}
+
+fn lay_out_search_bar_now(bar: &SearchBar) {
+    let editing = bar.field.isFirstResponder();
+    let has_text = !field_text(&bar.field).is_empty();
+    let width = bar.sheet.bounds().size.width;
+    let inset = if editing {
+        SEARCH_EDITING_INSET
+    } else {
+        SEARCH_INSET
+    };
+    let show_close = editing || has_text;
+    let field_right = if show_close {
+        width - inset - SEARCH_BAR - SEARCH_GAP
+    } else {
+        width - inset
+    };
+    bar.glass.setFrame(CGRect::new(
+        CGPoint::new(inset, 0.0),
+        CGSize::new(field_right - inset, SEARCH_BAR),
+    ));
+    bar.close.setFrame(CGRect::new(
+        CGPoint::new(width - inset - SEARCH_BAR, 0.0),
+        CGSize::new(SEARCH_BAR, SEARCH_BAR),
+    ));
+    bar.close.setAlpha(if show_close { 1.0 } else { 0.0 });
+    bar.mic.setHidden(has_text);
+    bar.clear.setHidden(!has_text);
+}
+
+/// 面板开着时每帧调用；和上次显示的一样就什么都不做。同一个查询的结果陆续到达时只把新的几行插到末尾，
+/// 不动滚动位置；别的变化整张表重来。
+pub fn update_search(search: &Search) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((controller, list, table)) = SHEET.with(|slot| {
+        let slot = slot.borrow();
+        let sheet = slot.as_ref()?;
+        let SheetContent::Search { list, table, .. } = &sheet.content else {
+            return None;
+        };
+        Some((sheet.controller.clone(), list.clone(), table.clone()))
+    }) else {
+        return;
+    };
+    let previous = {
+        let mut shown = list.ivars().borrow_mut();
+        if *shown == *search {
+            return;
+        }
+        std::mem::replace(&mut *shown, search.clone())
+    };
+    if previous.dark != search.dark {
+        controller.setOverrideUserInterfaceStyle(interface_style(search.dark));
+    }
+    let appended = previous.query == search.query
+        && previous.searching == search.searching
+        && previous.recent == search.recent
+        && search.results.starts_with(&previous.results);
+    if appended && !search.query.is_empty() {
+        let rows: Vec<Retained<NSIndexPath>> = (previous.results.len()..search.results.len())
+            .map(|row| NSIndexPath::indexPathForRow_inSection(row as NSInteger, 0))
+            .collect();
+        table.insertRowsAtIndexPaths_withRowAnimation(
+            &NSArray::from_retained_slice(&rows),
+            UITableViewRowAnimation::None,
+        );
+        return;
+    }
+    reload_search(&list, &table, mtm);
+    if previous.query != search.query {
+        table.setContentOffset(CGPoint::new(0.0, 0.0));
+    }
+}
+
+/// 没有查询时列表顶上是“Recent Searches”和 Clear（录屏第 48.3 秒）；一次都没搜过时什么都没有（第 38.5 秒）。
+fn reload_search(list: &SearchList, table: &UITableView, mtm: MainThreadMarker) {
+    let recent_header = {
+        let search = list.ivars().borrow();
+        search.query.is_empty() && !search.recent.is_empty()
+    };
+    let header = recent_header.then(|| {
+        let width = table.bounds().size.width;
+        let header = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, RECENT_HEADER)),
+        );
+        let title = UILabel::new(mtm);
+        title.setText(Some(&NSString::from_str("Recent Searches")));
+        unsafe {
+            title.setFont(Some(&serif_font(22.0, UIFontWeightBold)));
+            title.setTextColor(Some(&UIColor::labelColor()));
+        }
+        title.setFrame(CGRect::new(
+            CGPoint::new(RESULT_INSET, RECENT_HEADER / 2.0 - 14.0),
+            CGSize::new(width - 2.0 * RESULT_INSET - 60.0, 28.0),
+        ));
+        header.addSubview(&title);
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setTitle(Some(&NSString::from_str("Clear")));
+        configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
+        let clear = UIButton::buttonWithConfiguration_primaryAction(
+            &configuration,
+            Some(&action(|| emit(Event::ClearRecentSearches), mtm)),
+        );
+        clear.sizeToFit();
+        let size = clear.bounds().size;
+        clear.setFrame(CGRect::new(
+            CGPoint::new(
+                width - RESULT_INSET + 12.0 - size.width,
+                RECENT_HEADER / 2.0 - size.height / 2.0,
+            ),
+            size,
+        ));
+        header.addSubview(&clear);
+        header
+    });
+    table.setTableHeaderView(header.as_deref());
+    table.reloadData();
+}
+
+/// 一条结果：章名和页码一行，下面是命中所在的句子，命中加粗。不复用，每行按表宽摆好。
+fn result_cell(
+    result: &SearchResult,
+    width: CGFloat,
+    mtm: MainThreadMarker,
+) -> Retained<UITableViewCell> {
+    let cell = UITableViewCell::initWithStyle_reuseIdentifier(
+        UITableViewCell::alloc(mtm),
+        UITableViewCellStyle::Default,
+        None,
+    );
+    cell.setBackgroundConfiguration(Some(&UIBackgroundConfiguration::clearConfiguration(mtm)));
+    let content = cell.contentView();
+    let page = label(
+        &result.page.map(|page| page.to_string()).unwrap_or_default(),
+        15.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::tertiaryLabelColor(),
+        mtm,
+    );
+    page.sizeToFit();
+    let page_width = page.bounds().size.width;
+    let page_x = width - RESULT_PAGE_TRAILING - page_width;
+    page.setFrame(CGRect::new(
+        CGPoint::new(page_x, RESULT_TITLE_TOP),
+        CGSize::new(page_width, 20.0),
+    ));
+    let title = label(
+        &result.chapter,
+        15.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(
+        CGPoint::new(RESULT_INSET, RESULT_TITLE_TOP),
+        CGSize::new(page_x - 8.0 - RESULT_INSET, 20.0),
+    ));
+    let sentence = sentence_label(result, mtm);
+    let sentence_width = width - 2.0 * RESULT_INSET;
+    let height = sentence
+        .sizeThatFits(CGSize::new(sentence_width, CGFloat::MAX))
+        .height;
+    sentence.setFrame(CGRect::new(
+        CGPoint::new(RESULT_INSET, RESULT_SENTENCE_TOP),
+        CGSize::new(sentence_width, height),
+    ));
+    content.addSubview(&title);
+    content.addSubview(&page);
+    content.addSubview(&sentence);
+    cell
+}
+
+fn sentence_height(result: &SearchResult, width: CGFloat, mtm: MainThreadMarker) -> CGFloat {
+    sentence_label(result, mtm)
+        .sizeThatFits(CGSize::new(width - 2.0 * RESULT_INSET, CGFloat::MAX))
+        .height
+}
+
+fn sentence_label(result: &SearchResult, mtm: MainThreadMarker) -> Retained<UILabel> {
+    let text = styled(
+        &result.sentence,
+        &UIFont::systemFontOfSize(15.0),
+        &UIColor::labelColor(),
+    );
+    let before = result.sentence[..result.hit.start].encode_utf16().count();
+    let hit = result.sentence[result.hit.clone()].encode_utf16().count();
+    // 录屏第 46 秒，句子折行的行距是 20pt，比系统 15pt 字默认的 18pt 宽。
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineSpacing(2.0);
+    // SAFETY: 字体属性的值是 UIFont，段落属性的值是 NSParagraphStyle。
+    unsafe {
+        text.addAttribute_value_range(
+            NSFontAttributeName,
+            &UIFont::systemFontOfSize_weight(15.0, UIFontWeightSemibold),
+            NSRange::new(before, hit),
+        );
+        text.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &paragraph,
+            NSRange::new(0, text.length()),
+        );
+    }
+    let label = UILabel::new(mtm);
+    label.setNumberOfLines(0);
+    label.setAttributedText(Some(&text));
+    label
+}
+
+/// 列表末尾的状态行：还在搜时转圈加“Searching...”（录屏第 43.9 秒），搜完一条都没有时是“No Results”。
+fn status_cell(
+    searching: bool,
+    width: CGFloat,
+    mtm: MainThreadMarker,
+) -> Retained<UITableViewCell> {
+    let cell = UITableViewCell::initWithStyle_reuseIdentifier(
+        UITableViewCell::alloc(mtm),
+        UITableViewCellStyle::Default,
+        None,
+    );
+    cell.setBackgroundConfiguration(Some(&UIBackgroundConfiguration::clearConfiguration(mtm)));
+    cell.setSelectionStyle(UITableViewCellSelectionStyle::None);
+    cell.setSeparatorInset(UIEdgeInsets {
+        top: 0.0,
+        left: width,
+        bottom: 0.0,
+        right: 0.0,
+    });
+    let content = cell.contentView();
+    let text = label(
+        if searching {
+            "Searching..."
+        } else {
+            "No Results"
+        },
+        17.0,
+        unsafe { UIFontWeightRegular },
+        &*if searching {
+            UIColor::labelColor()
+        } else {
+            UIColor::secondaryLabelColor()
+        },
+        mtm,
+    );
+    text.sizeToFit();
+    let text_width = text.bounds().size.width;
+    let spinner_width = if searching { 28.0 } else { 0.0 };
+    let x = (width - spinner_width - text_width) / 2.0;
+    text.setFrame(CGRect::new(
+        CGPoint::new(x + spinner_width, STATUS_ROW / 2.0 - 11.0),
+        CGSize::new(text_width, 22.0),
+    ));
+    content.addSubview(&text);
+    if searching {
+        let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
+            UIActivityIndicatorView::alloc(mtm),
+            UIActivityIndicatorViewStyle::Medium,
+        );
+        spinner.setCenter(CGPoint::new(x + 10.0, STATUS_ROW / 2.0));
+        spinner.startAnimating();
+        content.addSubview(&spinner);
+    }
+    cell
+}
+
+/// 一条最近搜索：放大镜加查询。
+fn recent_cell(query: &str, mtm: MainThreadMarker) -> Retained<UITableViewCell> {
+    let cell = UITableViewCell::initWithStyle_reuseIdentifier(
+        UITableViewCell::alloc(mtm),
+        UITableViewCellStyle::Default,
+        None,
+    );
+    cell.setBackgroundConfiguration(Some(&UIBackgroundConfiguration::clearConfiguration(mtm)));
+    let content = cell.contentView();
+    let icon = UIImageView::initWithImage(
+        UIImageView::alloc(mtm),
+        symbol("magnifyingglass", 15.0).as_deref(),
+    );
+    // SAFETY: 系统颜色。
+    unsafe { icon.setTintColor(Some(&UIColor::secondaryLabelColor())) };
+    icon.setCenter(CGPoint::new(RESULT_INSET + 8.0, RECENT_ROW / 2.0));
+    content.addSubview(&icon);
+    let text = label(
+        query,
+        17.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    text.setFrame(CGRect::new(
+        CGPoint::new(RESULT_INSET + 28.0, RECENT_ROW / 2.0 - 11.0),
+        CGSize::new(300.0, 22.0),
+    ));
+    content.addSubview(&text);
+    cell
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_msgSend();
+}
+
 // 设置面板，量自录屏第 52、72 秒（t072、sheet_02）：浮在底部的玻璃面板，左右各缩进 8pt，底边离屏幕 9pt，
 // 顶边在 y=466。iOS 26 的浮动面板按整屏宽 440 排版、再整体缩到 424 宽显示，所以下面的数都是录屏上
 // 量的乘以 440/424，相对面板左上角：
@@ -968,7 +1743,7 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
         let button = UIButton::buttonWithConfiguration_primaryAction(
             &configuration,
-            Some(&action(move || emit(event), mtm)),
+            Some(&action(move || emit(event.clone()), mtm)),
         );
         button.setFrame(CGRect::new(
             CGPoint::new(x, 0.0),

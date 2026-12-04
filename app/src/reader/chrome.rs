@@ -110,7 +110,7 @@ impl Reader {
 
 #[cfg(target_os = "ios")]
 impl Reader {
-    /// 目录和设置面板只经由这里开和关：打开它们的菜单项、面板上的 ✕、点一行、拖下去或点面板外面，都是原生事件。
+    /// 目录、搜索和设置面板只经由这里开和关：打开它们的菜单项、面板上的 ✕、点一行、拖下去或点面板外面，都是原生事件。
     pub fn on_native(&mut self, event: crate::native::Event, cx: &mut gpui::Context<Self>) {
         use crate::native::Event;
         match event {
@@ -157,8 +157,29 @@ impl Reader {
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
             }
+            Event::OpenSearch => {
+                crate::native::open_search(self.native_search());
+                self.set_overlay(Overlay::Search);
+            }
+            Event::Search(query) => self.search(query, cx),
+            Event::ClearRecentSearches => self.search.recent.clear(),
+            // 录屏里没点过结果：照系统的做法关面板、跳到那一页、把命中标出来，再开面板时查询和结果还在。
+            Event::OpenHit(target, end) => {
+                self.jump_to(target);
+                self.mark = Some((target.spine_index, target.char_offset..end));
+                crate::native::close_sheet();
+                self.set_overlay(Overlay::None);
+            }
             // 录屏第 36.3、48.4、91 秒：关掉目录、搜索、设置后界面栏还在。
-            Event::CloseSheet | Event::SheetDismissed => {
+            // 搜索面板上的 ✕ 连查询一起清掉：录屏第 48.3 秒面板滑下途中已经换成 Recent Searches。
+            Event::CloseSheet => {
+                if self.overlay == Overlay::Search {
+                    self.search(gpui::SharedString::default(), cx);
+                }
+                crate::native::close_sheet();
+                self.set_overlay(Overlay::Chrome);
+            }
+            Event::SheetDismissed => {
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::Chrome);
             }
