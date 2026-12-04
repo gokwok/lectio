@@ -2386,6 +2386,8 @@ pub fn open_settings(settings: Settings) {
                 };
                 if let Some(screen) = screen(&slider) {
                     screen.setBrightness(CGFloat::from(slider.value()));
+                    // App 自己改亮度时系统不发 UIScreenBrightnessDidChangeNotification。
+                    emit(Event::Brightness(slider.value()));
                 }
             },
             mtm,
