@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use block2::RcBlock;
-use lectio_core::library::{Book, CollectionKind, LibraryView, Sort};
+use lectio_core::library::{Book, Collection, CollectionKind, LibraryView, Sort};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -350,7 +350,16 @@ define_class!(
             self.with_books(|books| {
                 if let (Some(book), Some(shelf)) = (books.get(row), shelf) {
                     let selected = selection.as_ref().map(|ids| ids.contains(&book.id));
-                    fill_cell(&cell, book, &shelf, selected, size, self.mtm());
+                    // 用户分类页里的书，菜单里多一项"从这个分类移除"。
+                    let collection = shelf
+                        .collection
+                        .as_ref()
+                        .map(|(collection, _)| collection)
+                        .filter(|collection| {
+                            Some(collection.id) == self.ivars().collection
+                                && collection.kind == CollectionKind::User
+                        });
+                    fill_cell(&cell, book, &shelf, collection, selected, size, self.mtm());
                 }
             });
             cell
@@ -487,8 +496,16 @@ impl BookSource {
         if let Some(tabs) = chrome.controller.tabBarController() {
             tabs.setTabBarHidden_animated(on, true);
         }
+        // 分类页多选时不能返回：返回钮藏起来，侧滑返回也关掉，不然回到书库时标签栏还藏着。
+        chrome
+            .controller
+            .navigationItem()
+            .setHidesBackButton_animated(on, true);
         if let Some(navigation) = chrome.controller.navigationController() {
             navigation.setToolbarHidden_animated(!on, true);
+            if let Some(pop) = navigation.interactivePopGestureRecognizer() {
+                pop.setEnabled(!on);
+            }
         }
         self.update_chrome();
         if let Some(grid) = self.ivars().grid.borrow().load() {
@@ -642,7 +659,12 @@ fn library_menu(
 
 /// 每本书的"…"菜单（推断项 I37，样子照主页 Continue 卡片的菜单 N4）：顶上 Share 和 Want to Read 两个图标钮，
 /// 然后 Add to Collection、Mark as Finished，最后红色的 Remove…。
-fn book_menu(book: &Book, shelf: &Shelf, mtm: MainThreadMarker) -> Retained<UIMenu> {
+fn book_menu(
+    book: &Book,
+    shelf: &Shelf,
+    collection: Option<&Collection>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
     let id = book.id.clone();
     let ids = move || vec![id.clone()];
     let share = {
@@ -696,20 +718,27 @@ fn book_menu(book: &Book, shelf: &Shelf, mtm: MainThreadMarker) -> Retained<UIMe
             mtm,
         )
     };
-    let middle = inline_menu(
-        "",
-        &[
-            Retained::into_super(add_to_collection_menu(
-                ids.clone(),
-                || {},
-                false,
-                shelf,
-                mtm,
-            )),
-            Retained::into_super(finish),
-        ],
-        mtm,
-    );
+    let mut middle: Vec<Retained<UIMenuElement>> = vec![
+        Retained::into_super(add_to_collection_menu(
+            ids.clone(),
+            || {},
+            false,
+            shelf,
+            mtm,
+        )),
+        Retained::into_super(finish),
+    ];
+    if let Some(collection) = collection {
+        let ids = ids.clone();
+        let id = collection.id;
+        middle.push(Retained::into_super(menu_action(
+            &format!("Remove from \u{201c}{}\u{201d}", collection.name),
+            "minus.circle",
+            move || emit(ShellEvent::RemoveFromCollection(id, ids())),
+            mtm,
+        )));
+    }
+    let middle = inline_menu("", &middle, mtm);
     let title = book.title.clone();
     let remove = menu_action(
         "Remove…",
@@ -742,8 +771,9 @@ pub(crate) fn add_to_collection_menu(
         .collections
         .iter()
         .filter(|collection| {
-            collection.kind == CollectionKind::User
-                || (want_to_read && collection.kind == CollectionKind::WantToRead)
+            !collection.hidden
+                && (collection.kind == CollectionKind::User
+                    || (want_to_read && collection.kind == CollectionKind::WantToRead))
         })
         .map(|collection| {
             let ids = ids.clone();
@@ -1008,6 +1038,7 @@ fn fill_cell(
     cell: &UICollectionViewCell,
     book: &Book,
     shelf: &Shelf,
+    collection: Option<&Collection>,
     selected: Option<bool>,
     size: CGSize,
     mtm: MainThreadMarker,
@@ -1017,7 +1048,7 @@ fn fill_cell(
         view.removeFromSuperview();
     }
     content.setAlpha(if selected == Some(false) { 0.4 } else { 1.0 });
-    let more = book_button(book, shelf, mtm);
+    let more = book_button(book, shelf, collection, mtm);
     match shelf.view {
         LibraryView::Grid => {
             let frame = CGRect::new(
@@ -1182,12 +1213,17 @@ fn caption(book: &Book, x: CGFloat, y: CGFloat, mtm: MainThreadMarker) -> Retain
 }
 
 /// 每本书的"…"。
-fn book_button(book: &Book, shelf: &Shelf, mtm: MainThreadMarker) -> Retained<UIButton> {
+fn book_button(
+    book: &Book,
+    shelf: &Shelf,
+    collection: Option<&Collection>,
+    mtm: MainThreadMarker,
+) -> Retained<UIButton> {
     let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
     configuration.setImage(symbol("ellipsis", 15.0).as_deref());
     configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
     let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
-    button.setMenu(Some(&book_menu(book, shelf, mtm)));
+    button.setMenu(Some(&book_menu(book, shelf, collection, mtm)));
     button.setShowsMenuAsPrimaryAction(true);
     button
 }
