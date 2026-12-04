@@ -1,23 +1,35 @@
-//! 原生 UIKit 视图层。GPUI 画不到原生视图上面，所以玻璃按钮和按钮上的图标、菜单、分享面板都用 UIKit。
-//! Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
+//! 原生 UIKit 视图层。GPUI 画不到原生视图上面，所以玻璃按钮和按钮上的图标、菜单、分享面板、
+//! 目录面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
 //! 用户的操作作为 `Event` 交回 Reader。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use gpui::{AsyncApp, Bounds, Context, Pixels, WeakEntity, Window};
+use gpui::{AsyncApp, Bounds, Context, Pixels, SharedString, WeakEntity, Window};
+use lectio_core::flow::Locator;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSLocale, NSString};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{
+    NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSRange, NSString,
+};
 use objc2_ui_kit::{
-    UIAction, UIActivityViewController, UIButton, UIButtonConfiguration, UIColor,
-    UIContextMenuConfigurationElementOrder, UIControlEvents, UIEvent, UIImage,
-    UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight,
-    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIMenuElementSize, UIMenuOptions, UIUserInterfaceStyle, UIView,
+    NSDirectionalEdgeInsets, NSForegroundColorAttributeName, NSIndexPathUIKitAdditions,
+    NSTextAlignment, UIAction, UIActivityViewController, UIAdaptivePresentationControllerDelegate,
+    UIBackgroundConfiguration, UIButton, UIButtonConfiguration, UIColor,
+    UIContentUnavailableConfiguration, UIContentUnavailableView,
+    UIContextMenuConfigurationElementOrder, UIControlEvents, UIEdgeInsets, UIEvent, UIFont,
+    UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightRegular, UIFontWeightSemibold,
+    UIImage, UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight,
+    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement,
+    UIMenuElementAttributes, UIMenuElementSize, UIMenuOptions, UIPresentationController,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UISegmentedControl,
+    UITableView, UITableViewCell, UITableViewCellSeparatorStyle, UITableViewCellStyle,
+    UITableViewDataSource, UITableViewDelegate, UITableViewStyle, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -30,6 +42,12 @@ pub enum Event {
     Share,
     OpenContents,
     OpenSettings,
+    /// 面板上的 ✕。
+    CloseSheet,
+    /// 用户把面板拖下去关掉了。代码关面板时不发。
+    SheetDismissed,
+    /// 点了目录里的一章或一张书签卡片。
+    Jump(Locator),
 }
 
 /// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -43,6 +61,33 @@ pub struct Chrome {
     pub bookmark_opacity: f32,
     pub bookmarked: bool,
     pub dark: bool,
+}
+
+/// 目录面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新视图。
+#[derive(Clone, PartialEq)]
+pub struct Contents {
+    pub title: SharedString,
+    /// 当前页码和全书页数。前面有章节还没排好时不知道。
+    pub position: Option<(usize, usize)>,
+    pub chapters: Vec<Chapter>,
+    pub current_chapter: Option<usize>,
+    pub bookmarks: Vec<BookmarkCard>,
+    pub dark: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Chapter {
+    pub title: SharedString,
+    pub page: Option<usize>,
+    pub target: Locator,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct BookmarkCard {
+    pub title: SharedString,
+    pub date: String,
+    pub page: Option<usize>,
+    pub target: Locator,
 }
 
 struct Views {
@@ -64,6 +109,7 @@ struct Sink {
 thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
     static VIEWS: RefCell<Option<Views>> = const { RefCell::new(None) };
+    static CONTENTS: RefCell<Option<ContentsSheet>> = const { RefCell::new(None) };
 }
 
 pub fn listen(cx: &mut Context<Reader>) {
@@ -136,13 +182,19 @@ pub fn chrome(window: &Window, chrome: Chrome) {
                 .setConfiguration(Some(&glass_configuration(image.as_deref(), mtm)));
         }
         if previous.is_none_or(|previous| previous.dark != chrome.dark) {
-            views.overlay.setOverrideUserInterfaceStyle(if chrome.dark {
-                UIUserInterfaceStyle::Dark
-            } else {
-                UIUserInterfaceStyle::Light
-            });
+            views
+                .overlay
+                .setOverrideUserInterfaceStyle(interface_style(chrome.dark));
         }
     });
+}
+
+fn interface_style(dark: bool) -> UIUserInterfaceStyle {
+    if dark {
+        UIUserInterfaceStyle::Dark
+    } else {
+        UIUserInterfaceStyle::Light
+    }
 }
 
 define_class!(
@@ -346,6 +398,600 @@ pub fn share(text: &str) {
         )
     };
     root.presentViewController_animated_completion(&sheet, true, None);
+}
+
+// 目录面板，量自录屏第 30、34 秒（t030、t034）。面板顶边在 y≈63，以下坐标都相对面板左上角：
+// ✕ 圆心 (41, 41)；书名中心 y=34，“Page 5 of 702”中心 y=50；分段控件 x 25–415、中心 y=89、高 31；
+// 列表从 y=117 起，滚上去的行在这里齐齐切掉，没有渐隐也没有分隔线；行高 52，文字左缘 25，页码右缘 x=407，分隔线 x 25–415，当前章的底色左右各缩进 12、圆角 14。
+// 书签卡片高 71、左右缩进 8、彼此隔 8、圆角 20；标题 17pt、中心离卡片顶 27；日期 15pt、中心离卡片顶 49；
+// 页码右缘离卡片右边 19。
+const SHEET_TOP: f64 = 63.0;
+const SHEET_CLOSE: f64 = 41.0;
+const SHEET_TITLE_Y: f64 = 34.0;
+const SHEET_POSITION_Y: f64 = 50.0;
+const LIST_INSET: f64 = 25.0;
+const PAGE_TRAILING: f64 = 33.0;
+const SEGMENTS_Y: f64 = 89.0;
+const SEGMENTS_HEIGHT: f64 = 31.0;
+const LIST_TOP: f64 = 117.0;
+/// 列表最后一行下面留出主屏指示条的位置。
+const LIST_BOTTOM: f64 = 40.0;
+const ROW: f64 = 52.0;
+const CARD: f64 = 71.0;
+const CARD_INSET: f64 = 8.0;
+
+/// 弹出着的目录面板。关面板时从这里取出来，只关它自己。
+struct ContentsSheet {
+    controller: Retained<UIViewController>,
+    // 展示代理、数据源都是 UIKit 的弱引用，得有人拿着。
+    _delegate: Retained<SheetDelegate>,
+    list: Retained<ContentsList>,
+    table: Retained<UITableView>,
+    position: Retained<UILabel>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Chapters,
+    Bookmarks,
+    Highlights,
+}
+
+struct ListState {
+    contents: RefCell<Contents>,
+    tab: Cell<Tab>,
+}
+
+define_class!(
+    /// 目录列表的数据源和代理。UIKit 随时会来要行，所以它留着面板正显示的那份内容。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioContentsList"]
+    #[ivars = ListState]
+    struct ContentsList;
+
+    unsafe impl NSObjectProtocol for ContentsList {}
+
+    unsafe impl UITableViewDataSource for ContentsList {
+        #[unsafe(method(tableView:numberOfRowsInSection:))]
+        fn rows(&self, _table: &UITableView, _section: NSInteger) -> NSInteger {
+            let contents = self.ivars().contents.borrow();
+            let rows = match self.ivars().tab.get() {
+                Tab::Chapters => contents.chapters.len(),
+                Tab::Bookmarks => contents.bookmarks.len(),
+                Tab::Highlights => 0,
+            };
+            rows as NSInteger
+        }
+
+        #[unsafe(method_id(tableView:cellForRowAtIndexPath:))]
+        fn cell(
+            &self,
+            _table: &UITableView,
+            index_path: &NSIndexPath,
+        ) -> Retained<UITableViewCell> {
+            let mtm = self.mtm();
+            let contents = self.ivars().contents.borrow();
+            let row = index_path.row() as usize;
+            let cell = match self.ivars().tab.get() {
+                Tab::Chapters => contents.chapters.get(row).map(|chapter| {
+                    chapter_cell(chapter, contents.current_chapter == Some(row), mtm)
+                }),
+                Tab::Bookmarks => contents
+                    .bookmarks
+                    .get(row)
+                    .map(|card| bookmark_cell(card, mtm)),
+                Tab::Highlights => None,
+            };
+            cell.unwrap_or_else(|| UITableViewCell::new(mtm))
+        }
+    }
+
+    unsafe impl UIScrollViewDelegate for ContentsList {}
+
+    unsafe impl UITableViewDelegate for ContentsList {
+        #[unsafe(method(tableView:didSelectRowAtIndexPath:))]
+        fn select(&self, table: &UITableView, index_path: &NSIndexPath) {
+            table.deselectRowAtIndexPath_animated(index_path, true);
+            let row = index_path.row() as usize;
+            let target = {
+                let contents = self.ivars().contents.borrow();
+                match self.ivars().tab.get() {
+                    Tab::Chapters => contents.chapters.get(row).map(|chapter| chapter.target),
+                    Tab::Bookmarks => contents.bookmarks.get(row).map(|card| card.target),
+                    Tab::Highlights => None,
+                }
+            };
+            if let Some(target) = target {
+                emit(Event::Jump(target));
+            }
+        }
+    }
+);
+
+define_class!(
+    /// 面板的展示代理：用户把面板拖下去关掉时告诉 Reader。代码关面板时 UIKit 不调它。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioSheetDelegate"]
+    struct SheetDelegate;
+
+    unsafe impl NSObjectProtocol for SheetDelegate {}
+
+    unsafe impl UIAdaptivePresentationControllerDelegate for SheetDelegate {
+        #[unsafe(method(presentationControllerDidDismiss:))]
+        fn did_dismiss(&self, _presentation: &UIPresentationController) {
+            emit(Event::SheetDismissed);
+        }
+    }
+);
+
+/// 从底部弹出目录面板：标题和页码，Chapters / Bookmarks / Highlights 三个页签，下面是列表。
+/// 页签只活在分段控件里，每次打开都从目录开始，当前章停在第三行。
+pub fn open_contents(contents: Contents) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(root) = root_controller() else {
+        return;
+    };
+    let Some(root_view) = root.view() else {
+        return;
+    };
+    let controller = UIViewController::new(mtm);
+    let Some(view) = controller.view() else {
+        return;
+    };
+    // 先按面板将来的大小摆好，弹出前就能算出列表的初始位置。
+    let width = root_view.bounds().size.width;
+    view.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(width, root_view.bounds().size.height - SHEET_TOP),
+    ));
+    controller.setOverrideUserInterfaceStyle(interface_style(contents.dark));
+    // 面板自带的底色跟着弹出它的那一侧（浅色），深色主题下得自己铺一层，不然白底白字。
+    view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+
+    let table = UITableView::initWithFrame_style(
+        UITableView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(0.0, LIST_TOP),
+            CGSize::new(width, view.bounds().size.height - LIST_TOP),
+        ),
+        UITableViewStyle::Plain,
+    );
+    table.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    table.setBackgroundColor(Some(&UIColor::clearColor()));
+    table.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
+    let insets = UIEdgeInsets {
+        top: 0.0,
+        left: 0.0,
+        bottom: LIST_BOTTOM,
+        right: 0.0,
+    };
+    table.setContentInset(insets);
+    table.setVerticalScrollIndicatorInsets(insets);
+    table.setEstimatedRowHeight(0.0);
+    table.topEdgeEffect().setHidden(true);
+    table.setSeparatorInset(UIEdgeInsets {
+        top: 0.0,
+        left: LIST_INSET,
+        bottom: 0.0,
+        right: LIST_INSET,
+    });
+    let title = contents.title.clone();
+    let position = contents.position;
+    let list = ContentsList::alloc(mtm).set_ivars(ListState {
+        contents: RefCell::new(contents),
+        tab: Cell::new(Tab::Chapters),
+    });
+    let list: Retained<ContentsList> = unsafe { msg_send![super(list), init] };
+    table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
+    // SAFETY: `list` 由 CONTENTS 拿着，活得比面板长。
+    unsafe { table.setDelegate(Some(ProtocolObject::from_ref(&*list))) };
+    view.addSubview(&table);
+
+    let header = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, LIST_TOP)),
+    );
+    header.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+
+    let close = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
+        Some(&action(|| emit(Event::CloseSheet), mtm)),
+    );
+    close.setFrame(CGRect::new(
+        CGPoint::new(SHEET_CLOSE - 22.0, SHEET_CLOSE - 22.0),
+        CGSize::new(44.0, 44.0),
+    ));
+    header.addSubview(&close);
+
+    let title = label(
+        &title,
+        15.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    let position_label = label(
+        "",
+        13.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    for (label, center_y) in [(&title, SHEET_TITLE_Y), (&position_label, SHEET_POSITION_Y)] {
+        label.setFrame(CGRect::new(
+            CGPoint::new(90.0, center_y - 10.0),
+            CGSize::new(width - 180.0, 20.0),
+        ));
+        label.setTextAlignment(NSTextAlignment::Center);
+        label.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+        header.addSubview(label);
+    }
+    set_position(&position_label, position);
+
+    let tabs = [
+        (Tab::Chapters, "Chapters"),
+        (Tab::Bookmarks, "Bookmarks"),
+        (Tab::Highlights, "Highlights"),
+    ];
+    let actions: Vec<Retained<UIAction>> = tabs
+        .into_iter()
+        .map(|(tab, title)| {
+            let (list, table) = (list.clone(), table.clone());
+            let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+                list.ivars().tab.set(tab);
+                reload(&list, &table, mtm);
+                scroll_home(&list, &table);
+            });
+            unsafe {
+                UIAction::actionWithTitle_image_identifier_handler(
+                    &NSString::from_str(title),
+                    None,
+                    None,
+                    RcBlock::as_ptr(&handler),
+                    mtm,
+                )
+            }
+        })
+        .collect();
+    let segments = UISegmentedControl::initWithFrame_actions(
+        UISegmentedControl::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(LIST_INSET, SEGMENTS_Y - SEGMENTS_HEIGHT / 2.0),
+            CGSize::new(width - 2.0 * LIST_INSET, SEGMENTS_HEIGHT),
+        ),
+        &NSArray::from_retained_slice(&actions),
+    );
+    segments.setSelectedSegmentIndex(0);
+    segments.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    header.addSubview(&segments);
+    view.addSubview(&header);
+
+    reload(&list, &table, mtm);
+    scroll_home(&list, &table);
+
+    let delegate: Retained<SheetDelegate> = unsafe { msg_send![SheetDelegate::alloc(mtm), init] };
+    if let Some(presentation) = controller.presentationController() {
+        // SAFETY: `delegate` 由 CONTENTS 拿着，活得比面板长。
+        unsafe { presentation.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    }
+    CONTENTS.with(|slot| {
+        *slot.borrow_mut() = Some(ContentsSheet {
+            controller: controller.clone(),
+            _delegate: delegate,
+            list,
+            table,
+            position: position_label,
+        });
+    });
+    root.presentViewController_animated_completion(&controller, true, None);
+}
+
+/// 面板开着时每帧调用；和上次显示的一样就什么都不做。只刷新内容，不动滚动位置和页签。
+pub fn update_contents(contents: &Contents) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((controller, list, table, position)) = CONTENTS.with(|slot| {
+        let slot = slot.borrow();
+        let sheet = slot.as_ref()?;
+        Some((
+            sheet.controller.clone(),
+            sheet.list.clone(),
+            sheet.table.clone(),
+            sheet.position.clone(),
+        ))
+    }) else {
+        return;
+    };
+    let previous = {
+        let mut shown = list.ivars().contents.borrow_mut();
+        if *shown == *contents {
+            return;
+        }
+        std::mem::replace(&mut *shown, contents.clone())
+    };
+    if previous.position != contents.position {
+        set_position(&position, contents.position);
+    }
+    if previous.dark != contents.dark {
+        controller.setOverrideUserInterfaceStyle(interface_style(contents.dark));
+    }
+    if previous.chapters != contents.chapters
+        || previous.current_chapter != contents.current_chapter
+        || previous.bookmarks != contents.bookmarks
+    {
+        reload(&list, &table, mtm);
+    }
+}
+
+/// 关掉目录面板。两次关（先点 ✕ 再收到拖下去的通知，或者反过来）时第二次什么都不做；
+/// 面板已经被拖下去时它不再有 presenting，也什么都不做。只关它自己，不碰别的弹出层。
+pub fn close_contents() {
+    let Some(sheet) = CONTENTS.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    let Some(presenting) = sheet.controller.presentingViewController() else {
+        return;
+    };
+    let ours = presenting
+        .presentedViewController()
+        .is_some_and(|presented| {
+            Retained::as_ptr(&presented) == Retained::as_ptr(&sheet.controller)
+        });
+    if ours {
+        presenting.dismissViewControllerAnimated_completion(true, None);
+    }
+}
+
+/// 按当前页签刷新列表：行高、分隔线、空状态，再重新要一遍行。
+fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
+    let tab = list.ivars().tab.get();
+    let empty = {
+        let contents = list.ivars().contents.borrow();
+        match tab {
+            Tab::Chapters => None,
+            Tab::Bookmarks if !contents.bookmarks.is_empty() => None,
+            Tab::Bookmarks => Some((
+                "No Bookmarks",
+                "Tap the bookmark button while reading to mark a page.",
+            )),
+            Tab::Highlights => Some((
+                "No Highlights or Notes",
+                "Touch and hold a word to start a selection, drag to take in a whole passage, \
+                 then choose Highlight or Note. You can add a note to any highlight later.",
+            )),
+        }
+    };
+    table.setRowHeight(if tab == Tab::Chapters {
+        ROW
+    } else {
+        CARD + CARD_INSET
+    });
+    table.setSeparatorStyle(if tab == Tab::Chapters {
+        UITableViewCellSeparatorStyle::SingleLine
+    } else {
+        UITableViewCellSeparatorStyle::None
+    });
+    let empty = empty.map(|(title, detail)| empty_state(title, detail, mtm));
+    table.setBackgroundView(empty.as_deref().map(|view| &**view));
+    table.reloadData();
+}
+
+/// 目录让当前章停在第三行，上面露出前两章；书签和高亮从头显示。
+fn scroll_home(list: &ContentsList, table: &UITableView) {
+    let (rows, rows_above) = {
+        let contents = list.ivars().contents.borrow();
+        match list.ivars().tab.get() {
+            Tab::Chapters => (
+                contents.chapters.len(),
+                contents.current_chapter.unwrap_or(0).saturating_sub(2),
+            ),
+            Tab::Bookmarks => (contents.bookmarks.len(), 0),
+            Tab::Highlights => (0, 0),
+        }
+    };
+    let end =
+        (rows as CGFloat * table.rowHeight() + LIST_BOTTOM - table.bounds().size.height).max(0.0);
+    let y = (rows_above as CGFloat * table.rowHeight()).min(end);
+    table.setContentOffset(CGPoint::new(0.0, y));
+}
+
+/// 目录的一行。和书签卡片一样不复用，两个标签按位置摆好：系统的列表配置按安全区排版，
+/// 伸到主屏指示条底下的几行文字会被往上挤。
+fn chapter_cell(
+    chapter: &Chapter,
+    current: bool,
+    mtm: MainThreadMarker,
+) -> Retained<UITableViewCell> {
+    let cell = UITableViewCell::initWithStyle_reuseIdentifier(
+        UITableViewCell::alloc(mtm),
+        UITableViewCellStyle::Default,
+        None,
+    );
+    let background = UIBackgroundConfiguration::clearConfiguration(mtm);
+    if current {
+        background.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
+        background.setCornerRadius(14.0);
+        background.setBackgroundInsets(NSDirectionalEdgeInsets {
+            top: 0.0,
+            leading: 12.0,
+            bottom: 0.0,
+            trailing: 12.0,
+        });
+    }
+    cell.setBackgroundConfiguration(Some(&background));
+    let content = cell.contentView();
+    let width = content.bounds().size.width;
+    let page = label(
+        &chapter
+            .page
+            .map(|page| page.to_string())
+            .unwrap_or_default(),
+        15.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::tertiaryLabelColor(),
+        mtm,
+    );
+    page.sizeToFit();
+    let page_width = page.bounds().size.width;
+    let page_x = width - PAGE_TRAILING - page_width;
+    page.setFrame(CGRect::new(
+        CGPoint::new(page_x, ROW / 2.0 - 10.0),
+        CGSize::new(page_width, 20.0),
+    ));
+    page.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
+    let title = label(
+        &chapter.title,
+        15.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(
+        CGPoint::new(LIST_INSET, ROW / 2.0 - 10.0),
+        CGSize::new(page_x - 8.0 - LIST_INSET, 20.0),
+    ));
+    title.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    content.addSubview(&title);
+    content.addSubview(&page);
+    cell
+}
+
+/// 书签卡片。卡片只有几张，不复用：每张新建，三个标签按位置摆好，跟着卡片宽度伸缩。
+fn bookmark_cell(card: &BookmarkCard, mtm: MainThreadMarker) -> Retained<UITableViewCell> {
+    let cell = UITableViewCell::initWithStyle_reuseIdentifier(
+        UITableViewCell::alloc(mtm),
+        UITableViewCellStyle::Default,
+        None,
+    );
+    let background = UIBackgroundConfiguration::clearConfiguration(mtm);
+    background.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
+    background.setCornerRadius(20.0);
+    background.setBackgroundInsets(NSDirectionalEdgeInsets {
+        top: 0.0,
+        leading: CARD_INSET,
+        bottom: CARD_INSET,
+        trailing: CARD_INSET,
+    });
+    cell.setBackgroundConfiguration(Some(&background));
+    let content = cell.contentView();
+    let width = content.bounds().size.width;
+    let regular = unsafe { UIFontWeightRegular };
+    let page = label(
+        &card.page.map(|page| page.to_string()).unwrap_or_default(),
+        17.0,
+        regular,
+        &UIColor::tertiaryLabelColor(),
+        mtm,
+    );
+    page.sizeToFit();
+    let page_width = page.bounds().size.width;
+    let page_x = width - CARD_INSET - 19.0 - page_width;
+    page.setFrame(CGRect::new(
+        CGPoint::new(page_x, 27.0 - 11.0),
+        CGSize::new(page_width, 22.0),
+    ));
+    page.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
+    let title = label(&card.title, 17.0, regular, &UIColor::labelColor(), mtm);
+    title.setFrame(CGRect::new(
+        CGPoint::new(LIST_INSET, 27.0 - 11.0),
+        CGSize::new(page_x - 8.0 - LIST_INSET, 22.0),
+    ));
+    title.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    let date = label(
+        &card.date,
+        15.0,
+        regular,
+        &UIColor::tertiaryLabelColor(),
+        mtm,
+    );
+    date.setFrame(CGRect::new(
+        CGPoint::new(LIST_INSET, 49.0 - 10.0),
+        CGSize::new(width - 2.0 * LIST_INSET, 20.0),
+    ));
+    date.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    for label in [&page, &title, &date] {
+        content.addSubview(label);
+    }
+    cell
+}
+
+/// 空列表的提示，放在面板正中。标题是衬线体：Apple 图书用的是 New York（录屏第 34 秒）。
+fn empty_state(
+    title: &str,
+    detail: &str,
+    mtm: MainThreadMarker,
+) -> Retained<UIContentUnavailableView> {
+    let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
+    configuration.setText(Some(&NSString::from_str(title)));
+    let system = UIFont::systemFontOfSize_weight(22.0, unsafe { UIFontWeightRegular });
+    let serif = unsafe { system.fontDescriptor() }
+        .fontDescriptorWithDesign(unsafe { UIFontDescriptorSystemDesignSerif });
+    if let Some(serif) = serif {
+        configuration
+            .textProperties()
+            .setFont(&UIFont::fontWithDescriptor_size(&serif, 22.0));
+    }
+    configuration.setSecondaryText(Some(&NSString::from_str(detail)));
+    configuration.setDirectionalLayoutMargins(NSDirectionalEdgeInsets {
+        top: 0.0,
+        leading: 38.0,
+        bottom: 0.0,
+        trailing: 38.0,
+    });
+    let secondary = configuration.secondaryTextProperties();
+    secondary.setFont(&UIFont::systemFontOfSize_weight(15.0, unsafe {
+        UIFontWeightRegular
+    }));
+    secondary.setColor(&UIColor::secondaryLabelColor());
+    UIContentUnavailableView::initWithConfiguration(
+        UIContentUnavailableView::alloc(mtm),
+        &configuration,
+    )
+}
+
+/// “Page 5 of 702”：“Page”是次要的灰色，页码是正文色（录屏第 30 秒）。
+fn set_position(label: &UILabel, position: Option<(usize, usize)>) {
+    let Some((number, total)) = position else {
+        label.setAttributedText(None);
+        return;
+    };
+    let text = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(&format!("Page {number} of {total}")),
+    );
+    // SAFETY: 前景色属性的值就是 UIColor。
+    unsafe {
+        text.addAttribute_value_range(
+            NSForegroundColorAttributeName,
+            &UIColor::secondaryLabelColor(),
+            NSRange::new(0, 4),
+        );
+    }
+    label.setAttributedText(Some(&text));
+}
+
+fn label(
+    text: &str,
+    size: CGFloat,
+    weight: UIFontWeight,
+    color: &UIColor,
+    mtm: MainThreadMarker,
+) -> Retained<UILabel> {
+    let label = UILabel::new(mtm);
+    label.setText(Some(&NSString::from_str(text)));
+    // SAFETY: 字体和颜色都是系统给的现成对象。
+    unsafe {
+        label.setFont(Some(&UIFont::systemFontOfSize_weight(size, weight)));
+        label.setTextColor(Some(color));
+    }
+    label
 }
 
 /// GPUI 窗口的根控制器，原生面板都从它弹出。只短暂借用 `VIEWS`：弹出面板时 UIKit 可能回调进来。

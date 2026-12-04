@@ -5,7 +5,14 @@ use gpui::{
     rgb, rgba, svg,
 };
 
+#[cfg(target_os = "ios")]
+use lectio_core::flow::Locator;
+#[cfg(target_os = "ios")]
+use lectio_core::library::bookmark_date;
+
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
+#[cfg(target_os = "ios")]
+use super::{Overlay, Position};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -104,15 +111,82 @@ impl Reader {
 
 #[cfg(target_os = "ios")]
 impl Reader {
+    /// 目录面板只经由这里开和关：打开它的菜单项、它自己的 ✕、点一行、拖下去，都是原生事件。
     pub fn on_native(&mut self, event: crate::native::Event, cx: &mut gpui::Context<Self>) {
         use crate::native::Event;
         match event {
             Event::ToggleBookmark => self.toggle_bookmark(),
             Event::Share => crate::native::share(&self.title),
-            Event::OpenContents => self.open_contents(),
-            Event::OpenSettings => self.set_overlay(super::Overlay::Settings),
+            Event::OpenContents => {
+                crate::native::open_contents(self.native_contents());
+                self.set_overlay(Overlay::Contents);
+            }
+            Event::OpenSettings => self.set_overlay(Overlay::Settings),
+            Event::Jump(target) => {
+                self.jump_to(target);
+                crate::native::close_contents();
+                self.set_overlay(Overlay::None);
+            }
+            Event::CloseSheet | Event::SheetDismissed => {
+                crate::native::close_contents();
+                self.set_overlay(Overlay::None);
+            }
         }
         cx.notify();
+    }
+
+    /// 目录面板要显示的全部内容。
+    pub(super) fn native_contents(&self) -> crate::native::Contents {
+        use crate::native::{BookmarkCard, Chapter, Contents};
+        let now = super::unix_now();
+        let utc_offset = local_utc_offset(now);
+        let chapters = self
+            .toc
+            .iter()
+            .map(|(title, spine)| Chapter {
+                title: title.clone(),
+                page: self.page_number(Position {
+                    spine: *spine,
+                    page: 0,
+                }),
+                target: Locator {
+                    spine_index: *spine,
+                    char_offset: 0,
+                },
+            })
+            .collect();
+        let bookmarks = self
+            .bookmarks
+            .iter()
+            .map(|bookmark| {
+                let target = bookmark.locator;
+                let title = self
+                    .toc
+                    .iter()
+                    .rfind(|(_, spine)| *spine <= target.spine_index)
+                    .map_or_else(|| self.title.clone(), |(title, _)| title.clone());
+                let page = self.pages(target.spine_index).and_then(|pages| {
+                    self.page_number(Position {
+                        spine: target.spine_index,
+                        page: super::page_for(pages, target.char_offset),
+                    })
+                });
+                BookmarkCard {
+                    title,
+                    date: bookmark_date(bookmark.created_at, now, utc_offset),
+                    page,
+                    target,
+                }
+            })
+            .collect();
+        Contents {
+            title: self.title.clone(),
+            position: self.page_number(self.at).zip(self.total_pages()),
+            chapters,
+            current_chapter: self.current_toc(),
+            bookmarks,
+            dark: self.theme().dark,
+        }
     }
 
     /// 原生玻璃按钮的位置和样子。`controls` 是 ✕ 和“…”的显现程度，`bookmark` 是书签的。
@@ -143,6 +217,19 @@ impl Reader {
             dark: self.theme().dark,
         }
     }
+}
+
+/// 本地时间比 UTC 快的秒数，书签卡片上的“Today”按本地日历算。标准库没有时区，直接问 C 库；
+/// Apple 平台的 localtime_r 线程安全。
+#[cfg(target_os = "ios")]
+fn local_utc_offset(now: i64) -> i64 {
+    let time: libc::time_t = now;
+    // SAFETY: localtime_r 只写入传进去的 tm；全零的 tm 是合法的初值。
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut local) }.is_null() {
+        return 0;
+    }
+    local.tm_gmtoff
 }
 
 /// 界面栏上的圆形按钮。iOS 26 的 Liquid Glass 要原生视图，第一阶段用 GPUI 画：

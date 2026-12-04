@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Result, anyhow};
 use gpui::{
     App, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Hitbox, HitboxBehavior, Image,
-    ImageFormat, IntoElement, Render, ScrollHandle, SharedString, SpringConfig, SpringState, Task,
-    TextRun, TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font,
-    img, point, prelude::*, px,
+    ImageFormat, IntoElement, Render, SharedString, SpringConfig, SpringState, Task, TextRun,
+    TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img,
+    point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
@@ -18,7 +18,6 @@ use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layou
 use crate::theme::{THEMES, Theme};
 
 mod chrome;
-mod contents;
 #[cfg(target_os = "ios")]
 mod probe;
 mod settings;
@@ -56,13 +55,6 @@ pub enum Overlay {
     Chrome,
     Contents,
     Settings,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ContentsTab {
-    Chapters,
-    Bookmarks,
-    Highlights,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,10 +103,9 @@ pub struct Reader {
     title: SharedString,
     /// 目录项的标题和它指向的 spine 项。
     toc: Vec<(SharedString, usize)>,
-    toc_scroll: ScrollHandle,
     epub: Arc<Mutex<Epub>>,
     serif_family: SharedString,
-    /// 西文衬线：Paper 主题名和目录空状态的标题用它（Apple 用的是 New York）。
+    /// 西文衬线：Paper 主题名用它（Apple 用的是 New York）。
     display_serif: SharedString,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     images: HashMap<String, Arc<Image>>,
@@ -130,7 +121,6 @@ pub struct Reader {
     overlay: Overlay,
     overlay_from: Overlay,
     overlay_changed: Instant,
-    contents_tab: ContentsTab,
     theme: usize,
     font_step: usize,
     bookmarks: Vec<Bookmark>,
@@ -175,7 +165,6 @@ impl Reader {
             title: epub.title.clone().into(),
             chapters: vec![None; epub.spine.len()],
             toc,
-            toc_scroll: ScrollHandle::new(),
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
             display_serif: display_serif.into(),
@@ -201,7 +190,6 @@ impl Reader {
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
-            contents_tab: ContentsTab::Chapters,
             theme: DEFAULT_THEME,
             font_step: DEFAULT_FONT_STEP,
             bookmarks,
@@ -304,16 +292,6 @@ impl Reader {
         self.toc
             .iter()
             .rposition(|(_, spine)| *spine <= self.at.spine)
-    }
-
-    fn open_contents(&mut self) {
-        self.contents_tab = ContentsTab::Chapters;
-        // 让当前章停在列表第三行，上面露出前两章。行高固定，直接算偏移：
-        // `scroll_to_top_of_item` 用的是上一帧的行位置，面板正往上滑时会算错。
-        let rows_above = self.current_toc().unwrap_or(0).saturating_sub(2);
-        self.toc_scroll
-            .set_offset(point(px(0.0), px(-(rows_above as f32) * contents::ROW)));
-        self.set_overlay(Overlay::Contents);
     }
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
@@ -791,7 +769,6 @@ impl Render for Reader {
         }
 
         let chrome = self.presence(now, FADE, |o| o == Overlay::Chrome);
-        let contents = self.presence(now, SHEET, |o| o == Overlay::Contents);
         let settings = self.presence(now, SHEET, |o| o == Overlay::Settings);
 
         #[cfg(target_os = "ios")]
@@ -810,6 +787,9 @@ impl Render for Reader {
                 matches!(o, Overlay::Chrome | Overlay::Settings)
             });
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+            if self.overlay == Overlay::Contents {
+                crate::native::update_contents(&self.native_contents());
+            }
         }
 
         // 整设备像素对齐：页面停在小数位置时，所有字形都会按新的亚像素位置重新光栅化。
@@ -841,9 +821,6 @@ impl Render for Reader {
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))
-            })
-            .when(contents > 0.0, |root| {
-                root.child(self.render_contents(contents, width, height, cx))
             })
             .when(settings > 0.0, |root| {
                 root.child(self.render_settings(settings, width, height, cx))
