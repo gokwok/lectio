@@ -2530,8 +2530,11 @@ name = "lectio_core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gpui-pre",
+ "gpui-pre-platform",
  "imagesize",
  "quick-xml 0.37.5",
+ "unicode-linebreak",
  "zip",
 ]
 
