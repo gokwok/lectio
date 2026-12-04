@@ -374,6 +374,7 @@ impl Reader {
                 end: 0,
                 runs: Vec::new(),
                 images: Vec::new(),
+                lines: Vec::new(),
             });
         }
         if spine == self.anchor.spine_index {

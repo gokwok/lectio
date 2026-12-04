@@ -38,11 +38,68 @@ pub struct ShapedGlyph {
 }
 
 /// 一页：页内坐标（原点在页面左上角）的字形和图片，以及这一页覆盖的章内字符区间 `start..end`。
+/// `lines` 按从上到下排列；页内不属于任何一行的字符只有图片占的那一个和段内 `<br/>` 的换行符。
 pub struct Page {
     pub start: usize,
     pub end: usize,
     pub runs: Vec<GlyphRun>,
     pub images: Vec<PageImage>,
+    pub lines: Vec<PageLine>,
+}
+
+/// 排好的一行，页内坐标。`top..bottom` 是行框（相邻两行的行框首尾相接），`ascent`、`descent` 是字体从基线
+/// 往上、往下的高度。`carets[i]` 是字符 `start + i` 之前的插入点的 x，共 `end - start + 1` 个：两端对齐
+/// 加进来的字间空白归前一个字符，行尾的空格宽度为零。
+pub struct PageLine {
+    pub start: usize,
+    pub end: usize,
+    pub top: f32,
+    pub bottom: f32,
+    pub baseline: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub carets: Vec<f32>,
+}
+
+impl Page {
+    /// 章内字符区间 `start..end` 在这一页上的矩形，每行一个，高度是字体的上下高度。
+    pub fn rects(&self, start: usize, end: usize) -> Vec<Rect> {
+        self.lines
+            .iter()
+            .filter_map(|line| {
+                let from = start.max(line.start);
+                let to = end.min(line.end);
+                if from >= to {
+                    return None;
+                }
+                let left = line.carets[from - line.start];
+                let right = line.carets[to - line.start];
+                Some(Rect {
+                    x: left,
+                    y: line.baseline - line.ascent,
+                    width: right - left,
+                    height: line.ascent + line.descent,
+                })
+            })
+            .collect()
+    }
+
+    /// 页内一点对应的插入点（章内字符偏移）：先取竖直方向最近的一行，再取这一行里最近的插入点。
+    /// 页上没有文字时返回 None。
+    pub fn offset_at(&self, x: f32, y: f32) -> Option<usize> {
+        let distance = |line: &PageLine| (line.top - y).max(y - line.bottom).max(0.0);
+        let line = self
+            .lines
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let nearest = line
+            .carets
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
+            .map_or(0, |(index, _)| index);
+        Some(line.start + nearest)
+    }
 }
 
 pub struct GlyphRun {
@@ -263,16 +320,19 @@ struct TextStyle {
     indent: bool,
 }
 
-/// 一行排好的字。`x` 相对正文区左缘，`baseline` 相对行框顶部。
+/// 一行排好的字。`x` 和 `carets` 相对正文区左缘，`baseline` 相对行框顶部。
 struct Line {
     space_before: f32,
     height: f32,
     baseline: f32,
+    ascent: f32,
+    descent: f32,
     size: f32,
     ink: Ink,
     start: usize,
     end: usize,
     glyphs: Vec<LineGlyph>,
+    carets: Vec<f32>,
 }
 
 struct LineGlyph {
@@ -319,15 +379,27 @@ fn set_segment(
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let char_count = chars.len();
     if char_count == 0 {
+        let indent = if style.indent {
+            INDENT_EMS * style.size
+        } else {
+            0.0
+        };
+        let x = match style.align {
+            Align::Center => width / 2.0,
+            Align::Justify | Align::Start => indent,
+        };
         lines.push(Line {
             space_before: 0.0,
             height: style.line_height,
             baseline,
+            ascent: shaped.ascent,
+            descent: shaped.descent,
             size: style.size,
             ink: style.ink,
             start: offset,
             end: offset,
             glyphs: Vec::new(),
+            carets: vec![x],
         });
         return;
     }
@@ -399,48 +471,56 @@ fn set_segment(
         let visible_end = trim_end(end, start);
         let natural = char_x[visible_end] - char_x[start];
 
-        let in_line: Vec<usize> = (0..shaped.glyphs.len())
-            .filter(|&g| glyph_chars[g] >= start && glyph_chars[g] < visible_end)
-            .collect();
         // 两端对齐：余量平均分到字间；拉丁字母、数字之间不加，免得单词被拉散。
         // 缩进的两个全角位也参与分配，量自 Apple 图书（t008 首行缩进约 2.1em）。
-        let stretchable = |g: usize| {
-            let previous = chars[glyph_chars[g].saturating_sub(1)].1;
-            let current = chars[glyph_chars[g]].1;
-            !(previous.is_ascii_alphanumeric() && current.is_ascii_alphanumeric())
+        let stretchable = |c: usize| {
+            c > start
+                && !(chars[c - 1].1.is_ascii_alphanumeric() && chars[c].1.is_ascii_alphanumeric())
         };
         let indent_slots = if indent > 0.0 { INDENT_EMS } else { 0.0 };
-        let gaps =
-            in_line.iter().skip(1).filter(|&&g| stretchable(g)).count() as f32 + indent_slots;
+        let gaps = (start..visible_end).filter(|&c| stretchable(c)).count() as f32 + indent_slots;
         let (shift, extra) = match style.align {
             Align::Justify if !last && gaps > 0.0 => (0.0, (available - natural) / gaps),
             Align::Center => ((available - natural) / 2.0, 0.0),
             Align::Justify | Align::Start => (0.0, 0.0),
         };
 
-        let mut glyphs = Vec::with_capacity(in_line.len());
+        // 每个字符左缘的 x；行尾的空格和行末都落在最后一个可见字符的右缘。
+        let mut carets = Vec::with_capacity(end - start + 1);
         let mut slots = indent_slots;
-        for (position, &g) in in_line.iter().enumerate() {
-            if position > 0 && stretchable(g) {
+        for c in start..visible_end {
+            if stretchable(c) {
                 slots += 1.0;
             }
-            let glyph = &shaped.glyphs[g];
-            glyphs.push(LineGlyph {
-                font: glyph.font,
-                id: glyph.id,
-                x: indent + shift + glyph.x - char_x[start] + extra * slots,
-                offset: offset + glyph_chars[g],
-            });
+            carets.push(indent + shift + char_x[c] - char_x[start] + extra * slots);
         }
+        carets.resize(end - start + 1, indent + shift + natural + extra * slots);
+
+        let glyphs = (0..shaped.glyphs.len())
+            .filter(|&g| glyph_chars[g] >= start && glyph_chars[g] < visible_end)
+            .map(|g| {
+                let glyph = &shaped.glyphs[g];
+                let c = glyph_chars[g];
+                LineGlyph {
+                    font: glyph.font,
+                    id: glyph.id,
+                    x: carets[c - start] + glyph.x - char_x[c],
+                    offset: offset + c,
+                }
+            })
+            .collect();
         lines.push(Line {
             space_before: 0.0,
             height: style.line_height,
             baseline,
+            ascent: shaped.ascent,
+            descent: shaped.descent,
             size: style.size,
             ink: style.ink,
             start: offset + start,
             end: offset + end,
             glyphs,
+            carets,
         });
         start = end;
     }
@@ -452,6 +532,7 @@ fn empty_page(offset: usize) -> Page {
         end: offset,
         runs: Vec::new(),
         images: Vec::new(),
+        lines: Vec::new(),
     }
 }
 
@@ -504,7 +585,18 @@ impl Pager {
     fn place_line(&mut self, line: Line) {
         self.y += line.space_before;
         self.mark(line.start, line.end);
-        let baseline = self.content.y + self.y + line.baseline;
+        let top = self.content.y + self.y;
+        let baseline = top + line.baseline;
+        self.page.lines.push(PageLine {
+            start: line.start,
+            end: line.end,
+            top,
+            bottom: top + line.height,
+            baseline,
+            ascent: line.ascent,
+            descent: line.descent,
+            carets: line.carets.iter().map(|x| self.content.x + x).collect(),
+        });
         for glyph in line.glyphs {
             let placed = Glyph {
                 id: glyph.id,

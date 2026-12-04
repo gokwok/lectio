@@ -13,7 +13,8 @@ fn main() {
         gpui_platform::current_platform(true).text_system(),
     ));
     open_book_paginate_and_jump(&text_system);
-    paginate_whole_book_like_apple_books(&text_system);
+    let book = paginate_whole_book_like_apple_books(&text_system);
+    point_at_lines_and_phrases(&book);
     reopen_where_the_reader_left_off(&text_system);
     eprintln!("reading: ok");
 }
@@ -61,9 +62,15 @@ fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
     assert!(more_pages[page].start <= target && target < more_pages[page].end);
 }
 
+/// 排好的一章：纯文本和各页。
+struct Chapter {
+    text: Vec<char>,
+    pages: Vec<Page>,
+}
+
 /// 全书按 App 的默认版式（Calm 主题、20.2pt）分页，章首页码和总页数与 Apple 图书一致。
 /// 页码来自录屏第 29–32 秒的目录；第 19–36、52–53 章在滚动中没露出来。
-fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
+fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) -> Vec<Chapter> {
     // 每段是录屏里连续露出的几章：(第一章的编号, 各章的首页页码)。
     let apple_starts: [(usize, &[usize]); 3] = [
         (
@@ -91,6 +98,7 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
     let mut starts = Vec::new();
     let mut title_page = Vec::new();
     let mut next_page = 1;
+    let mut chapters = Vec::new();
     for spine in 0..book.spine.len() {
         let blocks = load_chapter(&mut book, spine).unwrap();
         starts.push(next_page);
@@ -103,6 +111,10 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
                 .collect();
         }
         next_page += pages.len();
+        chapters.push(Chapter {
+            text: chapter_text(&blocks),
+            pages,
+        });
     }
     // spine 0 是封面，1 是扉页，第 n 章在 spine n + 1。
     let mismatches: Vec<String> = apple_starts
@@ -137,6 +149,113 @@ fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
             "扉页基线 {baseline} ≠ {expected_baseline}"
         );
     }
+    chapters
+}
+
+/// 行引导、搜索命中和选择都靠页上的行：每一页的行从上到下首尾相接，覆盖页上的全部文字；
+/// 点到一个字就得到它的偏移，偏移换回的矩形盖住那个字；一个词跨行时每行一个矩形。
+fn point_at_lines_and_phrases(book: &[Chapter]) {
+    let mut checked_chars = 0;
+    for chapter in book {
+        for page in &chapter.pages {
+            let mut next = page.start;
+            let mut previous_bottom = f32::MIN;
+            for line in &page.lines {
+                assert!(line.top >= previous_bottom - 0.01, "行框重叠");
+                previous_bottom = line.bottom;
+                assert_eq!(line.carets.len(), line.end - line.start + 1);
+                if line.start == line.end {
+                    continue;
+                }
+                // 两行之间只可能隔着段内的换行符和图片占的那个字符。
+                assert!(
+                    chapter.text[next..line.start]
+                        .iter()
+                        .all(|&c| c == '\n' || c == '\u{FFFC}'),
+                    "行 {}..{} 前面漏了 {:?}",
+                    line.start,
+                    line.end,
+                    &chapter.text[next..line.start]
+                );
+                next = line.end;
+                let mut previous_right = f32::MIN;
+                for offset in line.start..line.end {
+                    let [rect] = page.rects(offset, offset + 1)[..] else {
+                        panic!("一个字对应一个矩形");
+                    };
+                    assert!(rect.x >= previous_right - 0.01, "相邻两字的矩形重叠");
+                    previous_right = rect.x + rect.width;
+                    if rect.width == 0.0 {
+                        assert_eq!(chapter.text[offset], ' ', "只有行尾空格没有宽度");
+                        continue;
+                    }
+                    let (x, y) = (rect.x + rect.width * 0.25, rect.y + rect.height / 2.0);
+                    assert!(line.top <= y && y <= line.bottom);
+                    assert_eq!(page.offset_at(x, y), Some(offset), "点到第 {offset} 个字");
+                    checked_chars += 1;
+                }
+            }
+            assert!(
+                chapter.text[next..page.end]
+                    .iter()
+                    .all(|&c| c == '\n' || c == '\u{FFFC}'),
+                "页尾漏了字"
+            );
+            // 每个字形都落在它那个字的矩形里，基线在矩形的上下边之间。
+            for run in &page.runs {
+                for glyph in &run.glyphs {
+                    let [rect] = page.rects(glyph.offset, glyph.offset + 1)[..] else {
+                        panic!("字形 {} 不在任何一行上", glyph.offset);
+                    };
+                    assert!(rect.x - 0.01 <= glyph.x && glyph.x <= rect.x + rect.width);
+                    assert!(rect.y < glyph.y && glyph.y < rect.y + rect.height);
+                    if chapter.text[glyph.offset] >= '\u{2E80}' {
+                        assert!(glyph.x + run.size * 0.95 <= rect.x + rect.width + 0.01);
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked_chars > 200_000, "只查了 {checked_chars} 个字");
+
+    // 全书每一处“白痴”：矩形盖住它的两个字形，一行一个。第 5 章（spine 6）的第一处正好断在行尾。
+    let phrase: Vec<char> = "白痴".chars().collect();
+    let mut rect_counts = Vec::new();
+    for (spine, chapter) in book.iter().enumerate() {
+        for start in (0..chapter.text.len()).filter(|&i| chapter.text[i..].starts_with(&phrase)) {
+            let page = &chapter.pages[page_for(&chapter.pages, start)];
+            if start + 2 > page.end {
+                continue;
+            }
+            let rects = page.rects(start, start + 2);
+            for run in &page.runs {
+                for glyph in run
+                    .glyphs
+                    .iter()
+                    .filter(|g| (start..start + 2).contains(&g.offset))
+                {
+                    assert!(
+                        rects.iter().any(|rect| rect.x - 0.01 <= glyph.x
+                            && glyph.x + run.size * 0.95 <= rect.x + rect.width
+                            && rect.y <= glyph.y - run.size * 0.8
+                            && glyph.y + run.size * 0.1 <= rect.y + rect.height),
+                        "spine {spine} 第 {start} 字的“白痴”没被盖住：{rects:?}"
+                    );
+                }
+            }
+            rect_counts.push((spine, rects.len()));
+        }
+    }
+    assert_eq!(
+        rect_counts.iter().find(|(spine, _)| *spine == 6),
+        Some(&(6, 2))
+    );
+    assert!(rect_counts.iter().any(|&(_, count)| count == 1));
+    assert!(
+        rect_counts
+            .iter()
+            .all(|&(_, count)| count == 1 || count == 2)
+    );
 }
 
 /// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着。
