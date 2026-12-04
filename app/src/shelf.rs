@@ -670,8 +670,7 @@ impl BookSource {
 }
 
 /// 书库右上的"…"菜单（新录屏 `crops/lib_menu.png`）：Grid/List 一组，Sort by… 一组，当前项打勾。
-/// 最上面一组是 Select。最后的 Import Books… 是 Lectio 自己加的：Apple 图书的书从书店来，Lectio 的书只能从文件导入。
-/// Remove Downloads 不做：Lectio 的书都只在本机，没有"删下载、留云端"这回事（推断项 I41）。
+/// Import Books… 留作 Lectio 的本地导入入口。
 fn library_menu(
     shelf: &Shelf,
     select: impl Fn() + 'static,
@@ -707,12 +706,33 @@ fn library_menu(
     });
     let select = menu_action("Select", "checkmark.circle", select, mtm);
     let import = menu_action("Import Books…", "plus", pick_books, mtm);
+    let removal =
+        [("Automatically When Finished", true), ("Manually", false)].map(|(title, on)| {
+            checked(
+                menu_action(
+                    title,
+                    "",
+                    move || emit(ShellEvent::SetRemoveDownloadsWhenFinished(on)),
+                    mtm,
+                ),
+                on == shelf.remove_downloads_when_finished,
+            )
+        });
+    let downloads = UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str("Remove Downloads"),
+        symbol("trash", 0.0).as_deref(),
+        None,
+        UIMenuOptions::SingleSelection,
+        &NSArray::from_retained_slice(&removal),
+        mtm,
+    );
     menu(
         "",
         &[
             Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
             Retained::into_super(inline_menu("", &views, mtm)),
             Retained::into_super(inline_menu("Sort by…", &sorts, mtm)),
+            Retained::into_super(downloads),
             Retained::into_super(import),
         ],
         mtm,
@@ -827,6 +847,15 @@ pub(crate) fn book_menu(
             "Remove from Continue",
             "minus.circle",
             move || emit(ShellEvent::HideFromContinue(id.clone())),
+            mtm,
+        )));
+    }
+    if book.managed_download && book.file.is_some() {
+        let id = book.id.clone();
+        removal.push(Retained::into_super(menu_action(
+            "Remove Download",
+            "arrow.down.circle",
+            move || emit(ShellEvent::RemoveDownloads(vec![id.clone()])),
             mtm,
         )));
     }
@@ -1065,31 +1094,51 @@ pub(crate) fn share_books(books: &[Book]) {
     let Some(top) = top_controller() else {
         return;
     };
-    let folder = std::env::temp_dir().join("Share");
-    let _ = std::fs::create_dir_all(&folder);
-    let urls: Vec<Retained<AnyObject>> = books
+    let folder = tempfile::tempdir().ok();
+    let items: Vec<Retained<AnyObject>> = books
         .iter()
-        .filter_map(|book| {
-            let name: String = book
-                .title
-                .chars()
-                .map(|c| if matches!(c, '/' | ':') { '-' } else { c })
-                .collect();
-            let copy = folder.join(format!("{name}.epub"));
-            std::fs::copy(&book.file, &copy).ok()?;
-            Some(Retained::into_super(Retained::into_super(file_url(&copy))))
+        .enumerate()
+        .map(|(index, book)| {
+            if let (Some(folder), Some(file)) = (&folder, &book.file) {
+                let name: String = book
+                    .title
+                    .chars()
+                    .map(|c| if matches!(c, '/' | ':') { '-' } else { c })
+                    .collect();
+                let directory = folder.path().join(index.to_string());
+                let copy = directory.join(format!("{name}.epub"));
+                if std::fs::create_dir(&directory).is_ok() && std::fs::copy(file, &copy).is_ok() {
+                    return Retained::into_super(Retained::into_super(file_url(&copy)));
+                }
+            }
+            let text = if let Some(author) = &book.author {
+                format!("{} — {author}", book.title)
+            } else {
+                book.title.clone()
+            };
+            Retained::into_super(Retained::into_super(NSString::from_str(&text)))
         })
         .collect();
-    if urls.is_empty() {
+    if items.is_empty() {
         return;
     }
     let sheet = unsafe {
         UIActivityViewController::initWithActivityItems_applicationActivities(
             UIActivityViewController::alloc(mtm),
-            &NSArray::from_retained_slice(&urls),
+            &NSArray::from_retained_slice(&items),
             None,
         )
     };
+    let cleanup = std::cell::Cell::new(folder);
+    let finished = RcBlock::new(
+        move |_: *mut NSString,
+              _: objc2::runtime::Bool,
+              _: *mut NSArray,
+              _: *mut objc2_foundation::NSError| {
+            drop(cleanup.take());
+        },
+    );
+    unsafe { sheet.setCompletionWithItemsHandler(RcBlock::as_ptr(&finished)) };
     top.presentViewController_animated_completion(&sheet, true, None);
 }
 
@@ -1215,6 +1264,21 @@ fn fill_cell(
                 CGSize::new(40.0, more_frame.size.height),
             ));
             content.addSubview(&grip);
+        }
+        if book.file.is_none() {
+            let cloud = UIImageView::initWithImage(
+                UIImageView::alloc(mtm),
+                symbol("icloud.and.arrow.down", 15.0).as_deref(),
+            );
+            unsafe { cloud.setTintColor(Some(&UIColor::secondaryLabelColor())) };
+            cloud.setContentMode(UIViewContentMode::Center);
+            let more_frame = more.frame();
+            let inset = if source.reorderable() { 68.0 } else { 26.0 };
+            cloud.setFrame(CGRect::new(
+                CGPoint::new(more_frame.origin.x - inset, more_frame.origin.y),
+                CGSize::new(24.0, more_frame.size.height),
+            ));
+            content.addSubview(&cloud);
         }
         content.addSubview(&more);
     }

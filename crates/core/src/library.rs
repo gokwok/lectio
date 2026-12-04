@@ -24,7 +24,7 @@ pub struct Book {
     pub id: String,
     pub title: String,
     pub author: Option<String>,
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
     pub cover: Option<PathBuf>,
     pub added_at: i64,
     /// 从没打开过时是 None，书库里显示 NEW。
@@ -34,6 +34,7 @@ pub struct Book {
     pub finished_at: Option<i64>,
     pub hidden_from_continue: bool,
     pub store_edition: Option<StoreEdition>,
+    pub managed_download: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -115,12 +116,13 @@ pub struct Collection {
 }
 
 /// 系统分类和用户分类。Want to Read 和用户分类的成员存在 `book_collections` 里；
-/// Finished 和 Books 由书本身的状态算出来，不另存成员，免得两处记着同一件事。
+/// Finished、Books 和 Downloaded 由书本身的状态得出。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollectionKind {
     WantToRead,
     Finished,
     Books,
+    Downloaded,
     User,
 }
 
@@ -301,6 +303,7 @@ impl CollectionKind {
             Some("want_to_read") => CollectionKind::WantToRead,
             Some("finished") => CollectionKind::Finished,
             Some("books") => CollectionKind::Books,
+            Some("downloaded") => CollectionKind::Downloaded,
             _ => CollectionKind::User,
         }
     }
@@ -521,6 +524,22 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 6 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN managed_download INTEGER NOT NULL DEFAULT 0;
+                 UPDATE books SET managed_download = 1 WHERE store_id IS NOT NULL;
+                 INSERT INTO collections (system, name, position, hidden, created_at)
+                     VALUES ('downloaded', 'Downloaded', 3, 0, 0);
+                 CREATE TABLE download_settings (
+                     id INTEGER PRIMARY KEY CHECK (id = 0),
+                     remove_when_finished INTEGER NOT NULL
+                 );
+                 INSERT INTO download_settings VALUES (0, 0);
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -564,16 +583,21 @@ impl Library {
     }
 
     pub fn import_store(&self, source: &Path, now: i64, edition: &StoreEdition) -> Result<String> {
-        let existing = self
+        let existing: Option<(String, Option<String>)> = self
             .db
             .query_row(
-                "SELECT id FROM books WHERE store_id = ?1 AND store_hash = ?2",
+                "SELECT id, file FROM books WHERE store_id = ?1 AND store_hash = ?2",
                 params![edition.id as i64, edition.hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = existing {
-            return Ok(id);
+        if let Some((id, file)) = existing {
+            if file.is_some() {
+                return Ok(id);
+            }
+            if book_id(source)? != id {
+                bail!("The downloaded edition differs from the saved copy.");
+            }
         }
         self.import_epub(source, now, Some(edition))
     }
@@ -622,16 +646,17 @@ impl Library {
         self.db.execute(
             "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
                                 spine_index, char_offset, progress, finished_at, manual_order,
-                                store_id, store_hash)
+                                store_id, store_hash, managed_download)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, 0, NULL,
-                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books), ?7, ?8)
+                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books), ?7, ?8, ?7 IS NOT NULL)
              ON CONFLICT (id) DO UPDATE SET
                  file = excluded.file,
                  title = excluded.title,
                  author = excluded.author,
                  cover = excluded.cover,
                  store_id = COALESCE(excluded.store_id, books.store_id),
-                 store_hash = COALESCE(excluded.store_hash, books.store_hash)",
+                 store_hash = COALESCE(excluded.store_hash, books.store_hash),
+                 managed_download = excluded.managed_download AND books.managed_download",
             params![
                 id,
                 file,
@@ -646,7 +671,7 @@ impl Library {
         Ok(id)
     }
 
-    /// 书库里的书（不含还没导入文件的老记录），按 `sort` 排；`collection` 给了时只列这个分类里的。
+    /// 书库里的书（含已移除下载的商店书），按 `sort` 排；`collection` 给了时只列这个分类里的。
     pub fn books(&self, sort: Sort, collection: Option<i64>) -> Result<Vec<Book>> {
         let order = match sort {
             Sort::Recent => "COALESCE(books.last_opened_at, books.added_at) DESC",
@@ -663,6 +688,7 @@ impl Library {
         let filter = match kind {
             None | Some(CollectionKind::Books) => "",
             Some(CollectionKind::Finished) => "AND books.finished_at IS NOT NULL",
+            Some(CollectionKind::Downloaded) => "AND books.file IS NOT NULL",
             Some(CollectionKind::WantToRead | CollectionKind::User) => {
                 "AND books.id IN (SELECT book_id FROM book_collections WHERE collection_id = ?1)"
             }
@@ -670,18 +696,19 @@ impl Library {
         let sql = format!(
             "SELECT id, file, COALESCE(display_title, books.title) AS title, author, cover,
                     added_at, last_opened_at, progress, finished_at, hidden_from_continue,
-                    store_id, store_hash
-             FROM books WHERE file IS NOT NULL {filter} ORDER BY {order}, books.id"
+                    store_id, store_hash, managed_download
+             FROM books WHERE (file IS NOT NULL OR store_id IS NOT NULL)
+             {filter} ORDER BY {order}, books.id"
         );
         let mut statement = self.db.prepare(&sql)?;
         let read = |row: &Row| {
-            let file: String = row.get(1)?;
+            let file: Option<String> = row.get(1)?;
             let cover: Option<String> = row.get(4)?;
             let store_id: Option<i64> = row.get(10)?;
             let store_hash: Option<String> = row.get(11)?;
             Ok(Book {
                 id: row.get(0)?,
-                file: self.root.join(file),
+                file: file.map(|file| self.root.join(file)),
                 title: row.get(2)?,
                 author: row.get(3)?,
                 cover: cover.map(|cover| self.root.join(cover)),
@@ -694,6 +721,7 @@ impl Library {
                     id: id as u64,
                     hash,
                 }),
+                managed_download: row.get(12)?,
             })
         };
         let rows = if filter.contains("?1") {
@@ -722,11 +750,15 @@ impl Library {
         let mut statement = self.db.prepare(
             "SELECT c.id, c.system, c.name,
                     CASE c.system
-                        WHEN 'books' THEN (SELECT COUNT(*) FROM books WHERE file IS NOT NULL)
+                        WHEN 'books' THEN (SELECT COUNT(*) FROM books
+                                           WHERE file IS NOT NULL OR store_id IS NOT NULL)
+                        WHEN 'downloaded' THEN (SELECT COUNT(*) FROM books WHERE file IS NOT NULL)
                         WHEN 'finished' THEN (SELECT COUNT(*) FROM books
-                                              WHERE file IS NOT NULL AND finished_at IS NOT NULL)
+                                              WHERE (file IS NOT NULL OR store_id IS NOT NULL)
+                                                AND finished_at IS NOT NULL)
                         ELSE (SELECT COUNT(*) FROM book_collections bc JOIN books b ON b.id = bc.book_id
-                              WHERE bc.collection_id = c.id AND b.file IS NOT NULL)
+                              WHERE bc.collection_id = c.id
+                                AND (b.file IS NOT NULL OR b.store_id IS NOT NULL))
                     END,
                     c.hidden
              FROM collections c
@@ -778,11 +810,23 @@ impl Library {
         Ok(())
     }
 
-    /// 把书加进 Want to Read 或用户分类；Finished 和 Books 由书的状态决定，不能手动加。
+    pub fn set_collection_order(&self, ids: &[i64]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (position, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE collections SET position = ?2 WHERE id = ?1 AND system IS NULL",
+                params![id, position as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 把书加进 Want to Read 或用户分类。
     pub fn add_to_collection(&self, collection: i64, books: &[String], now: i64) -> Result<()> {
         match self.collection_kind(collection)? {
             CollectionKind::WantToRead | CollectionKind::User => {}
-            CollectionKind::Finished | CollectionKind::Books => {
+            CollectionKind::Finished | CollectionKind::Books | CollectionKind::Downloaded => {
                 bail!("分类 {collection} 的成员由书的状态决定，不能手动加")
             }
         }
@@ -827,11 +871,61 @@ impl Library {
 
     /// 标成读完（`finished_at` 给时间）或改回没读完（None）。读完的书在 Finished 分类里。
     pub fn set_finished(&self, books: &[String], finished_at: Option<i64>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
         for book in books {
-            self.db.execute(
+            tx.execute(
                 "UPDATE books SET finished_at = ?2 WHERE id = ?1",
                 params![book, finished_at],
             )?;
+        }
+        tx.commit()?;
+        if finished_at.is_some() && self.remove_downloads_when_finished()? {
+            self.remove_downloads(books)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_downloads_when_finished(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT remove_when_finished FROM download_settings WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn set_remove_downloads_when_finished(&self, on: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE download_settings SET remove_when_finished = ?1 WHERE id = 0",
+            [on],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_downloads(&self, books: &[String]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut files = Vec::new();
+        for book in books {
+            let file: Option<String> = tx
+                .query_row(
+                    "SELECT file FROM books WHERE id = ?1 AND file IS NOT NULL
+                     AND managed_download = 1 AND store_id IS NOT NULL",
+                    [book],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(file) = file {
+                tx.execute("UPDATE books SET file = NULL WHERE id = ?1", [book])?;
+                files.push(file);
+            }
+        }
+        tx.commit()?;
+        for file in files {
+            match std::fs::remove_file(self.root.join(file)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

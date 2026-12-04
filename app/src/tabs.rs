@@ -152,6 +152,15 @@ pub(crate) fn store_download_finished(
     }
 }
 
+pub(crate) fn redownload(edition: lectio_core::library::StoreEdition) {
+    if let (Some(store), Some(owner)) = (
+        SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())),
+        top_controller(),
+    ) {
+        store.download_edition(&owner, edition);
+    }
+}
+
 /// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
 pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
     let Some(mtm) = MainThreadMarker::new() else {

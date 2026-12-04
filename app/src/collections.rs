@@ -8,7 +8,9 @@ use std::rc::Rc;
 use lectio_core::library::{Collection, CollectionKind};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSDictionary, NSIndexPath, NSInteger, NSString};
 use objc2_ui_kit::{
@@ -177,14 +179,17 @@ define_class!(
             );
             let editing = self.ivars().editing.get();
             let configuration = UIListContentConfiguration::valueCellConfiguration(self.mtm());
+            cell.setShowsReorderControl(false);
             match self.row(index_path) {
                 Some(Row::Collection(collection)) => {
                     let (image, tint) = match collection.kind {
                         CollectionKind::WantToRead => ("arrow.right.circle", UIColor::labelColor()),
                         CollectionKind::Finished => ("checkmark.circle", UIColor::labelColor()),
                         CollectionKind::Books => ("book", UIColor::labelColor()),
+                        CollectionKind::Downloaded => ("arrow.down.circle", UIColor::labelColor()),
                         CollectionKind::User => ("text.alignleft", UIColor::tertiaryLabelColor()),
                     };
+                    cell.setShowsReorderControl(collection.kind == CollectionKind::User);
                     configuration.setImage(symbol(image, 0.0).as_deref());
                     configuration.imageProperties().setTintColor(Some(&tint));
                     configuration.setText(Some(&NSString::from_str(&collection.name)));
@@ -220,6 +225,30 @@ define_class!(
             cell
         }
 
+        #[unsafe(method(tableView:canMoveRowAtIndexPath:))]
+        fn can_move(&self, _table: &UITableView, index: &NSIndexPath) -> bool {
+            index.section() == 1 && matches!(self.row(index), Some(Row::Collection(_)))
+        }
+
+        #[unsafe(method(tableView:moveRowAtIndexPath:toIndexPath:))]
+        fn moved(&self, _table: &UITableView, from: &NSIndexPath, to: &NSIndexPath) {
+            let mut ids: Vec<_> = self
+                .ivars()
+                .shelf
+                .borrow()
+                .collections
+                .iter()
+                .filter(|collection| collection.kind == CollectionKind::User)
+                .map(|collection| collection.id)
+                .collect();
+            let (from, to) = (from.row() as usize, to.row() as usize);
+            if from < ids.len() && to < ids.len() {
+                let id = ids.remove(from);
+                ids.insert(to, id);
+                emit(ShellEvent::ReorderCollections(ids));
+            }
+        }
+
         #[unsafe(method(tableView:commitEditingStyle:forRowAtIndexPath:))]
         fn commit(
             &self,
@@ -241,6 +270,20 @@ define_class!(
     unsafe impl UIScrollViewDelegate for CollectionsSource {}
 
     unsafe impl UITableViewDelegate for CollectionsSource {
+        #[unsafe(method_id(tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:))]
+        fn reorder_target(
+            &self,
+            _table: &UITableView,
+            from: &NSIndexPath,
+            to: &NSIndexPath,
+        ) -> Retained<NSIndexPath> {
+            if to.section() == 1 && matches!(self.row(to), Some(Row::Collection(_))) {
+                to.retain()
+            } else {
+                from.retain()
+            }
+        }
+
         #[unsafe(method(tableView:editingStyleForRowAtIndexPath:))]
         fn editing_style(
             &self,

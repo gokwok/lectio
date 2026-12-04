@@ -25,6 +25,7 @@ pub struct Shelf {
     pub tab: Tab,
     pub view: LibraryView,
     pub sort: Sort,
+    pub remove_downloads_when_finished: bool,
     pub books: Vec<Book>,
     pub collections: Vec<Collection>,
     /// 在 Want to Read 里的书。
@@ -66,6 +67,8 @@ pub enum ShellEvent {
     SetView(LibraryView),
     SetSort(Sort),
     RemoveBooks(Vec<String>),
+    RemoveDownloads(Vec<String>),
+    SetRemoveDownloadsWhenFinished(bool),
     AddToCollection(i64, Vec<String>),
     RemoveFromCollection(i64, Vec<String>),
     /// 新建分类，把这些书放进去（可以没有书）。
@@ -74,6 +77,7 @@ pub enum ShellEvent {
     RemoveCollection(i64),
     /// 藏起来的系统分类放回来。
     ShowCollection(i64),
+    ReorderCollections(Vec<i64>),
     OpenCollection(i64),
     /// 从分类页返回了书库。
     CloseCollection,
@@ -140,6 +144,7 @@ impl Shell {
                 tab: Tab::Library,
                 view: LibraryView::Grid,
                 sort: Sort::Recent,
+                remove_downloads_when_finished: false,
                 books: Vec::new(),
                 collections: Vec::new(),
                 want_to_read: Vec::new(),
@@ -203,6 +208,10 @@ impl Shell {
                 self.save_state()
             }
             ShellEvent::RemoveBooks(ids) => self.library.remove_books(&ids),
+            ShellEvent::RemoveDownloads(ids) => self.library.remove_downloads(&ids),
+            ShellEvent::SetRemoveDownloadsWhenFinished(on) => {
+                self.library.set_remove_downloads_when_finished(on)
+            }
             ShellEvent::AddToCollection(collection, ids) => {
                 self.library.add_to_collection(collection, &ids, unix_now())
             }
@@ -215,6 +224,7 @@ impl Shell {
                 .and_then(|id| self.library.add_to_collection(id, &ids, unix_now())),
             ShellEvent::RemoveCollection(id) => self.library.remove_collection(id),
             ShellEvent::ShowCollection(id) => self.library.show_collection(id),
+            ShellEvent::ReorderCollections(ids) => self.library.set_collection_order(&ids),
             ShellEvent::OpenCollection(id) => {
                 self.collection = Some(id);
                 Ok(())
@@ -305,8 +315,15 @@ impl Shell {
             let _ = self.save_state();
             return;
         };
+        let Some(file) = book.file.as_ref() else {
+            #[cfg(target_os = "ios")]
+            if let Some(edition) = book.store_edition {
+                crate::tabs::redownload(edition);
+            }
+            return;
+        };
         let reader = match Reader::open(
-            &book.file,
+            file,
             &book.title,
             &self.library_path,
             self.text_system.clone(),
@@ -469,6 +486,7 @@ impl Shell {
                 tab: self.state.tab,
                 view: self.state.view,
                 sort: self.state.sort,
+                remove_downloads_when_finished: self.library.remove_downloads_when_finished()?,
                 books: self.library.books(self.state.sort, None)?,
                 collections,
                 want_to_read,
