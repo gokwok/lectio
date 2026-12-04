@@ -99,13 +99,14 @@ impl Reader {
                             .absolute()
                             .left(px(90.0))
                             .right(px(90.0))
-                            .top(px(97.0 - TOP - 10.0))
+                            .top(px(97.0 - TOP - 9.0))
                             .flex()
                             .flex_col()
                             .items_center()
                             .child(
                                 div()
-                                    .h(px(20.0))
+                                    .h(px(18.0))
+                                    .line_height(px(18.0))
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.title.clone()),
@@ -115,6 +116,7 @@ impl Reader {
                                     .flex()
                                     .gap(px(4.0))
                                     .text_size(px(13.0))
+                                    .line_height(px(14.0))
                                     .child(div().text_color(rgb(SECONDARY)).child("Page"))
                                     .child(format!("{number} of {total}"))
                             })),
@@ -268,7 +270,7 @@ impl Reader {
                     .flex_none()
                     .h(px(71.0))
                     .px(px(17.0))
-                    .pt(px(13.0))
+                    .pt(px(14.0))
                     .rounded(px(20.0))
                     .bg(rgb(CARD))
                     .on_click(cx.listener(move |reader, _, _, cx| {
@@ -281,6 +283,7 @@ impl Reader {
                             .flex()
                             .justify_between()
                             .text_size(px(17.0))
+                            .line_height(px(22.0))
                             .child(title)
                             .children(page.map(|page| {
                                 div().text_color(rgb(TERTIARY)).child(page.to_string())
@@ -289,6 +292,7 @@ impl Reader {
                     .child(
                         div()
                             .text_size(px(15.0))
+                            .line_height(px(24.0))
                             .text_color(rgb(TERTIARY))
                             .child("Today"),
                     )
@@ -313,12 +317,12 @@ fn empty_state(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(2.0))
         .child(
             div()
                 .font_family(serif)
-                .text_size(px(21.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(22.0))
+                .line_height(px(26.0))
                 .child(title),
         )
         .child(
