@@ -67,6 +67,10 @@ const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
 const FADE: Duration = Duration::from_millis(220);
 /// 状态提示（Bookmark: Added、Line Guide: On）显现多久才开始淡出，量自录屏第 17.6–20.7 秒。
 const NOTICE: Duration = Duration::from_millis(3000);
+/// 换主题时正文先淡出、空一会儿、再以新主题淡入，量自录屏第 52.3–52.8 秒（清单 P14）。
+const RESTYLE_OUT: Duration = Duration::from_millis(100);
+const RESTYLE_GAP: Duration = Duration::from_millis(150);
+const RESTYLE_IN: Duration = Duration::from_millis(150);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
 /// 按住引导条这么久再拖，拖的是引导条而不是翻页。
@@ -180,6 +184,8 @@ pub struct Reader {
     overlay_from: Overlay,
     overlay_changed: Instant,
     theme: usize,
+    /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
+    restyle: Option<(Instant, usize)>,
     font_step: usize,
     page_turn: PageTurn,
     appearance: Appearance,
@@ -306,6 +312,7 @@ impl Reader {
             overlay_from: Overlay::None,
             overlay_changed: now,
             theme,
+            restyle: None,
             font_step,
             page_turn: settings.page_turn,
             appearance: settings.appearance,
@@ -1238,13 +1245,35 @@ impl Render for Reader {
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         self.page_width = width;
         self.page_height = height;
+        let now = Instant::now();
+        // 换主题：旧主题的字淡出，到点换上新主题（这时才重排），空白一会儿后新的字淡入。
+        let mut text_opacity = 1.0;
+        if let Some((since, index)) = self.restyle {
+            let age = now.duration_since(since);
+            if age >= RESTYLE_OUT && self.theme != index {
+                self.theme = index;
+                self.save_settings();
+            }
+            let share = |part: Duration, from: Duration| {
+                (age.saturating_sub(from).as_secs_f32() / part.as_secs_f32()).min(1.0)
+            };
+            text_opacity = if age < RESTYLE_OUT {
+                1.0 - share(RESTYLE_OUT, Duration::ZERO)
+            } else {
+                share(RESTYLE_IN, RESTYLE_OUT + RESTYLE_GAP)
+            };
+            if age >= RESTYLE_OUT + RESTYLE_GAP + RESTYLE_IN {
+                self.restyle = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         let theme = self.theme();
         let key = self.layout_for(width, height);
         if self.layout_key.as_ref() != Some(&key) {
             self.relayout(key, cx);
         }
 
-        let now = Instant::now();
         let turning = self.advance_turn(now);
         let faded = self
             .turn
@@ -1373,10 +1402,12 @@ impl Render for Reader {
             .relative()
             .overflow_hidden()
             .bg(theme.background())
-            .children(pages.into_iter().map(|(at, dx, band)| {
-                let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
-                page_view(dx, width, height, paint)
-            }))
+            .child(div().absolute().size_full().opacity(text_opacity).children(
+                pages.into_iter().map(|(at, dx, band)| {
+                    let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
+                    page_view(dx, width, height, paint)
+                }),
+            ))
             .children(fading_in.map(|((at, dx, band), progress)| {
                 let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
                 div()

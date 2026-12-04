@@ -138,10 +138,7 @@ impl Reader {
                     self.save_settings();
                 }
             }
-            Event::Theme(index) => {
-                self.theme = index;
-                self.save_settings();
-            }
+            Event::Theme(index) => self.restyle = Some((Instant::now(), index)),
             Event::PageTurn(turn) => {
                 self.page_turn = turn;
                 self.save_settings();
@@ -301,7 +298,7 @@ impl Reader {
             font_steps: FONT_SIZES.len(),
             page_turn: self.page_turn,
             dots,
-            theme: self.theme,
+            theme: self.restyle.map_or(self.theme, |(_, index)| index),
             themes: if self.night() { &DARK_THEMES } else { &THEMES },
             starred: std::array::from_fn(|index| {
                 self.customizations[index] != super::plain_customization()
