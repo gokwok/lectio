@@ -37,6 +37,7 @@ objc2-foundation = { workspace = true, features = ["NSCache", "NSData", "NSObjCR
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 objc2-quartz-core.workspace = true
 objc2-uniform-type-identifiers.workspace = true
+objc2-user-notifications.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true

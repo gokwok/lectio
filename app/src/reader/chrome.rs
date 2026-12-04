@@ -115,6 +115,16 @@ impl Reader {
     /// 目录、搜索和设置面板只经由这里开和关：打开它们的菜单项、面板上的 ✕、点一行、拖下去或点面板外面，都是原生事件。
     pub fn on_native(&mut self, event: crate::native::Event, cx: &mut gpui::Context<Self>) {
         use crate::native::Event;
+        if matches!(
+            event,
+            Event::CurlBegan
+                | Event::PageTap(..)
+                | Event::PagePress(..)
+                | Event::Jump(..)
+                | Event::OpenHit(..)
+        ) {
+            crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
+        }
         match event {
             Event::ToggleBookmark => self.toggle_bookmark(),
             Event::Share => crate::native::share(&self.title),

@@ -659,10 +659,11 @@ fn library_menu(
 
 /// 每本书的"…"菜单（推断项 I37，样子照主页 Continue 卡片的菜单 N4）：顶上 Share 和 Want to Read 两个图标钮，
 /// 然后 Add to Collection、Mark as Finished，最后红色的 Remove…。
-fn book_menu(
+pub(crate) fn book_menu(
     book: &Book,
     shelf: &Shelf,
     collection: Option<&Collection>,
+    home_card: bool,
     mtm: MainThreadMarker,
 ) -> Retained<UIMenu> {
     let id = book.id.clone();
@@ -676,7 +677,16 @@ fn book_menu(
             mtm,
         )
     };
-    let want_to_read = shelf.want_to_read_id().map(|collection| {
+    let want = if home_card {
+        shelf
+            .collections
+            .iter()
+            .find(|c| c.kind == CollectionKind::WantToRead)
+            .map(|c| c.id)
+    } else {
+        shelf.want_to_read_id()
+    };
+    let want_to_read = want.map(|collection| {
         let ids = ids.clone();
         if shelf.want_to_read.contains(&book.id) {
             menu_action(
@@ -688,7 +698,11 @@ fn book_menu(
         } else {
             menu_action(
                 "Want to Read",
-                "arrow.right.circle",
+                if home_card {
+                    "plus.circle.fill"
+                } else {
+                    "arrow.right.circle"
+                },
                 move || emit(ShellEvent::AddToCollection(collection, ids())),
                 mtm,
             )
@@ -741,21 +755,47 @@ fn book_menu(
     let middle = inline_menu("", &middle, mtm);
     let title = book.title.clone();
     let remove = menu_action(
-        "Remove…",
+        if home_card { "Remove..." } else { "Remove…" },
         "trash",
         move || confirm_remove(&title, ids(), || {}),
         mtm,
     );
     remove.setAttributes(UIMenuElementAttributes::Destructive);
-    menu(
-        "",
-        &[
-            Retained::into_super(top),
-            Retained::into_super(middle),
-            Retained::into_super(remove),
-        ],
-        mtm,
-    )
+    let mut items = vec![Retained::into_super(top), Retained::into_super(middle)];
+    if home_card {
+        let renamed = book.clone();
+        let rename = menu_action(
+            "Rename...",
+            "textformat",
+            move || {
+                let id = renamed.id.clone();
+                prompt_name("Rename", &renamed.title, move |title| {
+                    emit(ShellEvent::RenameBook(id.clone(), title))
+                });
+            },
+            mtm,
+        );
+        items.push(Retained::into_super(inline_menu(
+            "",
+            &[Retained::into_super(rename)],
+            mtm,
+        )));
+        let mut removal = Vec::new();
+        if !finished && !book.hidden_from_continue {
+            let id = book.id.clone();
+            removal.push(Retained::into_super(menu_action(
+                "Remove from Continue",
+                "minus.circle",
+                move || emit(ShellEvent::HideFromContinue(id.clone())),
+                mtm,
+            )));
+        }
+        removal.push(Retained::into_super(remove));
+        items.push(Retained::into_super(inline_menu("", &removal, mtm)));
+    } else {
+        items.push(Retained::into_super(remove));
+    }
+    menu("", &items, mtm)
 }
 
 /// Add to Collection 子菜单：用户分类，最后是 New Collection…；`want_to_read` 时最前面还有 Want to Read
@@ -926,6 +966,10 @@ pub(crate) fn confirm_remove(title: &str, ids: Vec<String>, removed: impl Fn() +
 
 /// 问新分类的名字，填了名字点 Save 才调 `done`。
 pub(crate) fn prompt_collection_name(done: impl Fn(String) + 'static) {
+    prompt_name("New Collection", "", done);
+}
+
+fn prompt_name(title: &str, initial: &str, done: impl Fn(String) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -933,12 +977,16 @@ pub(crate) fn prompt_collection_name(done: impl Fn(String) + 'static) {
         return;
     };
     let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
-        Some(&NSString::from_str("New Collection")),
+        Some(&NSString::from_str(title)),
         None,
         UIAlertControllerStyle::Alert,
         mtm,
     );
-    alert.addTextFieldWithConfigurationHandler(None);
+    let initial = NSString::from_str(initial);
+    let configure = RcBlock::new(move |field: NonNull<objc2_ui_kit::UITextField>| {
+        unsafe { field.as_ref() }.setText(Some(&initial));
+    });
+    alert.addTextFieldWithConfigurationHandler(Some(&configure));
     let weak = Weak::from_retained(&alert);
     alert.addAction(&alert_action(
         "Cancel",
@@ -1009,7 +1057,7 @@ thread_local! {
     static COVERS: RefCell<HashMap<PathBuf, Retained<UIImage>>> = RefCell::new(HashMap::new());
 }
 
-fn cover_image(path: &PathBuf) -> Option<Retained<UIImage>> {
+pub(crate) fn cover_image(path: &PathBuf) -> Option<Retained<UIImage>> {
     COVERS.with(|covers| {
         if let Some(image) = covers.borrow().get(path) {
             return Some(image.clone());
@@ -1132,7 +1180,7 @@ fn check_badge(cover: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
 }
 
 /// 封面按原比例放进 `frame`，底边和左边贴齐；没有封面时是一块写着书名的灰色。
-fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
     let image = book.cover.as_ref().and_then(cover_image);
     let view: Retained<UIView> = match image {
         Some(image) => {
@@ -1223,7 +1271,7 @@ fn book_button(
     configuration.setImage(symbol("ellipsis", 15.0).as_deref());
     configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
     let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
-    button.setMenu(Some(&book_menu(book, shelf, collection, mtm)));
+    button.setMenu(Some(&book_menu(book, shelf, collection, false, mtm)));
     button.setShowsMenuAsPrimaryAction(true);
     button
 }

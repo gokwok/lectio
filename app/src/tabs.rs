@@ -15,10 +15,14 @@ use lectio_core::library::{Collection, Tab};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSString, NSURL,
+};
 use objc2_ui_kit::{
     NSFontAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, UIAlertAction,
-    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIColor,
+    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIApplication,
+    UIApplicationDidBecomeActiveNotification, UIApplicationSignificantTimeChangeNotification,
+    UIApplicationState, UIApplicationWillResignActiveNotification, UIColor,
     UIContentUnavailableConfiguration, UIContentUnavailableView, UIDocumentPickerDelegate,
     UIDocumentPickerViewController, UIFontWeightBold, UIModalPresentationStyle,
     UIModalTransitionStyle, UINavigationController, UINavigationControllerDelegate,
@@ -30,6 +34,7 @@ use objc2_uniform_type_identifiers::UTType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::collections::CollectionsSheet;
+use crate::home::HomeController;
 use crate::native::{serif_font, symbol};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
@@ -60,6 +65,7 @@ struct Views {
     tabs: Retained<UITabBarController>,
     _delegate: Retained<TabsDelegate>,
     library: LibraryList,
+    home: Retained<HomeController>,
     /// Library 标签页的导航控制器：分类页推在它上面。
     navigation: Retained<UINavigationController>,
     _navigation_delegate: Retained<NavigationDelegate>,
@@ -85,6 +91,39 @@ pub fn listen(store: Rc<Store>, cx: &mut Context<Shell>) {
         store,
     };
     SINK.with(|slot| *slot.borrow_mut() = Some(sink));
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // UIKit 发出这几个通知的线程就是 App 主线程，观察者跟着 App 活。
+    for (name, event) in unsafe {
+        [
+            (
+                UIApplicationDidBecomeActiveNotification,
+                ShellEvent::Foreground(true),
+            ),
+            (
+                UIApplicationWillResignActiveNotification,
+                ShellEvent::Foreground(false),
+            ),
+            (
+                UIApplicationSignificantTimeChangeNotification,
+                ShellEvent::ReadingDateChanged,
+            ),
+        ]
+    } {
+        let handler = RcBlock::new(move |_: NonNull<NSNotification>| emit(event.clone()));
+        let _observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                None,
+                &handler,
+            )
+        };
+    }
+    if UIApplication::sharedApplication(mtm).applicationState() == UIApplicationState::Active {
+        emit(ShellEvent::Foreground(true));
+    }
 }
 
 /// 和阅读器那边一样排进前台队列：UIKit 的回调可能正落在 GPUI 更新 Shell 的中途。
@@ -138,6 +177,7 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         VIEWS.with(|views| {
             if let Some(views) = views.borrow().as_ref() {
                 views.library.show(shelf.clone());
+                views.home.show(shelf.clone());
                 if let Some(sheet) = &views.sheet {
                     sheet.show(shelf.clone());
                 }
@@ -173,6 +213,8 @@ fn build(
 ) -> Views {
     let library = LibraryList::new(None, mtm);
     library.show(shelf.clone());
+    let home = HomeController::new(store.clone(), mtm);
+    home.show(shelf.clone());
     let mut library_navigation = None;
     let controllers: Vec<Retained<UIViewController>> = TABS
         .iter()
@@ -195,6 +237,7 @@ fn build(
                 return controller;
             }
             let content = match tab {
+                Tab::Home => Retained::into_super(home.clone()),
                 Tab::Library => library.controller.clone(),
                 Tab::Audiobooks => unavailable(
                     "headphones",
@@ -202,8 +245,7 @@ fn build(
                     "Audiobooks are coming in a later version of Lectio.",
                     mtm,
                 ),
-                // 主页在 codex/home 分支上做。
-                Tab::Home | Tab::BookStore | Tab::Search => UIViewController::new(mtm),
+                Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&NSString::from_str(title)));
             // 新录屏第 5、8 秒：大标题和右上的按钮在同一行，往下滚时标题跟着内容滚走，不收进导航栏。
@@ -211,6 +253,9 @@ fn build(
                 .navigationItem()
                 .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
             let navigation = navigation(&content, mtm);
+            if tab == Tab::Home {
+                navigation.setNavigationBarHidden_animated(true, false);
+            }
             let item = UITabBarItem::initWithTitle_image_tag(
                 UITabBarItem::alloc(mtm),
                 Some(&NSString::from_str(title)),
@@ -251,6 +296,7 @@ fn build(
         tabs,
         _delegate: delegate,
         library,
+        home,
         navigation,
         _navigation_delegate: navigation_delegate,
         sheet: None,

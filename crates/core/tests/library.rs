@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use lectio_core::flow::Locator;
 use lectio_core::library::{
     Appearance, Bookmark, CollectionKind, Library, LibraryView, PageTurn, ReaderSettings,
-    ShellState, Sort, Tab, book_id,
+    ReadingDay, ShellState, Sort, Tab, book_id,
 };
 use rusqlite::Connection;
 
@@ -336,6 +336,100 @@ fn upgrade_a_v2_library_and_keep_reading() {
     );
     library.remove_books(std::slice::from_ref(&id)).unwrap();
     assert!(library.bookmarks(&id).unwrap().is_empty());
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn continue_reading_and_finish_a_book_this_year() {
+    let dir = temp_dir("reading-goals");
+    let path = dir.join("library.sqlite");
+    let book = fixture("lantern-keeper.epub");
+    // A Sunday midnight in the reader's local calendar.
+    let sunday = 1_798_310_400;
+    let local_day = |time: i64| {
+        let day = (time - sunday).div_euclid(86_400);
+        let start = sunday + day * 86_400;
+        ReadingDay {
+            start,
+            end: start + 86_400,
+            weekday: day.rem_euclid(7) as usize,
+        }
+    };
+    let library = Library::open(&path).unwrap();
+    let id = library.import(&book, sunday - 600).unwrap();
+    library
+        .open_book(&id, "The Lantern Keeper", sunday - 300)
+        .unwrap();
+    let session = library.begin_reading(&id, sunday - 300).unwrap();
+    library.checkpoint_reading(session, sunday + 180).unwrap();
+    drop(library);
+
+    // A v3 library can already contain reading sessions.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE books DROP COLUMN display_title;
+         ALTER TABLE books DROP COLUMN hidden_from_continue;
+         DROP TABLE reading_goals;
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(db);
+    let library = Library::open(&path).unwrap();
+    let goals = library.reading_goals(sunday + 180, local_day).unwrap();
+    assert_eq!(goals.settings.daily_minutes, 5);
+    assert_eq!(goals.week_seconds, [180, 0, 0, 0, 0, 0, 0]);
+    assert_eq!((goals.streak, goals.record), (1, 1));
+
+    library
+        .open_book(&id, "The Lantern Keeper", sunday + 200)
+        .unwrap();
+    let session = library.begin_reading(&id, sunday + 200).unwrap();
+    library.checkpoint_reading(session, sunday + 320).unwrap();
+    let session = library.begin_reading(&id, sunday + 300).unwrap();
+    library.checkpoint_reading(session, sunday + 320).unwrap();
+    let goals = library.reading_goals(sunday + 320, local_day).unwrap();
+    assert_eq!(goals.week_seconds[goals.weekday], 5 * 60);
+    assert_eq!((goals.streak, goals.record), (2, 2));
+    let next_week = library
+        .reading_goals(sunday + 7 * 86_400, local_day)
+        .unwrap();
+    assert_eq!((next_week.streak, next_week.record), (0, 2));
+
+    library.hide_from_continue(&id).unwrap();
+    assert!(library.books(Sort::Recent, None).unwrap()[0].hidden_from_continue);
+    library
+        .open_book(&id, "The Lantern Keeper", sunday + 400)
+        .unwrap();
+    assert!(!library.books(Sort::Recent, None).unwrap()[0].hidden_from_continue);
+    library.rename_book(&id, "Lantern").unwrap();
+    library.import(&book, sunday + 450).unwrap();
+    library
+        .set_finished(std::slice::from_ref(&id), Some(sunday + 500))
+        .unwrap();
+    let finished = library
+        .books_read_this_year(sunday - 86_400, sunday + 501)
+        .unwrap();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].title, "Lantern");
+    assert!(
+        library
+            .books_read_this_year(sunday + 501, sunday + 600)
+            .unwrap()
+            .is_empty()
+    );
+    let mut settings = goals.settings;
+    settings.daily_minutes = 10;
+    library.save_reading_goals(settings).unwrap();
+    drop(library);
+    let library = Library::open(&path).unwrap();
+    assert_eq!(
+        library
+            .reading_goals(sunday + 600, local_day)
+            .unwrap()
+            .settings,
+        settings
+    );
     drop(library);
     std::fs::remove_dir_all(&dir).unwrap();
 }
