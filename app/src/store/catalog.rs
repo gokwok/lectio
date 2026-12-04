@@ -2,7 +2,7 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, define_class, msg_send};
 use objc2_core_foundation::CGAffineTransform;
 use objc2_ui_kit::{
-    NSDirectionalRectEdge, UIAction, UIImageRenderingMode, UIMenu, UIMenuElement,
+    NSDirectionalRectEdge, NSLineBreakMode, UIAction, UIImageRenderingMode, UIMenu, UIMenuElement,
     UIScrollViewDelegate,
 };
 
@@ -16,6 +16,10 @@ pub(super) enum Feed {
     History,
     ScienceFiction,
     Recommended,
+    Favorites,
+    HorrorManga,
+    Fiction,
+    Mysteries,
 }
 
 const PUBLIC_FEEDS: [Feed; 5] = [
@@ -24,6 +28,59 @@ const PUBLIC_FEEDS: [Feed; 5] = [
     Feed::Chinese,
     Feed::History,
     Feed::ScienceFiction,
+];
+
+#[derive(Clone, Copy)]
+struct HomeFeed {
+    feed: Feed,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    cover_width: f64,
+}
+
+const HOME_FEEDS: [HomeFeed; 7] = [
+    HomeFeed {
+        feed: Feed::Popular,
+        title: "Current Bestsellers",
+        subtitle: Some("See what’s popular right now."),
+        cover_width: 180.0,
+    },
+    HomeFeed {
+        feed: Feed::Recommended,
+        title: "Recommended",
+        subtitle: None,
+        cover_width: 84.0,
+    },
+    HomeFeed {
+        feed: Feed::RecentlyAdded,
+        title: "Start Reading for Free",
+        subtitle: None,
+        cover_width: 180.0,
+    },
+    HomeFeed {
+        feed: Feed::Favorites,
+        title: "Customer Favorites",
+        subtitle: None,
+        cover_width: 180.0,
+    },
+    HomeFeed {
+        feed: Feed::HorrorManga,
+        title: "Horror Manga",
+        subtitle: Some("Explore best-selling books in this genre."),
+        cover_width: 84.0,
+    },
+    HomeFeed {
+        feed: Feed::Fiction,
+        title: "Read Fiction Bestsellers",
+        subtitle: None,
+        cover_width: 180.0,
+    },
+    HomeFeed {
+        feed: Feed::Mysteries,
+        title: "Read Popular Mysteries & Thrillers",
+        subtitle: None,
+        cover_width: 180.0,
+    },
 ];
 
 impl Feed {
@@ -35,6 +92,10 @@ impl Feed {
             Self::History => "History",
             Self::ScienceFiction => "Science Fiction",
             Self::Recommended => "Recommended",
+            Self::Favorites => "Customer Favorites",
+            Self::HorrorManga => "Horror Manga",
+            Self::Fiction => "Read Fiction Bestsellers",
+            Self::Mysteries => "Read Popular Mysteries & Thrillers",
         }
     }
 
@@ -46,6 +107,10 @@ impl Feed {
             Self::History => "Popular results for “history”",
             Self::ScienceFiction => "Popular results for “science fiction”",
             Self::Recommended => "Suggestions from your Z-Library account",
+            Self::Favorites => "Popular EPUBs on Z-Library",
+            Self::HorrorManga => "Explore popular books in this genre.",
+            Self::Fiction => "Popular fiction EPUBs on Z-Library",
+            Self::Mysteries => "Popular mysteries and thrillers on Z-Library",
         }
     }
 
@@ -66,6 +131,10 @@ impl Feed {
             Self::Chinese => ("", &["chinese"], &[], Popular),
             Self::History => ("history", &[], &[], Popular),
             Self::ScienceFiction => ("science fiction", &[], &[], Popular),
+            Self::Favorites => ("", &[], &["epub"], Popular),
+            Self::HorrorManga => ("Junji Ito", &["english"], &["epub"], Popular),
+            Self::Fiction => ("bestselling novel", &["english"], &["epub"], Popular),
+            Self::Mysteries => ("mystery thriller", &[], &["epub"], Popular),
         };
         store::search(
             domain,
@@ -116,7 +185,7 @@ impl Catalog {
 
 #[derive(Clone, Copy)]
 struct FeedTitle {
-    feed: Feed,
+    title: &'static str,
     collapsed: bool,
 }
 
@@ -129,6 +198,16 @@ define_class!(
 
     unsafe impl NSObjectProtocol for FeedController {}
 
+    impl FeedController {
+        #[unsafe(method(viewWillAppear:))]
+        fn will_appear(&self, animated: bool) {
+            unsafe { let _: () = msg_send![super(self), viewWillAppear: animated]; }
+            if let Some(nav) = self.navigationController() {
+                nav.setNavigationBarHidden_animated(false, animated);
+            }
+        }
+    }
+
     unsafe impl UIScrollViewDelegate for FeedController {
         #[unsafe(method(scrollViewDidScroll:))]
         fn did_scroll(&self, scroll: &UIScrollView) {
@@ -139,7 +218,7 @@ define_class!(
             if title.collapsed != collapsed {
                 title.collapsed = collapsed;
                 self.ivars().set(Some(title));
-                let label = collapsed.then(|| NSString::from_str(title.feed.title()));
+                let label = collapsed.then(|| NSString::from_str(title.title));
                 self.navigationItem().setTitle(label.as_deref());
             }
         }
@@ -277,6 +356,140 @@ impl Store {
         });
         nav.into_super()
     }
+
+    pub(crate) fn home_shelves(
+        self: &Rc<Self>,
+        controller: &UIViewController,
+        relayout: impl Fn() + 'static,
+    ) -> Retained<UIStackView> {
+        let mtm = controller.mtm();
+        let shelves = vertical(49.0, mtm);
+        let relayout: Rc<dyn Fn()> = Rc::new(relayout);
+        for shelf in HOME_FEEDS {
+            let section = vertical(18.0, mtm);
+            shelves.addArrangedSubview(&section);
+            home_shelf(self, controller, &section, shelf, &relayout);
+            if shelf.feed != Feed::Recommended {
+                continue;
+            }
+            let revision = Cell::new(self.catalog.recommendation_revision.get());
+            let controller_ref = Weak::from(controller);
+            let section = Weak::from(&*section);
+            let store = Rc::downgrade(self);
+            let relayout = relayout.clone();
+            self.observe_account(controller, move || {
+                let (Some(store), Some(controller), Some(section)) =
+                    (store.upgrade(), controller_ref.load(), section.load())
+                else {
+                    return;
+                };
+                let current = store.catalog.recommendation_revision.get();
+                if revision.replace(current) != current {
+                    home_shelf(&store, &controller, &section, shelf, &relayout);
+                }
+            });
+        }
+        shelves
+    }
+}
+
+fn home_shelf(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    section: &UIStackView,
+    shelf: HomeFeed,
+    relayout: &Rc<dyn Fn()>,
+) {
+    remove_content(section);
+    let available = shelf.feed != Feed::Recommended || store.session().is_some();
+    section.setHidden(!available);
+    if !available {
+        relayout();
+        return;
+    }
+    let mtm = controller.mtm();
+    let header = vertical(2.0, mtm);
+    let heading = feed_heading(store, controller, shelf.feed, shelf.title);
+    heading
+        .heightAnchor()
+        .constraintEqualToConstant(if shelf.feed == Feed::Mysteries {
+            62.0
+        } else {
+            31.0
+        })
+        .setActive(true);
+    header.addArrangedSubview(&heading);
+    if let Some(subtitle) = shelf.subtitle {
+        let subtitle = secondary(subtitle, 15.0, mtm);
+        subtitle
+            .heightAnchor()
+            .constraintEqualToConstant(20.0)
+            .setActive(true);
+        header.addArrangedSubview(&subtitle);
+    }
+    let right = if shelf.feed == Feed::Mysteries {
+        115.0
+    } else {
+        32.0
+    };
+    section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, right)));
+    let pending = padded(&loading(mtm), insets(16.0, 0.0, 16.0, 0.0));
+    section.addArrangedSubview(&pending);
+    relayout();
+    let owner = Weak::from(controller);
+    let target = Weak::from(section);
+    let pending = Weak::from(&*pending);
+    let screen_store = Rc::downgrade(store);
+    let relayout = relayout.clone();
+    store.load_feed(shelf.feed, move |result| {
+        let (Some(store), Some(controller), Some(section), Some(pending)) = (
+            screen_store.upgrade(),
+            owner.load(),
+            target.load(),
+            pending.load(),
+        ) else {
+            return;
+        };
+        pending.removeFromSuperview();
+        match result {
+            Ok(books) if !books.is_empty() => {
+                let width = shelf.cover_width;
+                let height = (width * 1.5).round();
+                let (rail, row) = cover_rail(height, 16.0, mtm);
+                rail.setClipsToBounds(true);
+                rail.setContentInsetAdjustmentBehavior(
+                    objc2_ui_kit::UIScrollViewContentInsetAdjustmentBehavior::Never,
+                );
+                rail.setScrollsToTop(false);
+                for book in books
+                    .iter()
+                    .filter(|book| book.cover_url.is_some())
+                    .take(12)
+                {
+                    let tile = vertical(0.0, mtm);
+                    let cover = cover_view(&store, book, width, height, CoverStyle::Fill, mtm);
+                    tile.addArrangedSubview(&cover);
+                    book_hit_area(&store, &controller, book, &cover, &tile);
+                    row.addArrangedSubview(&tile);
+                }
+                section.addArrangedSubview(&rail);
+            }
+            Ok(_) => section.setHidden(true),
+            Err(()) => {
+                let retry = relayout.clone();
+                feed_status(
+                    &section,
+                    "This section couldn’t load.",
+                    Some(Box::new(move || {
+                        if let (Some(owner), Some(section)) = (owner.load(), target.load()) {
+                            home_shelf(&store, &owner, &section, shelf, &retry);
+                        }
+                    })),
+                );
+            }
+        }
+        relayout();
+    });
 }
 
 fn sections_menu(store: &Rc<Store>, controller: &UIViewController, signed_in: bool) {
@@ -289,7 +502,7 @@ fn sections_menu(store: &Rc<Store>, controller: &UIViewController, signed_in: bo
             let owner = Weak::from(controller);
             let handler = block2::RcBlock::new(move |_: std::ptr::NonNull<UIAction>| {
                 if let Some(owner) = owner.load() {
-                    push_feed(&store, &owner, feed);
+                    push_feed(&store, &owner, feed, feed.title());
                 }
             });
             let item = unsafe {
@@ -336,7 +549,7 @@ fn hero_rail(
             &action(
                 move || {
                     if let Some(owner) = owner.load() {
-                        push_feed(&open_store, &owner, feed);
+                        push_feed(&open_store, &owner, feed, feed.title());
                     }
                 },
                 mtm,
@@ -461,9 +674,29 @@ fn preview(
 ) {
     let mtm = controller.mtm();
     let header = vertical(2.0, mtm);
+    header.addArrangedSubview(&feed_heading(store, controller, feed, feed.title()));
+    header.addArrangedSubview(&secondary(feed.subtitle(), 15.0, mtm));
+    section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, 32.0)));
+    let books = vertical(0.0, mtm);
+    section.addArrangedSubview(&books);
+    load_preview(store, controller, &books, feed, artwork);
+}
+
+fn feed_heading(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    feed: Feed,
+    name: &'static str,
+) -> Retained<UIButton> {
+    let mtm = controller.mtm();
     let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    let display_name = if feed == Feed::Mysteries {
+        "Read Popular\nMysteries & Thrillers"
+    } else {
+        name
+    };
     let title = styled(
-        feed.title(),
+        display_name,
         &serif_font(26.0, unsafe { UIFontWeightBold }),
         &UIColor::labelColor(),
     );
@@ -477,6 +710,7 @@ fn preview(
     config.setImage(chevron.as_deref());
     config.setImagePlacement(NSDirectionalRectEdge::Trailing);
     config.setImagePadding(5.0);
+    config.setTitleLineBreakMode(NSLineBreakMode::ByWordWrapping);
     config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
     let owner = Weak::from(controller);
     let open_store = store.clone();
@@ -485,19 +719,21 @@ fn preview(
         Some(&action(
             move || {
                 if let Some(owner) = owner.load() {
-                    push_feed(&open_store, &owner, feed);
+                    push_feed(&open_store, &owner, feed, name);
                 }
             },
             mtm,
         )),
     );
+    if feed == Feed::Mysteries
+        && let Some(label) = open.titleLabel()
+    {
+        label.setNumberOfLines(2);
+    }
     open.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
-    header.addArrangedSubview(&open);
-    header.addArrangedSubview(&secondary(feed.subtitle(), 15.0, mtm));
-    section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, 32.0)));
-    let books = vertical(0.0, mtm);
-    section.addArrangedSubview(&books);
-    load_preview(store, controller, &books, feed, artwork);
+    open.setAccessibilityLabel(Some(&NSString::from_str(name)), mtm);
+    open.setAccessibilityHint(Some(&NSString::from_str("See all books")), mtm);
+    open
 }
 
 fn load_preview(
@@ -569,11 +805,11 @@ pub(super) fn show_popular(store: &Rc<Store>, nav: &UIViewController) {
         .downcast_ref::<UINavigationController>()
         .and_then(|nav| nav.topViewController())
     {
-        push_feed(store, &controller, Feed::Popular);
+        push_feed(store, &controller, Feed::Popular, Feed::Popular.title());
     }
 }
 
-fn push_feed(store: &Rc<Store>, from: &UIViewController, feed: Feed) {
+fn push_feed(store: &Rc<Store>, from: &UIViewController, feed: Feed, title: &'static str) {
     let mtm = from.mtm();
     let Some(nav) = from.navigationController() else {
         return;
@@ -590,7 +826,7 @@ fn push_feed(store: &Rc<Store>, from: &UIViewController, feed: Feed) {
         .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
     unsafe { scroll.setDelegate(Some(ProtocolObject::from_ref(&*controller))) };
     nav.pushViewController_animated(&controller, true);
-    load_feed_page(store, &controller, &scroll, &content, feed);
+    load_feed_page(store, &controller, &scroll, &content, feed, title);
 
     if feed == Feed::Recommended {
         let revision = Cell::new(store.catalog.recommendation_revision.get());
@@ -609,7 +845,7 @@ fn push_feed(store: &Rc<Store>, from: &UIViewController, feed: Feed) {
             };
             let current = store.catalog.recommendation_revision.get();
             if revision.replace(current) != current {
-                load_feed_page(&store, &owner, &scroll, &content, feed);
+                load_feed_page(&store, &owner, &scroll, &content, feed, title);
             }
         });
     }
@@ -621,6 +857,7 @@ fn load_feed_page(
     scroll: &UIScrollView,
     content: &UIStackView,
     feed: Feed,
+    name: &'static str,
 ) {
     remove_content(content);
     controller.ivars().set(None);
@@ -638,14 +875,11 @@ fn load_feed_page(
         };
         let mtm = owner.mtm();
         remove_content(&content);
-        let title = padded(
-            &heading(feed.title(), 38.0, mtm),
-            insets(0.0, 32.0, 0.0, 32.0),
-        );
+        let title = padded(&heading(name, 38.0, mtm), insets(0.0, 32.0, 0.0, 32.0));
         content.addArrangedSubview(&title);
         content.setCustomSpacing_afterView(28.0, &title);
         owner.ivars().set(Some(FeedTitle {
-            feed,
+            title: name,
             collapsed: false,
         }));
         match result {
@@ -671,7 +905,7 @@ fn load_feed_page(
                     if let (Some(owner), Some(content), Some(scroll)) =
                         (source.load(), target.load(), scroller.load())
                     {
-                        load_feed_page(&store, &owner, &scroll, &content, feed);
+                        load_feed_page(&store, &owner, &scroll, &content, feed, name);
                     }
                 })),
             ),
