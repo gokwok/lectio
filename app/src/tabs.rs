@@ -143,6 +143,15 @@ pub(crate) fn emit(event: ShellEvent) {
         .detach();
 }
 
+pub(crate) fn store_download_finished(
+    edition: &lectio_core::library::StoreEdition,
+    book: Option<String>,
+) {
+    if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
+        store.download_imported(edition, book);
+    }
+}
+
 /// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
 pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -158,6 +167,7 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) else {
             return;
         };
+        store.update_library(&shelf.books);
         let views = build(root, shelf, &store, mtm);
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
     }
@@ -174,6 +184,9 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         return;
     };
     if changed {
+        if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
+            store.update_library(&shelf.books);
+        }
         VIEWS.with(|views| {
             if let Some(views) = views.borrow().as_ref() {
                 views.library.show(shelf.clone());
@@ -188,7 +201,7 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         });
     }
     match (reading, presented) {
-        (true, true) => tabs.dismissViewControllerAnimated_completion(true, None),
+        (true, true) => root.dismissViewControllerAnimated_completion(true, None),
         // 启动时直接盖上，不要过渡：否则先露出一帧空白的 GPUI 视图。
         (false, false) => root.presentViewController_animated_completion(&tabs, built, None),
         _ => {}

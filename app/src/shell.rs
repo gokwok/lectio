@@ -58,7 +58,11 @@ pub enum ShellEvent {
     /// 从文件选择器或"用 Lectio 打开"来的 EPUB。
     Import(Vec<PathBuf>),
     /// 书店下载到临时文件的书：导入后删掉临时文件。
-    Downloaded(PathBuf),
+    #[cfg(target_os = "ios")]
+    Downloaded {
+        path: Rc<tempfile::TempPath>,
+        edition: lectio_core::library::StoreEdition,
+    },
     SetView(LibraryView),
     SetSort(Sort),
     RemoveBooks(Vec<String>),
@@ -182,10 +186,13 @@ impl Shell {
                 self.import(paths);
                 Ok(())
             }
-            ShellEvent::Downloaded(path) => {
-                self.import(vec![path.clone()]);
-                let _ = std::fs::remove_file(&path);
-                Ok(())
+            #[cfg(target_os = "ios")]
+            ShellEvent::Downloaded { path, edition } => {
+                let result = self
+                    .library
+                    .import_store(path.as_ref(), unix_now(), &edition);
+                crate::tabs::store_download_finished(&edition, result.as_ref().ok().cloned());
+                result.map(|_| ())
             }
             ShellEvent::SetView(view) => {
                 self.state.view = view;
