@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use lectio_core::flow::Locator;
 use lectio_core::library::{
     Appearance, Bookmark, CollectionKind, Library, LibraryView, PageTurn, ReaderSettings,
-    ReadingDay, ShellState, Sort, Tab, book_id,
+    ReadingDay, ShellState, Sort, StoreEdition, Tab, book_id,
 };
 use rusqlite::Connection;
 
@@ -341,6 +341,80 @@ fn upgrade_a_v2_library_and_keep_reading() {
 }
 
 #[test]
+fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
+    let dir = temp_dir("store-edition");
+    let path = dir.join("library.sqlite");
+    let lantern = fixture("lantern-keeper.epub");
+    let library = Library::open(&path).unwrap();
+    let id = library.import(&lantern, 1).unwrap();
+    library.rename_book(&id, "Evening reading").unwrap();
+    let progress = Locator {
+        spine_index: 1,
+        char_offset: 7,
+    };
+    library.save_progress(&id, progress, Some(0.5)).unwrap();
+    drop(library);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX books_store_edition;
+         ALTER TABLE books DROP COLUMN store_id;
+         ALTER TABLE books DROP COLUMN store_hash;
+         PRAGMA user_version = 4;",
+    )
+    .unwrap();
+    drop(db);
+
+    let edition = StoreEdition {
+        id: u64::MAX,
+        hash: "first-edition".into(),
+    };
+    let other = StoreEdition {
+        id: edition.id,
+        hash: "second-edition".into(),
+    };
+    let library = Library::open(&path).unwrap();
+    assert!(
+        library.books(Sort::Title, None).unwrap()[0]
+            .store_edition
+            .is_none()
+    );
+    assert_eq!(library.import_store(&lantern, 2, &edition).unwrap(), id);
+    let other_id = library
+        .import_store(&fixture("small-hours.epub"), 3, &other)
+        .unwrap();
+    assert_ne!(id, other_id);
+    library.import(&lantern, 4).unwrap();
+    drop(library);
+
+    let library = Library::open(&path).unwrap();
+    let books = library.books(Sort::Title, None).unwrap();
+    assert_eq!(books.len(), 2);
+    assert_eq!(books[0].title, "Evening reading");
+    assert_eq!(books[0].store_edition.as_ref(), Some(&edition));
+    assert_eq!(books[1].store_edition.as_ref(), Some(&other));
+    assert_eq!(
+        library.open_book(&id, "Evening reading", 5).unwrap(),
+        progress
+    );
+    library.remove_books(&[id]).unwrap();
+    assert_eq!(
+        library.books(Sort::Title, None).unwrap()[0]
+            .store_edition
+            .as_ref(),
+        Some(&other)
+    );
+    let db = Connection::open(&path).unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    drop(db);
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn continue_reading_and_finish_a_book_this_year() {
     let dir = temp_dir("reading-goals");
     let path = dir.join("library.sqlite");
@@ -368,7 +442,10 @@ fn continue_reading_and_finish_a_book_this_year() {
     // A v3 library can already contain reading sessions.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE books DROP COLUMN display_title;
+        "DROP INDEX books_store_edition;
+         ALTER TABLE books DROP COLUMN store_id;
+         ALTER TABLE books DROP COLUMN store_hash;
+         ALTER TABLE books DROP COLUMN display_title;
          ALTER TABLE books DROP COLUMN hidden_from_continue;
          DROP TABLE reading_goals;
          PRAGMA user_version = 3;",

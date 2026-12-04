@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{BackgroundExecutor, ForegroundExecutor};
+use lectio_core::library::{Book, StoreEdition};
 use lectio_core::store::{self, BookSummary, Session};
 use objc2::rc::{Retained, Weak};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
@@ -24,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::native::{action, label, serif_font, styled, symbol};
+use crate::shell::ShellEvent;
+use crate::tabs;
 
 mod account;
 mod catalog;
@@ -35,9 +38,8 @@ pub(crate) mod debug;
 
 pub(crate) enum Event {
     Downloaded {
-        path: PathBuf,
-        filename: Option<String>,
-        book: BookSummary,
+        path: Rc<tempfile::TempPath>,
+        edition: StoreEdition,
     },
 }
 
@@ -51,7 +53,9 @@ pub(crate) struct Store {
     signing_in: Cell<bool>,
     account_observers: RefCell<Vec<AccountObserver>>,
     catalog: catalog::Catalog,
-    downloads: RefCell<HashSet<(u64, String)>>,
+    downloads: RefCell<HashMap<StoreEdition, Weak<UIViewController>>>,
+    library_books: RefCell<HashMap<StoreEdition, String>>,
+    download_buttons: RefCell<HashMap<StoreEdition, Vec<DownloadButton>>>,
     covers: Retained<NSCache<NSString, UIImage>>,
     cover_queue: RefCell<VecDeque<String>>,
     cover_waiters: RefCell<HashMap<String, Vec<Weak<UIImageView>>>>,
@@ -64,6 +68,18 @@ pub(crate) struct Store {
 struct AccountObserver {
     owner: Weak<UIViewController>,
     refresh: Rc<dyn Fn()>,
+}
+
+struct DownloadButton {
+    button: Weak<UIButton>,
+    compact: bool,
+    supported: bool,
+}
+
+enum DownloadFailure {
+    Request,
+    Staging,
+    Import,
 }
 
 impl Store {
@@ -97,7 +113,9 @@ impl Store {
             signing_in: Cell::new(false),
             account_observers: RefCell::new(Vec::new()),
             catalog: catalog::Catalog::new(),
-            downloads: RefCell::new(HashSet::new()),
+            downloads: RefCell::new(HashMap::new()),
+            library_books: RefCell::new(HashMap::new()),
+            download_buttons: RefCell::new(HashMap::new()),
             covers: cache,
             cover_queue: RefCell::new(VecDeque::new()),
             cover_waiters: RefCell::new(HashMap::new()),
@@ -153,6 +171,162 @@ impl Store {
         for refresh in refresh {
             refresh();
         }
+    }
+
+    pub(crate) fn update_library(&self, books: &[Book]) {
+        let editions: HashMap<_, _> = books
+            .iter()
+            .filter_map(|book| Some((book.store_edition.clone()?, book.id.clone())))
+            .collect();
+        let mut previous = self.library_books.borrow_mut();
+        let changed: Vec<_> = previous
+            .keys()
+            .chain(
+                editions
+                    .keys()
+                    .filter(|edition| !previous.contains_key(*edition)),
+            )
+            .filter(|edition| previous.get(*edition) != editions.get(*edition))
+            .cloned()
+            .collect();
+        *previous = editions;
+        drop(previous);
+        for edition in changed {
+            self.refresh_download_buttons(&edition);
+        }
+    }
+
+    fn refresh_download_buttons(&self, edition: &StoreEdition) {
+        let reading = self.library_books.borrow().contains_key(edition);
+        let downloading = self.downloads.borrow().contains_key(edition);
+        let mut buttons = self.download_buttons.borrow_mut();
+        let Some(watchers) = buttons.get_mut(edition) else {
+            return;
+        };
+        watchers.retain(|watcher| {
+            let Some(button) = watcher.button.load() else {
+                return false;
+            };
+            let Some(config) = button.configuration() else {
+                return false;
+            };
+            let title = match (reading, downloading, watcher.compact) {
+                (true, _, _) => "Read",
+                (false, true, _) => "",
+                (false, false, true) => "GET",
+                (false, false, false) => "Get",
+            };
+            let color = UIColor::labelColor();
+            if watcher.compact {
+                let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
+                config.setAttributedTitle(Some(&styled(title, &font, &color)));
+            } else {
+                config.setTitle(Some(&NSString::from_str(title)));
+            }
+            config.setShowsActivityIndicator(downloading);
+            button.setConfiguration(Some(&config));
+            button.setAccessibilityLabel(
+                Some(&NSString::from_str(if downloading {
+                    "Downloading"
+                } else {
+                    title
+                })),
+                button.mtm(),
+            );
+            button.setEnabled(!downloading);
+            button.setHidden(!watcher.supported && !reading && !downloading);
+            true
+        });
+        if watchers.is_empty() {
+            buttons.remove(edition);
+        }
+    }
+
+    fn request_download(self: &Rc<Self>, owner: &UIViewController, book: &BookSummary) {
+        let edition = StoreEdition {
+            id: book.id,
+            hash: book.hash.clone(),
+        };
+        if self.downloads.borrow().contains_key(&edition)
+            || self.library_books.borrow().contains_key(&edition)
+        {
+            return;
+        }
+        #[cfg(all(debug_assertions, target_abi = "sim"))]
+        let fixture = debug::download_fixture(&edition);
+        #[cfg(not(all(debug_assertions, target_abi = "sim")))]
+        let fixture: Option<PathBuf> = None;
+        let session = self.session();
+        if session.is_none() && fixture.is_none() {
+            if self.session.borrow().is_err() {
+                alert(
+                    owner,
+                    "Account Unavailable",
+                    "Open Account to retry loading your session from Keychain.",
+                );
+            } else {
+                let source = Weak::from(owner);
+                let store = self.clone();
+                let book = book.clone();
+                self.present_sign_in(
+                    owner,
+                    Some(Rc::new(move || {
+                        if let Some(owner) = source.load() {
+                            store.request_download(&owner, &book);
+                        }
+                    })),
+                );
+            }
+            return;
+        }
+        self.downloads
+            .borrow_mut()
+            .insert(edition.clone(), Weak::from(owner));
+        self.refresh_download_buttons(&edition);
+        let domain = self.domain.clone();
+        let requested = edition.clone();
+        let store = self.clone();
+        self.run(
+            move || {
+                if let Some(fixture) = fixture {
+                    #[cfg(all(debug_assertions, target_abi = "sim"))]
+                    std::thread::sleep(Duration::from_secs(2));
+                    let bytes = std::fs::read(fixture).map_err(|_| DownloadFailure::Staging)?;
+                    return stage_download(&bytes, &std::env::temp_dir());
+                }
+                let session = session.ok_or(DownloadFailure::Request)?;
+                let download = store::download(&domain, &session, requested.id, &requested.hash)
+                    .map_err(|_| DownloadFailure::Request)?;
+                stage_download(&download.bytes, &std::env::temp_dir())
+            },
+            move |result| match result {
+                Ok(path) => (store.emit)(Event::Downloaded {
+                    path: Rc::new(path),
+                    edition,
+                }),
+                Err(failure) => store.download_finished(&edition, Err(failure)),
+            },
+        );
+    }
+
+    pub(crate) fn download_imported(&self, edition: &StoreEdition, book: Option<String>) {
+        self.download_finished(edition, book.ok_or(DownloadFailure::Import));
+    }
+
+    fn download_finished(&self, edition: &StoreEdition, result: Result<String, DownloadFailure>) {
+        let owner = self.downloads.borrow_mut().remove(edition);
+        match result {
+            Ok(id) => {
+                self.library_books.borrow_mut().insert(edition.clone(), id);
+            }
+            Err(failure) => {
+                if let Some(owner) = owner.and_then(|owner| owner.load()) {
+                    download_error(&owner, failure);
+                }
+            }
+        }
+        self.refresh_download_buttons(edition);
+        self.account_changed();
     }
 
     fn cover(self: &Rc<Self>, book: &BookSummary, view: &UIImageView) {
@@ -655,44 +829,74 @@ fn book_button(
     button
 }
 
-fn book_get(
+fn book_action(
     store: &Rc<Store>,
     controller: &UIViewController,
     book: &BookSummary,
-    cover: &UIImageView,
+    compact: bool,
 ) -> Retained<UIButton> {
     let mtm = controller.mtm();
-    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    let configuration = if compact {
+        UIButtonConfiguration::plainButtonConfiguration(mtm)
+    } else {
+        UIButtonConfiguration::filledButtonConfiguration(mtm)
+    };
     configuration.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
-    configuration.setContentInsets(insets(0.0, 8.0, 0.0, 8.0));
-    let color = UIColor::labelColor();
-    configuration.setBaseForegroundColor(Some(&color));
-    let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
-    configuration.setAttributedTitle(Some(&styled("GET", &font, &color)));
-    let background = configuration.background();
-    background.setStrokeWidth(1.0);
-    background.setStrokeColor(Some(&color));
-    configuration.setBackground(&background);
-
+    if compact {
+        configuration.setContentInsets(insets(0.0, 8.0, 0.0, 8.0));
+        let color = UIColor::labelColor();
+        configuration.setBaseForegroundColor(Some(&color));
+        let background = configuration.background();
+        background.setStrokeWidth(1.0);
+        background.setStrokeColor(Some(&color));
+        configuration.setBackground(&background);
+    } else {
+        configuration.setBaseBackgroundColor(Some(&UIColor::whiteColor()));
+        configuration.setBaseForegroundColor(Some(&UIColor::blackColor()));
+    }
     let from = Weak::from(controller);
-    let source = Weak::from(cover);
-    let store = store.clone();
+    let screen_store = store.clone();
+    let edition = StoreEdition {
+        id: book.id,
+        hash: book.hash.clone(),
+    };
+    let selected = edition.clone();
     let book = book.clone();
+    let supported = book
+        .extension
+        .as_deref()
+        .is_none_or(|ext| ext.eq_ignore_ascii_case("epub"));
     let get = UIButton::buttonWithConfiguration_primaryAction(
         &configuration,
         Some(&action(
             move || {
-                if let Some(from) = from.load() {
-                    product::open(&store, &from, book.clone(), source.load().as_deref(), true);
+                let Some(from) = from.load() else { return };
+                let id = screen_store.library_books.borrow().get(&selected).cloned();
+                if let Some(id) = id {
+                    tabs::emit(ShellEvent::OpenBook(id));
+                } else if supported {
+                    screen_store.request_download(&from, &book);
                 }
             },
             mtm,
         )),
     );
-    get.setAccessibilityLabel(Some(&NSString::from_str("Get")), mtm);
-    get.heightAnchor()
-        .constraintEqualToConstant(22.0)
-        .setActive(true);
+    let height = get
+        .heightAnchor()
+        .constraintEqualToConstant(if compact { 22.0 } else { 48.0 });
+    height.setPriority(999.0);
+    height.setActive(true);
+    store
+        .download_buttons
+        .borrow_mut()
+        .entry(edition.clone())
+        .or_default()
+        .push(DownloadButton {
+            button: Weak::from(&*get),
+            compact,
+            supported,
+        });
+    store.refresh_download_buttons(&edition);
     get
 }
 
@@ -734,10 +938,10 @@ fn book_row(
 
     let row = horizontal(16.0, mtm);
     row.addArrangedSubview(&info);
-    let get = book_get(store, controller, book, &cover);
-    get.widthAnchor()
-        .constraintEqualToConstant(58.0)
-        .setActive(true);
+    let get = book_action(store, controller, book, true);
+    let width = get.widthAnchor().constraintEqualToConstant(58.0);
+    width.setPriority(999.0);
+    width.setActive(true);
     row.addArrangedSubview(&get);
     row
 }
@@ -758,13 +962,7 @@ fn book_hit_area(
         book,
         move || {
             if let Some(from) = from.load() {
-                product::open(
-                    &store,
-                    &from,
-                    selected.clone(),
-                    source.load().as_deref(),
-                    false,
-                );
+                product::open(&store, &from, selected.clone(), source.load().as_deref());
             }
         },
         mtm,
@@ -812,7 +1010,7 @@ fn shelf(
         info.addArrangedSubview(&labels);
         book_hit_area(store, controller, book, &cover, &info);
         tile.addArrangedSubview(&info);
-        tile.addArrangedSubview(&book_get(store, controller, book, &cover));
+        tile.addArrangedSubview(&book_action(store, controller, book, true));
         row.addArrangedSubview(&tile);
     }
     scroll
@@ -850,4 +1048,28 @@ fn cover_rail(
         mtm,
     );
     (scroll, row)
+}
+
+fn stage_download(bytes: &[u8], dir: &Path) -> Result<tempfile::TempPath, DownloadFailure> {
+    let mut temp = tempfile::Builder::new()
+        .prefix("lectio-store-")
+        .suffix(".epub")
+        .tempfile_in(dir)
+        .map_err(|_| DownloadFailure::Staging)?;
+    temp.write_all(bytes)
+        .map_err(|_| DownloadFailure::Staging)?;
+    Ok(temp.into_temp_path())
+}
+
+fn download_error(owner: &UIViewController, failure: DownloadFailure) {
+    let message = match failure {
+        DownloadFailure::Request => {
+            "Check your connection and daily download quota, then try again."
+        }
+        DownloadFailure::Staging => {
+            "The book couldn’t be saved on this iPhone. Check your available storage."
+        }
+        DownloadFailure::Import => "The downloaded file couldn’t be added to your EPUB library.",
+    };
+    alert(owner, "Couldn’t Download", message);
 }

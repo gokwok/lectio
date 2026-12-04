@@ -1,6 +1,7 @@
 use objc2::sel;
 use std::ptr::{NonNull, null, null_mut};
 
+use block2::RcBlock;
 use lectio_core::library::{Library, PageTurn, ReaderSettings};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType,
@@ -104,7 +105,11 @@ impl Store {
         modal(presenter, &nav, None);
     }
 
-    pub(super) fn present_sign_in(self: &Rc<Self>, presenter: &UIViewController) {
+    pub(super) fn present_sign_in(
+        self: &Rc<Self>,
+        presenter: &UIViewController,
+        after_sign_in: Option<Rc<dyn Fn()>>,
+    ) {
         let mtm = presenter.mtm();
         let controller = UIViewController::new(mtm);
         let (_, stack) = page(&controller, "Sign In", 15.0, insets(20.0, 32.0, 22.0, 32.0));
@@ -207,6 +212,7 @@ impl Store {
                 let domain = store.domain.clone();
                 let owner = Weak::from(&*owner);
                 let status = Weak::from(&*status);
+                let after_sign_in = after_sign_in.clone();
                 store.run(move || {
                     let session = store::login(&domain, &entered_email, &entered_password)
                         .map_err(|_| "Couldn’t sign in. Check your credentials and connection, then try again.")?;
@@ -219,7 +225,8 @@ impl Store {
                         Ok(session) => {
                             pending_store.update_session(Ok(Some(session)));
                             if let Some(owner) = owner.load() {
-                                owner.dismissViewControllerAnimated_completion(true, None);
+                                let completion = after_sign_in.map(|done| RcBlock::new(move || done()));
+                                owner.dismissViewControllerAnimated_completion(true, completion.as_deref());
                             }
                             return;
                         }
@@ -363,7 +370,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
             false,
             move || {
                 if let Some(owner) = owner.load() {
-                    account_store.present_sign_in(&owner);
+                    account_store.present_sign_in(&owner, None);
                 }
             },
             mtm,

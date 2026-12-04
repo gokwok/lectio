@@ -218,7 +218,7 @@ fn parse_nav(bytes: &[u8], base_dir: &str) -> Result<Vec<TocEntry>> {
                     };
                     let (path, fragment) = split_fragment(&href);
                     entries.push(TocEntry {
-                        title: title.trim().to_string(),
+                        title: navigation_title(&title),
                         href: resolve(base_dir, path),
                         fragment,
                         depth: ol_depth.saturating_sub(1),
@@ -248,7 +248,7 @@ fn parse_ncx(bytes: &[u8], base_dir: &str) -> Result<Vec<TocEntry>> {
                 };
                 let (path, fragment) = split_fragment(&src);
                 entries.push(TocEntry {
-                    title: title.trim().to_string(),
+                    title: navigation_title(&title),
                     href: resolve(base_dir, path),
                     fragment,
                     depth: depth.saturating_sub(1),
@@ -273,6 +273,24 @@ fn parse_ncx(bytes: &[u8], base_dir: &str) -> Result<Vec<TocEntry>> {
         }
     }
     Ok(entries)
+}
+
+// Some books HTML-escape navigation labels before escaping them for XML.
+fn navigation_title(title: &str) -> String {
+    let title = title.trim();
+    let mut decoded = String::with_capacity(title.len());
+    for part in title.split_inclusive(';') {
+        if let Some((prefix, entity)) = part.rsplit_once('&')
+            && entity.ends_with(';')
+            && let Ok(value) = quick_xml::escape::unescape(&part[prefix.len()..])
+        {
+            decoded.push_str(prefix);
+            decoded.push_str(&value);
+        } else {
+            decoded.push_str(part);
+        }
+    }
+    decoded
 }
 
 fn read_entry(archive: &mut ZipArchive<File>, path: &str) -> Result<Vec<u8>> {
@@ -354,4 +372,27 @@ pub fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_nav, parse_ncx};
+
+    #[test]
+    fn navigation_labels_decode_an_extra_layer_of_entities() {
+        let nav = br#"<nav epub:type="toc"><ol>
+            <li><a href="comments.xhtml">Comments &amp;amp; Questions</a></li>
+            <li><a href="other.xhtml">A &amp; B, &amp;#38; C, &amp;unknown;</a></li>
+            </ol></nav>"#;
+        let entries = parse_nav(nav, "OEBPS").unwrap();
+        assert_eq!(entries[0].title, "Comments & Questions");
+        assert_eq!(entries[0].href, "OEBPS/comments.xhtml");
+        assert_eq!(entries[1].title, "A & B, & C, &unknown;");
+
+        let ncx = br#"<navMap><navPoint><navLabel><text>Comments &amp;amp; Questions</text>
+            </navLabel><content src="comments.xhtml"/></navPoint></navMap>"#;
+        let entries = parse_ncx(ncx, "OEBPS").unwrap();
+        assert_eq!(entries[0].title, "Comments & Questions");
+        assert_eq!(entries[0].href, "OEBPS/comments.xhtml");
+    }
 }

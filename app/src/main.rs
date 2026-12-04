@@ -50,8 +50,8 @@ fn open_main_window(
         library.clone(),
         cx,
         |event| {
-            let store::Event::Downloaded { path, .. } = event;
-            tabs::emit(shell::ShellEvent::Downloaded(path));
+            let store::Event::Downloaded { path, edition } = event;
+            tabs::emit(shell::ShellEvent::Downloaded { path, edition });
         },
     );
     #[cfg(not(target_os = "ios"))]

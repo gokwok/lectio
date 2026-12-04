@@ -21,7 +21,6 @@ pub(super) fn open(
     from: &UIViewController,
     book: BookSummary,
     source: Option<&UIImageView>,
-    get: bool,
 ) -> Retained<UIViewController> {
     let mtm = from.mtm();
     let controller: Retained<ProductController> =
@@ -30,7 +29,6 @@ pub(super) fn open(
     controller
         .navigationItem()
         .setLeftBarButtonItem(Some(&close_item(&controller)));
-    let resolved = Rc::new(RefCell::new(book.clone()));
     let hero = vertical(26.0, mtm);
     hero.setDirectionalLayoutMargins(insets(9.0, 32.0, 28.0, 32.0));
     hero.setLayoutMarginsRelativeArrangement(true);
@@ -56,10 +54,7 @@ pub(super) fn open(
         ],
         mtm,
     );
-    let download_status = vertical(8.0, mtm);
-    download_status.setHidden(true);
-    product_header(store, &controller, &hero, &resolved, &download_status);
-    hero.addArrangedSubview(&download_status);
+    product_header(store, &controller, &hero, &book);
     let description = vertical(8.0, mtm);
     description.setDirectionalLayoutMargins(insets(28.0, 32.0, 30.0, 32.0));
     description.setLayoutMarginsRelativeArrangement(true);
@@ -67,24 +62,10 @@ pub(super) fn open(
     let related = vertical(18.0, mtm);
     content.addArrangedSubview(&related);
 
-    let get_after_presentation = get.then(|| {
-        let owner = Weak::from(controller.as_super());
-        let status = Weak::from(&*download_status);
-        let screen_store = store.clone();
-        let resolved = resolved.clone();
-        block2::RcBlock::new(move || {
-            if let (Some(owner), Some(status)) = (owner.load(), status.load()) {
-                start_download(&screen_store, &owner, resolved.borrow().clone(), &status);
-            }
-        })
-    });
     let presented = if from.downcast_ref::<ProductController>().is_some()
         && let Some(nav) = from.navigationController()
     {
         nav.setViewControllers_animated(&NSArray::from_slice(&[controller.as_super()]), false);
-        if let Some(get) = &get_after_presentation {
-            get.call(());
-        }
         true
     } else {
         let nav = navigation(&controller, false);
@@ -105,7 +86,7 @@ pub(super) fn open(
             };
             nav.setPreferredTransition(Some(&zoom));
         }
-        modal(from, &nav, get_after_presentation.as_deref())
+        modal(from, &nav, None)
     };
     let owner: Retained<UIViewController> = controller.into_super();
     if !presented {
@@ -128,15 +109,7 @@ pub(super) fn open(
         );
         history.viewed.truncate(15);
     });
-    load_description(
-        store,
-        &owner,
-        &hero,
-        &description,
-        &download_status,
-        &related,
-        &resolved,
-    );
+    load_description(store, &owner, &hero, &description, &related, &book);
 
     owner
 }
@@ -145,16 +118,14 @@ fn product_header(
     store: &Rc<Store>,
     controller: &UIViewController,
     hero: &UIStackView,
-    resolved: &Rc<RefCell<BookSummary>>,
-    status: &UIStackView,
+    book: &BookSummary,
 ) {
     let mtm = controller.mtm();
     let color = UIColor::whiteColor();
     let muted = color.colorWithAlphaComponent(0.74);
-    let book = resolved.borrow();
     let top = vertical(8.0, mtm);
     top.setAlignment(UIStackViewAlignment::Center);
-    let cover = cover_view(store, &book, 232.0, 306.0, CoverStyle::Fit, mtm);
+    let cover = cover_view(store, book, 232.0, 306.0, CoverStyle::Fit, mtm);
     top.addArrangedSubview(&cover);
     top.setCustomSpacing_afterView(28.0, &cover);
     if let Some(series) = &book.series {
@@ -250,47 +221,21 @@ fn product_header(
         card.addArrangedSubview(&metadata);
     }
 
-    let owner = Weak::from(controller);
-    let download_status = Weak::from(status);
-    let get_store = store.clone();
-    let resolved = resolved.clone();
-    let config = UIButtonConfiguration::filledButtonConfiguration(mtm);
-    config.setTitle(Some(&NSString::from_str("Get")));
-    config.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
-    config.setBaseBackgroundColor(Some(&color));
-    config.setBaseForegroundColor(Some(&UIColor::blackColor()));
-    let get = UIButton::buttonWithConfiguration_primaryAction(
-        &config,
-        Some(&action(
-            move || {
-                if let (Some(owner), Some(status)) = (owner.load(), download_status.load()) {
-                    start_download(&get_store, &owner, resolved.borrow().clone(), &status);
-                }
-            },
-            mtm,
-        )),
-    );
-    get.heightAnchor()
-        .constraintEqualToConstant(48.0)
-        .setActive(true);
+    let get = book_action(store, controller, book, false);
     let actions = horizontal(0.0, mtm);
+    actions.setAlignment(UIStackViewAlignment::Center);
     actions.addArrangedSubview(&UIView::new(mtm));
     actions.addArrangedSubview(&get);
     card.addArrangedSubview(&actions);
-    get.widthAnchor()
-        .constraintEqualToAnchor_multiplier(&card.layoutMarginsGuide().widthAnchor(), 0.48)
-        .setActive(true);
+    let width = get
+        .widthAnchor()
+        .constraintEqualToAnchor_multiplier(&card.layoutMarginsGuide().widthAnchor(), 0.48);
+    width.setPriority(999.0);
+    width.setActive(true);
 
-    for view in hero
-        .arrangedSubviews()
-        .iter()
-        .filter(|view| &**view != status.as_super())
-    {
-        hero.removeArrangedSubview(&view);
-        view.removeFromSuperview();
-    }
-    hero.insertArrangedSubview_atIndex(&top, 0);
-    hero.insertArrangedSubview_atIndex(&card, 1);
+    remove_content(hero);
+    hero.addArrangedSubview(&top);
+    hero.addArrangedSubview(&card);
 }
 
 fn load_description(
@@ -298,51 +243,44 @@ fn load_description(
     controller: &UIViewController,
     hero: &UIStackView,
     content: &UIStackView,
-    status: &UIStackView,
     related: &UIStackView,
-    resolved: &Rc<RefCell<BookSummary>>,
+    book: &BookSummary,
 ) {
     remove_content(content);
     content.setHidden(false);
     content.addArrangedSubview(&loading(controller.mtm()));
-    let book = resolved.borrow().clone();
+    let book = book.clone();
+    let (id, hash) = (book.id, book.hash.clone());
     let domain = store.domain.clone();
     let session = store.session();
     let owner = Weak::from(controller);
     let target = Weak::from(content);
     let hero = Weak::from(hero);
-    let status = Weak::from(status);
     let related = Weak::from(related);
-    let resolved = resolved.clone();
     let screen_store = store.clone();
     store.run(
         move || {
-            let detail = store::book_detail(&domain, session.as_ref(), book.id, &book.hash)?;
+            let detail = store::book_detail(&domain, session.as_ref(), id, &hash)?;
             let description = detail.description.as_deref().map(plain_description);
             Ok::<_, anyhow::Error>((detail.summary, description))
         },
         move |result| {
-            let (Some(owner), Some(content), Some(hero), Some(status), Some(related)) = (
-                owner.load(),
-                target.load(),
-                hero.load(),
-                status.load(),
-                related.load(),
-            ) else {
+            let (Some(owner), Some(content), Some(hero), Some(related)) =
+                (owner.load(), target.load(), hero.load(), related.load())
+            else {
                 return;
             };
             let mtm = owner.mtm();
             remove_content(&content);
             match result {
                 Ok((book, description)) => {
-                    *resolved.borrow_mut() = book;
-                    product_header(&screen_store, &owner, &hero, &resolved, &status);
+                    product_header(&screen_store, &owner, &hero, &book);
                     let description = description.filter(|text| !text.is_empty());
                     content.setHidden(description.is_none());
                     related.setLayoutMarginsRelativeArrangement(true);
                     let top = if description.is_none() { 28.0 } else { 0.0 };
                     related.setDirectionalLayoutMargins(insets(top, 0.0, 0.0, 0.0));
-                    load_related(&screen_store, &owner, &related, &resolved);
+                    load_related(&screen_store, &owner, &related, &book);
                     let Some(description) = description else {
                         return;
                     };
@@ -402,34 +340,22 @@ fn load_description(
                     ));
                     let target = Weak::from(&*content);
                     let hero = Weak::from(&*hero);
-                    let status = Weak::from(&*status);
                     let related = Weak::from(&*related);
                     let owner = Weak::from(&*owner);
                     content.addArrangedSubview(&button(
                         "Try Again",
                         false,
                         move || {
-                            if let (
-                                Some(owner),
-                                Some(hero),
-                                Some(content),
-                                Some(status),
-                                Some(related),
-                            ) = (
-                                owner.load(),
-                                hero.load(),
-                                target.load(),
-                                status.load(),
-                                related.load(),
-                            ) {
+                            if let (Some(owner), Some(hero), Some(content), Some(related)) =
+                                (owner.load(), hero.load(), target.load(), related.load())
+                            {
                                 load_description(
                                     &screen_store,
                                     &owner,
                                     &hero,
                                     &content,
-                                    &status,
                                     &related,
-                                    &resolved,
+                                    &book,
                                 );
                             }
                         },
@@ -480,7 +406,7 @@ fn load_related(
     store: &Rc<Store>,
     owner: &UIViewController,
     content: &UIStackView,
-    book: &Rc<RefCell<BookSummary>>,
+    book: &BookSummary,
 ) {
     remove_content(content);
     content.setHidden(true);
@@ -489,7 +415,7 @@ fn load_related(
     let owner = Weak::from(owner);
     let target = Weak::from(content);
     let screen_store = store.clone();
-    let requested = book.borrow().clone();
+    let requested = book.clone();
     let book = book.clone();
     store.run(
         move || {
@@ -506,7 +432,6 @@ fn load_related(
             match result {
                 Ok(books) if !books.is_empty() => {
                     content.setHidden(false);
-                    let book = book.borrow();
                     let (series, similar): (Vec<_>, Vec<_>) =
                         books.into_iter().partition(|other| {
                             book.series
@@ -554,109 +479,4 @@ fn load_related(
             }
         },
     );
-}
-
-fn start_download(
-    store: &Rc<Store>,
-    owner: &UIViewController,
-    book: BookSummary,
-    status: &UIStackView,
-) {
-    let Some(session) = store.session() else {
-        if store.session.borrow().is_err() {
-            alert(
-                owner,
-                "Account Unavailable",
-                "Open Account to retry loading your session from Keychain.",
-            );
-        } else {
-            store.present_sign_in(owner);
-        }
-        return;
-    };
-    let edition = (book.id, book.hash.clone());
-    if !store.downloads.borrow_mut().insert(edition.clone()) {
-        return;
-    }
-    remove_content(status);
-    status.setHidden(false);
-    let message = text("Downloading…", 15.0, owner.mtm());
-    unsafe { message.setTextColor(Some(&UIColor::whiteColor())) };
-    status.addArrangedSubview(&message);
-    let domain = store.domain.clone();
-    let pending_store = store.clone();
-    let owner = Weak::from(owner);
-    let status = Weak::from(status);
-    store.run(
-        move || {
-            let download = store::download(&domain, &session, book.id, &book.hash)
-                .map_err(|_| DownloadFailure::Request)?;
-            stage_download(download, book, &std::env::temp_dir())
-                .map_err(|_| DownloadFailure::Staging)
-        },
-        move |result| {
-            pending_store.downloads.borrow_mut().remove(&edition);
-            if let Some(status) = status.load() {
-                remove_content(&status);
-            }
-            match result {
-                Ok(event) => {
-                    (pending_store.emit)(event);
-                    if let Some(status) = status.load() {
-                        let message = text("Download complete", 15.0, status.mtm());
-                        unsafe { message.setTextColor(Some(&UIColor::whiteColor())) };
-                        status.addArrangedSubview(&message);
-                    }
-                }
-                Err(failure) => {
-                    if let Some(status) = status.load() {
-                        status.setHidden(true);
-                    }
-                    if let Some(owner) = owner.load() {
-                        download_error(&owner, failure);
-                    }
-                }
-            }
-            pending_store.account_changed();
-        },
-    );
-}
-
-pub(super) fn stage_download(
-    download: store::Download,
-    book: BookSummary,
-    dir: &Path,
-) -> anyhow::Result<Event> {
-    let extension = download.extension.as_deref().or(book.extension.as_deref());
-    let extension = extension
-        .filter(|ext| ext.len() <= 12 && ext.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-    let suffix = extension.map(|ext| format!(".{ext}")).unwrap_or_default();
-    let mut temp = tempfile::Builder::new()
-        .prefix("lectio-store-")
-        .suffix(&suffix)
-        .tempfile_in(dir)?;
-    temp.write_all(&download.bytes)?;
-    let (_, path) = temp.keep()?;
-    Ok(Event::Downloaded {
-        path,
-        filename: download.filename,
-        book,
-    })
-}
-
-pub(super) enum DownloadFailure {
-    Request,
-    Staging,
-}
-
-pub(super) fn download_error(owner: &UIViewController, failure: DownloadFailure) {
-    let message = match failure {
-        DownloadFailure::Request => {
-            "Check your connection and daily download quota, then try again."
-        }
-        DownloadFailure::Staging => {
-            "The book couldn’t be saved on this iPhone. Check your available storage."
-        }
-    };
-    alert(owner, "Couldn’t Download", message);
 }

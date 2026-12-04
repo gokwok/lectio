@@ -33,6 +33,13 @@ pub struct Book {
     pub progress: f64,
     pub finished_at: Option<i64>,
     pub hidden_from_continue: bool,
+    pub store_edition: Option<StoreEdition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StoreEdition {
+    pub id: u64,
+    pub hash: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,6 +510,17 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 5 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN store_id INTEGER;
+                 ALTER TABLE books ADD COLUMN store_hash TEXT;
+                 CREATE UNIQUE INDEX books_store_edition ON books (store_id, store_hash)
+                     WHERE store_id IS NOT NULL;
+                 PRAGMA user_version = 5;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -542,6 +560,30 @@ impl Library {
     /// 同一本书导入几次、上次导到一半中断，结果都一样：文件先写临时名再改名，已有的不重写；
     /// 已在书库里的书只更新元数据，进度、加入时间、分类都不动。
     pub fn import(&self, source: &Path, now: i64) -> Result<String> {
+        self.import_epub(source, now, None)
+    }
+
+    pub fn import_store(&self, source: &Path, now: i64, edition: &StoreEdition) -> Result<String> {
+        let existing = self
+            .db
+            .query_row(
+                "SELECT id FROM books WHERE store_id = ?1 AND store_hash = ?2",
+                params![edition.id as i64, edition.hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        self.import_epub(source, now, Some(edition))
+    }
+
+    fn import_epub(
+        &self,
+        source: &Path,
+        now: i64,
+        edition: Option<&StoreEdition>,
+    ) -> Result<String> {
         // 先解析，不是 EPUB 的文件不进书库。
         let mut epub = Epub::open(source)?;
         let id = book_id(source)?;
@@ -579,15 +621,27 @@ impl Library {
         };
         self.db.execute(
             "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
-                                spine_index, char_offset, progress, finished_at, manual_order)
+                                spine_index, char_offset, progress, finished_at, manual_order,
+                                store_id, store_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, 0, NULL,
-                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books))
+                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books), ?7, ?8)
              ON CONFLICT (id) DO UPDATE SET
                  file = excluded.file,
                  title = excluded.title,
                  author = excluded.author,
-                 cover = excluded.cover",
-            params![id, file, title, epub.author, cover, now],
+                 cover = excluded.cover,
+                 store_id = COALESCE(excluded.store_id, books.store_id),
+                 store_hash = COALESCE(excluded.store_hash, books.store_hash)",
+            params![
+                id,
+                file,
+                title,
+                epub.author,
+                cover,
+                now,
+                edition.map(|edition| edition.id as i64),
+                edition.map(|edition| edition.hash.as_str()),
+            ],
         )?;
         Ok(id)
     }
@@ -615,13 +669,16 @@ impl Library {
         };
         let sql = format!(
             "SELECT id, file, COALESCE(display_title, books.title) AS title, author, cover,
-                    added_at, last_opened_at, progress, finished_at, hidden_from_continue
+                    added_at, last_opened_at, progress, finished_at, hidden_from_continue,
+                    store_id, store_hash
              FROM books WHERE file IS NOT NULL {filter} ORDER BY {order}, books.id"
         );
         let mut statement = self.db.prepare(&sql)?;
         let read = |row: &Row| {
             let file: String = row.get(1)?;
             let cover: Option<String> = row.get(4)?;
+            let store_id: Option<i64> = row.get(10)?;
+            let store_hash: Option<String> = row.get(11)?;
             Ok(Book {
                 id: row.get(0)?,
                 file: self.root.join(file),
@@ -633,6 +690,10 @@ impl Library {
                 progress: row.get(7)?,
                 finished_at: row.get(8)?,
                 hidden_from_continue: row.get(9)?,
+                store_edition: store_id.zip(store_hash).map(|(id, hash)| StoreEdition {
+                    id: id as u64,
+                    hash,
+                }),
             })
         };
         let rows = if filter.contains("?1") {

@@ -9,15 +9,7 @@ pub(crate) fn open(screen: &str, home: &Path, library: &Path, cx: &mut App) {
         home,
         library.to_owned(),
         cx,
-        |event| {
-            let Event::Downloaded {
-                path,
-                filename,
-                book,
-            } = event;
-            let _ = (filename, book);
-            let _ = std::fs::remove_file(path);
-        },
+        |_| {},
     );
     let screen = screen.to_owned();
     cx.open_window(WindowOptions::default(), move |window, cx| {
@@ -106,28 +98,19 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
                         }
                         .summary(),
                     };
-                    let owner = product::open(&preview_store, &root, book.clone(), None, is_get);
-                    if staging_failure {
+                    let owner = product::open(&preview_store, &root, book.clone(), None);
+                    if is_get || staging_failure {
                         let invalid_dir = preview_store.history_file.clone();
                         let timer = preview_store.background.timer(Duration::from_millis(750));
+                        let store = preview_store.clone();
                         preview_store
                             .foreground
                             .spawn(async move {
                                 timer.await;
-                                let result = product::stage_download(
-                                    store::Download {
-                                        bytes: Vec::new(),
-                                        filename: None,
-                                        extension: None,
-                                    },
-                                    book,
-                                    &invalid_dir,
-                                );
-                                if result.is_err() {
-                                    product::download_error(
-                                        &owner,
-                                        product::DownloadFailure::Staging,
-                                    );
+                                if is_get {
+                                    store.request_download(&owner, &book);
+                                } else if let Err(failure) = stage_download(&[], &invalid_dir) {
+                                    download_error(&owner, failure);
                                 }
                             })
                             .detach();
@@ -147,4 +130,12 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
             })
             .detach();
     }
+}
+
+#[cfg(target_abi = "sim")]
+pub(super) fn download_fixture(edition: &StoreEdition) -> Option<PathBuf> {
+    let value = std::env::var("LECTIO_STORE_FIXTURE").ok()?;
+    let (id, rest) = value.split_once(':')?;
+    let (hash, path) = rest.split_once(':')?;
+    (id.parse::<u64>().ok()? == edition.id && hash == edition.hash).then(|| PathBuf::from(path))
 }

@@ -20,9 +20,10 @@ use objc2_ui_kit::{
     UIApplicationOpenSettingsURLString, UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath,
     UIButton, UIButtonConfiguration, UIButtonType, UIColor, UIControlState, UIFontWeightBold,
     UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImageView, UILabel,
-    UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate,
-    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
-    UISheetPresentationControllerDetent, UIView, UIViewAutoresizing, UIViewController,
+    UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired, UIModalPresentationStyle,
+    UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate, UIScrollView,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
+    UISheetPresentationControllerDetent, UIStackView, UIView, UIViewAutoresizing, UIViewController,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNCalendarNotificationTrigger, UNMutableNotificationContent,
@@ -94,6 +95,8 @@ pub(crate) struct HomeState {
     goal_visible: Cell<bool>,
     rails: RefCell<Vec<Retained<UIScrollView>>>,
     store: Rc<Store>,
+    catalog: RefCell<Option<Retained<UIStackView>>>,
+    catalog_y: Cell<f64>,
 }
 
 define_class!(
@@ -106,6 +109,14 @@ define_class!(
     unsafe impl NSObjectProtocol for HomeController {}
 
     impl HomeController {
+        #[unsafe(method(viewWillAppear:))]
+        fn will_appear(&self, animated: bool) {
+            unsafe { let _: () = msg_send![super(self), viewWillAppear: animated]; }
+            if let Some(nav) = self.navigationController() {
+                nav.setNavigationBarHidden_animated(true, animated);
+            }
+        }
+
         #[unsafe(method(viewDidLayoutSubviews))]
         fn did_layout(&self) {
             unsafe { let _: () = msg_send![super(self), viewDidLayoutSubviews]; }
@@ -140,6 +151,8 @@ impl HomeController {
             goal_visible: Cell::new(false),
             rails: RefCell::new(Vec::new()),
             store,
+            catalog: RefCell::new(None),
+            catalog_y: Cell::new(0.0),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(allocated), init] };
         let root = UIView::new(mtm);
@@ -663,9 +676,28 @@ impl HomeController {
             );
             place(scroll, &coaching, rect(INSET, y + 60.0, inner, 38.0));
         }
-        let bottom = root.safeAreaInsets().bottom.max(90.0) + 25.0;
-        let height = (y + 102.0 + bottom).max(goals_y - top - 6.0 + scroll.bounds().size.height);
-        scroll.setContentSize(CGSize::new(width, height));
+        state.catalog_y.set(
+            y + if settings.coaching_dismissed {
+                124.0
+            } else {
+                92.0
+            },
+        );
+        if state.catalog.borrow().is_none() {
+            let owner = Weak::from(self);
+            let catalog = state.store.home_shelves(self, move || {
+                if let Some(owner) = owner.load() {
+                    owner.layout_catalog();
+                }
+            });
+            state.catalog.replace(Some(catalog));
+        }
+        if let Some(catalog) = state.catalog.borrow().as_ref() {
+            scroll.addSubview(catalog);
+        }
+        state.goals_y.set(goals_y);
+        self.layout_catalog();
+        let height = scroll.contentSize().height;
         scroll.setContentOffset(CGPoint::new(
             0.0,
             offset
@@ -677,12 +709,34 @@ impl HomeController {
             arc,
             fraction,
         }));
-        state.goals_y.set(goals_y);
         if was_visible {
             state.goal_visible.set(true);
         } else {
             self.animate_goal_if_visible(scroll);
         }
+    }
+
+    fn layout_catalog(&self) {
+        let state = self.ivars();
+        let scroll = &state.scroll;
+        let Some(root) = self.view() else { return };
+        let Some(catalog) = state.catalog.borrow().clone() else {
+            return;
+        };
+        let viewport = scroll.bounds().size;
+        let y = state.catalog_y.get();
+        let fitting = catalog
+            .systemLayoutSizeFittingSize_withHorizontalFittingPriority_verticalFittingPriority(
+                CGSize::new(viewport.width, 0.0),
+                UILayoutPriorityRequired,
+                UILayoutPriorityFittingSizeLevel,
+            );
+        catalog.setFrame(rect(0.0, y, viewport.width, fitting.height));
+        let safe = root.safeAreaInsets();
+        let bottom = safe.bottom.max(90.0) + 25.0;
+        let height = (y + fitting.height + bottom)
+            .max(state.goals_y.get() - safe.top - 6.0 + viewport.height);
+        scroll.setContentSize(CGSize::new(viewport.width, height));
     }
 }
 
