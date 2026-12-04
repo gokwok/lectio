@@ -2562,8 +2562,17 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-security",
  "objc2-ui-kit",
+ "quick-xml 0.37.5",
  "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+ "url",
 ]
 
 [[package]]

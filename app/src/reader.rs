@@ -178,6 +178,14 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn default_settings() -> ReaderSettings {
+        ReaderSettings {
+            theme: THEMES[DEFAULT_THEME].name.to_string(),
+            font_size: FONT_SIZES[DEFAULT_FONT_STEP],
+            page_turn: DEFAULT_PAGE_TURN,
+        }
+    }
+
     /// `text_system` 是 GPUI 窗口用的那个平台文字系统：卷页的整页图要它的字形蒙版。
     pub fn open(
         path: &Path,
@@ -192,11 +200,7 @@ impl Reader {
         let library = Library::open(library_path)?;
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
         let bookmarks = library.bookmarks(&book_id)?;
-        let settings = library.reader_settings(ReaderSettings {
-            theme: THEMES[DEFAULT_THEME].name.to_string(),
-            font_size: FONT_SIZES[DEFAULT_FONT_STEP],
-            page_turn: DEFAULT_PAGE_TURN,
-        })?;
+        let settings = library.reader_settings(Self::default_settings())?;
         let theme = THEMES
             .iter()
             .position(|theme| theme.name == settings.theme)

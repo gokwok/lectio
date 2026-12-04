@@ -907,7 +907,7 @@ fn menu_item(title: &str, symbol: &str, event: Event, mtm: MainThreadMarker) -> 
     }
 }
 
-fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {
+pub(crate) fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {
     let block = RcBlock::new(move |_: NonNull<UIAction>| handler());
     unsafe { UIAction::actionWithHandler(RcBlock::as_ptr(&block), mtm) }
 }
@@ -919,7 +919,7 @@ const MENU_SYMBOL: f64 = 0.0;
 
 /// SF Symbol。按英文取图：App 的开发语言是中文，不指定时 textformat.size 会变成“大小”，录屏里是“AA”。
 /// `point_size` 为 0 时用系统默认大小。
-fn symbol(name: &str, point_size: f64) -> Option<Retained<UIImage>> {
+pub(crate) fn symbol(name: &str, point_size: f64) -> Option<Retained<UIImage>> {
     let english = UIImageSymbolConfiguration::configurationWithLocale(Some(
         &NSLocale::localeWithLocaleIdentifier(&NSString::from_str("en")),
     ));
@@ -936,7 +936,7 @@ fn symbol(name: &str, point_size: f64) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed_withConfiguration(&NSString::from_str(name), Some(&configuration))
 }
 
-fn glass_configuration(
+pub(crate) fn glass_configuration(
     image: Option<&UIImage>,
     mtm: MainThreadMarker,
 ) -> Retained<UIButtonConfiguration> {
@@ -1660,21 +1660,10 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
     field.setPlaceholder(Some(&NSString::from_str("In this book")));
     field.setText(Some(&NSString::from_str(query)));
     field.setFont(Some(&UIFont::systemFontOfSize(17.0)));
-    // UITextField 把 UITextInputTraits 的 setter 转发给内部对象，类上查不到这个方法，objc2 的调试检查会 panic，
-    // 只能不经检查直接发（原型分支实测）。6 是 UIReturnKeySearch；框里没字时搜索键是灰的（录屏第 40 秒）。
     unsafe {
-        let send: unsafe extern "C" fn(*const AnyObject, Sel, isize) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        send(Retained::as_ptr(&field).cast(), sel!(setReturnKeyType:), 6);
-        let send: unsafe extern "C" fn(*const AnyObject, Sel, bool) =
-            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        send(
-            Retained::as_ptr(&field).cast(),
-            sel!(setEnablesReturnKeyAutomatically:),
-            true,
-        );
+        set_text_input_trait(&field, sel!(setReturnKeyType:), 6_isize);
+        set_text_input_trait(&field, sel!(setEnablesReturnKeyAutomatically:), Bool::YES);
     }
-    content.addSubview(&field);
 
     let trailing = |name: &str, from_right: f64, handler: Box<dyn Fn()>| {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
@@ -1783,7 +1772,18 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
     bar
 }
 
-fn field_text(field: &UITextField) -> String {
+// UITextField forwards these setters to its traits object, so objc2's debug lookup can't see them.
+pub(crate) unsafe fn set_text_input_trait<T: objc2::encode::Encode>(
+    field: &UITextField,
+    selector: Sel,
+    value: T,
+) {
+    let send: unsafe extern "C" fn(*const AnyObject, Sel, T) =
+        unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+    unsafe { send((field as *const UITextField).cast(), selector, value) };
+}
+
+pub(crate) fn field_text(field: &UITextField) -> String {
     field
         .text()
         .map(|text| text.to_string())
@@ -2714,7 +2714,7 @@ fn screen(view: &UIView) -> Option<Retained<UIScreen>> {
     Some(view.window()?.windowScene()?.screen())
 }
 
-fn rgb(color: u32) -> Retained<UIColor> {
+pub(crate) fn rgb(color: u32) -> Retained<UIColor> {
     let channel = |shift: u32| CGFloat::from(((color >> shift) & 0xFF) as u8) / 255.0;
     UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
 }
@@ -2735,7 +2735,7 @@ fn ui_weight(weight: FontWeight) -> UIFontWeight {
 }
 
 /// 系统的衬线体（New York），Apple 图书的空状态标题和 Paper 主题名都用它。
-fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont> {
+pub(crate) fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont> {
     let system = UIFont::systemFontOfSize_weight(size, weight);
     let serif = unsafe { system.fontDescriptor() }
         .fontDescriptorWithDesign(unsafe { UIFontDescriptorSystemDesignSerif });
@@ -2982,7 +2982,7 @@ fn set_position(label: &UILabel, position: Option<(usize, usize)>) {
     label.setAttributedText(Some(&text));
 }
 
-fn label(
+pub(crate) fn label(
     text: &str,
     size: CGFloat,
     weight: UIFontWeight,

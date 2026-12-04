@@ -17,8 +17,32 @@ objc2.workspace = true
 block2.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
-objc2-foundation.workspace = true
-objc2-ui-kit.workspace = true
+objc2-ui-kit = { workspace = true, features = [
+    "UIAccessibility", "objc2-quartz-core",
+    "UIBarButtonItem",
+    "UIBarItem",
+    "UIBarCommon",
+    "UIAlertController",
+    "UINavigationBar",
+    "UINavigationController",
+    "UINavigationItem",
+    "UISearchBar",
+    "UISearchController",
+    "UISearchTextField",
+    "UIStackView",
+    "UIViewControllerTransition",
+    "UIZoomTransitionOptions",
+] }
+objc2-foundation = { workspace = true, features = ["NSCache", "NSData", "NSObjCRuntime"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer"] }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3.27"
+ureq.workspace = true
+url.workspace = true
 raw-window-handle.workspace = true
 
 [lints]

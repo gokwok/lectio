@@ -1,0 +1,506 @@
+use objc2::sel;
+use std::ptr::{NonNull, null, null_mut};
+
+use lectio_core::library::{Library, PageTurn, ReaderSettings};
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType,
+};
+use objc2_security::{
+    SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecDuplicateItem,
+    errSecItemNotFound, errSecSuccess, kSecAttrAccessible,
+    kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAttrAccount, kSecAttrService, kSecClass,
+    kSecClassGenericPassword, kSecReturnData, kSecValueData,
+};
+use objc2_ui_kit::{
+    UIAction, UIKeyboardType, UIMenu, UIMenuElement, UIMenuElementState, UIModalPresentationStyle,
+    UIReturnKeyType, UITextAutocapitalizationType, UITextBorderStyle, UITextContentTypePassword,
+    UITextContentTypeUsername, UITextField,
+};
+
+use super::*;
+use crate::native::{field_text, set_text_input_trait};
+use crate::reader::{FONT_SIZES, Reader};
+use crate::theme::THEMES;
+
+fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
+    let service = CFString::from_str("com.gokwok.lectio.store.session");
+    let account = CFString::from_str(domain);
+    let query = CFMutableDictionary::<CFString, CFType>::with_capacity(5);
+    unsafe {
+        query.set(kSecClass, kSecClassGenericPassword);
+        query.set(kSecAttrService, &service);
+        query.set(kSecAttrAccount, &account);
+    }
+    query
+}
+
+pub(super) fn read_session(domain: &str) -> anyhow::Result<Option<Session>> {
+    let query = item_query(domain);
+    query.set(unsafe { kSecReturnData }, CFBoolean::new(true));
+    let mut result = null();
+    let status = unsafe { SecItemCopyMatching(query.as_opaque(), &mut result) };
+    if status == errSecItemNotFound {
+        return Ok(None);
+    }
+    anyhow::ensure!(status == errSecSuccess, "Keychain read failed ({status})");
+    let data =
+        unsafe { CFRetained::from_raw(NonNull::new(result.cast_mut()).expect("Keychain result")) };
+    let data = data
+        .downcast::<CFData>()
+        .map_err(|_| anyhow::anyhow!("Invalid Keychain item"))?;
+    let (user_id, user_key) = serde_json::from_slice(unsafe { data.as_bytes_unchecked() })?;
+    Ok(Some(Session { user_id, user_key }))
+}
+
+fn write_session(domain: &str, session: &Session) -> anyhow::Result<()> {
+    let data = CFData::from_bytes(&serde_json::to_vec(&(&session.user_id, &session.user_key))?);
+    let query = item_query(domain);
+    let add = item_query(domain);
+    unsafe {
+        add.set(kSecValueData, &data);
+        add.set(
+            kSecAttrAccessible,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        );
+    }
+    let mut status = unsafe { SecItemAdd(add.as_opaque(), null_mut()) };
+    if status == errSecDuplicateItem {
+        let changes =
+            unsafe { CFDictionary::<CFString, CFType>::from_slices(&[kSecValueData], &[&data]) };
+        status = unsafe { SecItemUpdate(query.as_opaque(), changes.as_opaque()) };
+    }
+    anyhow::ensure!(status == errSecSuccess, "Keychain write failed ({status})");
+    Ok(())
+}
+
+impl Store {
+    pub(crate) fn present_account(self: &Rc<Self>, presenter: &UIViewController) {
+        let mtm = presenter.mtm();
+        let account = UIViewController::new(mtm);
+        let (_, content) = page(&account, "Account", 24.0, insets(20.0, 24.0, 24.0, 24.0));
+        account
+            .navigationItem()
+            .setRightBarButtonItem(Some(&close_item(&account)));
+        let nav = navigation(&account, false);
+        nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
+        let render = {
+            let account = Weak::from(&*account);
+            let content = Weak::from(&*content);
+            let store = Rc::downgrade(self);
+            move || {
+                if let (Some(store), Some(account), Some(content)) =
+                    (store.upgrade(), account.load(), content.load())
+                {
+                    account_content(&store, &account, &content);
+                }
+            }
+        };
+        render();
+        self.observe_account(&account, render);
+        modal(presenter, &nav, None);
+    }
+
+    pub(super) fn present_sign_in(self: &Rc<Self>, presenter: &UIViewController) {
+        let mtm = presenter.mtm();
+        let controller = UIViewController::new(mtm);
+        let (_, stack) = page(&controller, "Sign In", 15.0, insets(24.0, 24.0, 22.0, 24.0));
+        controller
+            .navigationItem()
+            .setRightBarButtonItem(Some(&close_item(&controller)));
+        let nav = navigation(&controller, false);
+        nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
+        stack.addArrangedSubview(&heading("Sign in to Z-Library", 27.0, mtm));
+        stack.addArrangedSubview(&secondary(
+            "Use your Z-Library account to get books and see your daily download quota.",
+            16.0,
+            mtm,
+        ));
+
+        let email = UITextField::new(mtm);
+        email.setBorderStyle(UITextBorderStyle::RoundedRect);
+        email.setPlaceholder(Some(&NSString::from_str("Email")));
+        email.setAccessibilityLabel(Some(&NSString::from_str("Email")), mtm);
+        unsafe {
+            set_text_input_trait(
+                &email,
+                sel!(setKeyboardType:),
+                UIKeyboardType::EmailAddress.0,
+            );
+            set_text_input_trait(
+                &email,
+                sel!(setAutocapitalizationType:),
+                UITextAutocapitalizationType::None.0,
+            );
+            set_text_input_trait(
+                &email,
+                sel!(setTextContentType:),
+                UITextContentTypeUsername as *const NSString,
+            );
+            set_text_input_trait(&email, sel!(setReturnKeyType:), UIReturnKeyType::Next.0);
+        }
+        let password = UITextField::new(mtm);
+        password.setBorderStyle(UITextBorderStyle::RoundedRect);
+        password.setPlaceholder(Some(&NSString::from_str("Password")));
+        password.setAccessibilityLabel(Some(&NSString::from_str("Password")), mtm);
+        unsafe {
+            set_text_input_trait(
+                &password,
+                sel!(setSecureTextEntry:),
+                objc2::runtime::Bool::YES,
+            );
+            set_text_input_trait(
+                &password,
+                sel!(setTextContentType:),
+                UITextContentTypePassword as *const NSString,
+            );
+            set_text_input_trait(&password, sel!(setReturnKeyType:), UIReturnKeyType::Go.0);
+        }
+        for field in [&email, &password] {
+            field
+                .heightAnchor()
+                .constraintEqualToConstant(50.0)
+                .setActive(true);
+            stack.addArrangedSubview(field);
+        }
+        let status = secondary("", 15.0, mtm);
+        status.setHidden(true);
+        let submit = {
+            let store = self.clone();
+            let owner = Weak::from(&*controller);
+            let passwords = Weak::from(&*password);
+            let emails = Weak::from(&*email);
+            let status_view = Weak::from(&*status);
+            Rc::new(move || {
+                let (Some(owner), Some(email), Some(password), Some(status)) = (
+                    owner.load(),
+                    emails.load(),
+                    passwords.load(),
+                    status_view.load(),
+                ) else {
+                    return;
+                };
+                let entered_email = field_text(&email).trim().to_owned();
+                let entered_password = field_text(&password);
+                status.setHidden(false);
+                if entered_email.is_empty() || entered_password.is_empty() {
+                    status.setText(Some(&NSString::from_str("Enter your email and password.")));
+                    return;
+                }
+                if store.signing_in.replace(true) {
+                    return;
+                }
+                email.resignFirstResponder();
+                password.resignFirstResponder();
+                password.setText(None);
+                status.setText(Some(&NSString::from_str("Signing in…")));
+                if let Some(nav) = owner.navigationController() {
+                    nav.setModalInPresentation(true);
+                }
+                if let Some(item) = owner.navigationItem().rightBarButtonItem() {
+                    item.setEnabled(false);
+                }
+                let pending_store = store.clone();
+                let domain = store.domain.clone();
+                let owner = Weak::from(&*owner);
+                let status = Weak::from(&*status);
+                store.run(move || {
+                    let session = store::login(&domain, &entered_email, &entered_password)
+                        .map_err(|_| "Couldn’t sign in. Check your credentials and connection, then try again.")?;
+                    write_session(&domain, &session)
+                        .map_err(|_| "Couldn’t save the session in Keychain. Please try again.")?;
+                    Ok(session)
+                }, move |result| {
+                    pending_store.signing_in.set(false);
+                    let error = match result {
+                        Ok(session) => {
+                            *pending_store.session.borrow_mut() = Ok(Some(session));
+                            pending_store.account_changed();
+                            if let Some(owner) = owner.load() {
+                                owner.dismissViewControllerAnimated_completion(true, None);
+                            }
+                            return;
+                        }
+                        Err(error) => error,
+                    };
+                    if let Some(owner) = owner.load() {
+                        if let Some(nav) = owner.navigationController() {
+                            nav.setModalInPresentation(false);
+                        }
+                        if let Some(item) = owner.navigationItem().rightBarButtonItem() {
+                            item.setEnabled(true);
+                        }
+                    }
+                    if let Some(status) = status.load() {
+                        status.setText(Some(&NSString::from_str(error)));
+                    }
+                });
+            })
+        };
+        let next = Weak::from(&*password);
+        email.addAction_forControlEvents(
+            &action(
+                move || {
+                    if let Some(password) = next.load() {
+                        password.becomeFirstResponder();
+                    }
+                },
+                mtm,
+            ),
+            UIControlEvents::EditingDidEndOnExit,
+        );
+        let submit_on_keyboard = submit.clone();
+        password.addAction_forControlEvents(
+            &action(move || submit_on_keyboard(), mtm),
+            UIControlEvents::EditingDidEndOnExit,
+        );
+        stack.addArrangedSubview(&button("Sign In", true, move || submit(), mtm));
+        stack.addArrangedSubview(&status);
+        modal(presenter, &nav, None);
+    }
+}
+
+fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &UIStackView) {
+    let mtm = controller.mtm();
+    remove_content(content);
+    let identity = vertical(12.0, mtm);
+    identity.setDirectionalLayoutMargins(insets(18.0, 19.0, 18.0, 19.0));
+    identity.setLayoutMarginsRelativeArrangement(true);
+    identity.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
+    identity.layer().setCornerRadius(20.0);
+    let name = horizontal(12.0, mtm);
+    let avatar = UIImageView::initWithImage(
+        UIImageView::alloc(mtm),
+        symbol("person.crop.circle.fill", 43.0).as_deref(),
+    );
+    unsafe { avatar.setTintColor(Some(&tint())) };
+    avatar.setContentMode(UIViewContentMode::ScaleAspectFit);
+    activate(
+        &[
+            avatar.widthAnchor().constraintEqualToConstant(44.0),
+            avatar.heightAnchor().constraintEqualToConstant(44.0),
+        ],
+        mtm,
+    );
+    name.addArrangedSubview(&avatar);
+    let labels = vertical(3.0, mtm);
+    labels.addArrangedSubview(&heading("Z-Library", 24.0, mtm));
+    let session = store.session();
+    let keychain_error = store.session.borrow().is_err();
+    labels.addArrangedSubview(&secondary(
+        if keychain_error {
+            "Account unavailable"
+        } else if session.is_some() {
+            "Signed in"
+        } else {
+            "Signed out"
+        },
+        15.0,
+        mtm,
+    ));
+    name.addArrangedSubview(&labels);
+    identity.addArrangedSubview(&name);
+    let owner = Weak::from(controller);
+    let account_store = store.clone();
+    if let Some(session) = session {
+        let quota = secondary("Checking download quota…", 15.0, mtm);
+        identity.addArrangedSubview(&quota);
+        let target = Weak::from(&*quota);
+        let domain = store.domain.clone();
+        store.run(
+            move || store::profile(&domain, &session),
+            move |result| {
+                if let Some(label) = target.load() {
+                    let text = match result {
+                        Ok(quota) => match (quota.daily_remaining(), quota.daily_limit) {
+                            (Some(remaining), Some(limit)) => {
+                                format!("{remaining} of {limit} downloads left today")
+                            }
+                            _ => "Daily download quota unavailable.".to_owned(),
+                        },
+                        Err(_) => "Couldn’t check the download quota.".to_owned(),
+                    };
+                    label.setText(Some(&NSString::from_str(&text)));
+                }
+            },
+        );
+        identity.addArrangedSubview(&button(
+            "Sign Out",
+            false,
+            move || {
+                let query = item_query(&account_store.domain);
+                let status = unsafe { SecItemDelete(query.as_opaque()) };
+                if status == errSecSuccess || status == errSecItemNotFound {
+                    *account_store.session.borrow_mut() = Ok(None);
+                    account_store.account_changed();
+                } else if let Some(owner) = owner.load() {
+                    alert(
+                        &owner,
+                        "Couldn’t Sign Out",
+                        "The session couldn’t be removed from Keychain.",
+                    );
+                }
+            },
+            mtm,
+        ));
+    } else if keychain_error {
+        identity.addArrangedSubview(&button(
+            "Try Again",
+            false,
+            move || {
+                *account_store.session.borrow_mut() = read_session(&account_store.domain);
+                account_store.account_changed();
+            },
+            mtm,
+        ));
+    } else {
+        identity.addArrangedSubview(&button(
+            "Sign In",
+            true,
+            move || {
+                if let Some(owner) = owner.load() {
+                    account_store.present_sign_in(&owner);
+                }
+            },
+            mtm,
+        ));
+    }
+    content.addArrangedSubview(&identity);
+
+    let preferences = vertical(10.0, mtm);
+    preferences.addArrangedSubview(&heading("Reading Preferences", 24.0, mtm));
+    reading_preferences(store, controller, &preferences);
+    content.addArrangedSubview(&preferences);
+}
+
+fn page_turn_name(turn: PageTurn) -> &'static str {
+    match turn {
+        PageTurn::Slide => "Slide",
+        PageTurn::Curl => "Curl",
+        PageTurn::FastFade => "Fast Fade",
+        PageTurn::Scroll => "Scroll",
+    }
+}
+
+fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content: &UIStackView) {
+    let mtm = controller.mtm();
+    let Ok(settings) = Library::open(&store.library)
+        .and_then(|library| library.reader_settings(Reader::default_settings()))
+    else {
+        content.addArrangedSubview(&secondary(
+            "Couldn’t read the local preferences.",
+            15.0,
+            mtm,
+        ));
+        return;
+    };
+
+    enum Preference {
+        Theme(String),
+        FontSize(f32),
+        PageTurn(PageTurn),
+    }
+    impl Preference {
+        fn apply(&self, settings: &mut ReaderSettings) {
+            match self {
+                Self::Theme(theme) => settings.theme.clone_from(theme),
+                Self::FontSize(size) => settings.font_size = *size,
+                Self::PageTurn(turn) => settings.page_turn = *turn,
+            }
+        }
+    }
+
+    let turns = [
+        PageTurn::Slide,
+        PageTurn::Curl,
+        PageTurn::FastFade,
+        PageTurn::Scroll,
+    ];
+    let groups = [
+        (
+            "Theme",
+            settings.theme.clone(),
+            THEMES
+                .iter()
+                .map(|theme| {
+                    (
+                        theme.name.to_owned(),
+                        Preference::Theme(theme.name.to_owned()),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "Text Size",
+            format!("{} pt", settings.font_size),
+            FONT_SIZES
+                .iter()
+                .map(|&size| (format!("{size} pt"), Preference::FontSize(size)))
+                .collect(),
+        ),
+        (
+            "Page Turn",
+            page_turn_name(settings.page_turn).to_owned(),
+            turns
+                .into_iter()
+                .map(|turn| (page_turn_name(turn).to_owned(), Preference::PageTurn(turn)))
+                .collect(),
+        ),
+    ];
+    for (title, current, choices) in groups {
+        let row = horizontal(10.0, mtm);
+        row.addArrangedSubview(&text(title, 17.0, mtm));
+        let select = UIButton::new(mtm);
+        let config = glass_configuration(None, mtm);
+        config.setTitle(Some(&NSString::from_str(&current)));
+        select.setConfiguration(Some(&config));
+        select.setAccessibilityLabel(
+            Some(&NSString::from_str(&format!("{title}, {current}"))),
+            mtm,
+        );
+        select
+            .widthAnchor()
+            .constraintEqualToConstant(115.0)
+            .setActive(true);
+        let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
+        for (name, preference) in choices {
+            let store = store.clone();
+            let owner = Weak::from(controller);
+            let handler = block2::RcBlock::new(move |_: NonNull<UIAction>| {
+                let save = Library::open(&store.library).and_then(|library| {
+                    let mut settings = library.reader_settings(Reader::default_settings())?;
+                    preference.apply(&mut settings);
+                    library.save_reader_settings(&settings)
+                });
+                if save.is_ok() {
+                    store.account_changed();
+                } else if let Some(owner) = owner.load() {
+                    alert(
+                        &owner,
+                        "Couldn’t Save",
+                        "Your reading preferences couldn’t be saved.",
+                    );
+                }
+            });
+            let item = unsafe {
+                UIAction::actionWithTitle_image_identifier_handler(
+                    &NSString::from_str(&name),
+                    None,
+                    None,
+                    block2::RcBlock::as_ptr(&handler),
+                    mtm,
+                )
+            };
+            if name == current {
+                item.setState(UIMenuElementState::On);
+            }
+            items.push(item.into_super());
+        }
+        select.setMenu(Some(&UIMenu::menuWithChildren(
+            &NSArray::from_retained_slice(&items),
+            mtm,
+        )));
+        select.setShowsMenuAsPrimaryAction(true);
+        row.addArrangedSubview(&select);
+        content.addArrangedSubview(&row);
+    }
+}
