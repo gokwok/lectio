@@ -92,7 +92,6 @@ struct Turn {
 struct Drag {
     start_x: f32,
     start_y: f32,
-    start_offset: f32,
     moved: bool,
     samples: Vec<(Instant, f32)>,
 }
@@ -436,12 +435,10 @@ impl Reader {
         let x = f32::from(event.position.x);
         match event.phase {
             TouchPhase::Started => {
-                // 按住正在回弹的页面就停住它，接着拖。
-                self.turn.settling = false;
+                // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
                 self.turn.drag = Some(Drag {
                     start_x: f32::from(event.start_position.x),
                     start_y: f32::from(event.start_position.y),
-                    start_offset: self.turn.offset,
                     moved: false,
                     samples: vec![(now, x)],
                 });
@@ -452,16 +449,21 @@ impl Reader {
                 };
                 let dx = x - drag.start_x;
                 let dy = f32::from(event.position.y) - drag.start_y;
-                if !drag.moved && dx.hypot(dy) > TOUCH_SLOP {
-                    drag.moved = true;
-                }
                 if !drag.moved {
-                    return;
+                    if dx.hypot(dy) <= TOUCH_SLOP {
+                        return;
+                    }
+                    // 和 Apple 图书一样，翻页途中开始的拖动先让上一页落定，再从这里拖：
+                    // 残留的位移若带进来，松手时会被当成反方向的拖动。
+                    drag.moved = true;
+                    self.turn.offset = 0.0;
+                    self.turn.velocity = 0.0;
+                    self.turn.settling = false;
                 }
                 drag.samples.push((now, x));
                 drag.samples
                     .retain(|(time, _)| now.duration_since(*time) < Duration::from_millis(100));
-                let raw = drag.start_offset + dx;
+                let raw = dx;
                 let open = if raw < 0.0 {
                     self.step(self.at, true).is_some()
                 } else {
@@ -480,8 +482,6 @@ impl Reader {
                     return;
                 };
                 if !drag.moved {
-                    self.turn.settling = true;
-                    self.turn.last_frame = now;
                     self.tap(drag.start_x);
                 } else {
                     let velocity = match (drag.samples.first(), drag.samples.last()) {
@@ -515,24 +515,28 @@ impl Reader {
     /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏。
     fn tap(&mut self, x: f32) {
         let third = self.page_width / 3.0;
-        if x < third {
-            self.turn_page(false, 0.0);
+        let forward = if x < third {
+            false
         } else if x > 2.0 * third {
-            self.turn_page(true, 0.0);
-        } else if self.overlay == Overlay::None {
-            self.set_overlay(Overlay::Chrome);
+            true
         } else {
-            self.set_overlay(Overlay::None);
-        }
+            let next = if self.overlay == Overlay::None {
+                Overlay::Chrome
+            } else {
+                Overlay::None
+            };
+            self.set_overlay(next);
+            return;
+        };
+        // 上一次翻页还在走就又点了一下：让它落定，新的一页从屏幕边上进来，每一下都翻一页。
+        self.turn.offset = 0.0;
+        self.turn_page(forward, 0.0);
     }
 
-    /// 推进一帧回弹，返回是否还要继续出帧。
+    /// 推进一帧回弹，返回是否还要继续出帧。手指按着但还没拖动时，回弹照走。
     fn advance_turn(&mut self, now: Instant) -> bool {
-        if self.turn.drag.is_some() {
-            return true;
-        }
         if !self.turn.settling {
-            return false;
+            return self.turn.drag.is_some();
         }
         let dt = now
             .duration_since(self.turn.last_frame)
@@ -551,7 +555,7 @@ impl Reader {
             self.turn.offset = 0.0;
             self.turn.velocity = 0.0;
             self.turn.settling = false;
-            return false;
+            return self.turn.drag.is_some();
         }
         self.turn.offset = state.position;
         self.turn.velocity = state.velocity;
