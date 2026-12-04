@@ -2,6 +2,7 @@ use gpui::{FontWeight, Rgba, rgb};
 
 /// 阅读主题。
 pub struct Theme {
+    pub name: &'static str,
     pub background: u32,
     pub text: u32,
     /// 页眉、页码、图注、章节编号。
@@ -32,6 +33,7 @@ impl Theme {
 // 正文色和底色之间的位置（约 54%）推出。
 pub const THEMES: [Theme; 6] = [
     Theme {
+        name: "Original",
         background: 0xFFFFFF,
         text: 0x000000,
         muted: 0x8A8A8A,
@@ -41,6 +43,7 @@ pub const THEMES: [Theme; 6] = [
         dark: false,
     },
     Theme {
+        name: "Quiet",
         background: 0x757579,
         text: 0xCDCDD1,
         muted: 0x9D9DA1,
@@ -50,6 +53,7 @@ pub const THEMES: [Theme; 6] = [
         dark: true,
     },
     Theme {
+        name: "Paper",
         background: 0xF4F4F4,
         text: 0x3E3C3C,
         muted: 0xA0A0A0,
@@ -59,6 +63,7 @@ pub const THEMES: [Theme; 6] = [
         dark: false,
     },
     Theme {
+        name: "Bold",
         background: 0xFFFFFF,
         text: 0x3C3A3E,
         muted: 0xA5A5A5,
@@ -68,6 +73,7 @@ pub const THEMES: [Theme; 6] = [
         dark: false,
     },
     Theme {
+        name: "Calm",
         background: 0xF2EDDF,
         text: 0x544D3E,
         muted: 0xA9A699,
@@ -77,6 +83,7 @@ pub const THEMES: [Theme; 6] = [
         dark: false,
     },
     Theme {
+        name: "Focus",
         background: 0xFEFBF9,
         text: 0x2F2E26,
         muted: 0x9E9D97,

@@ -130,6 +130,8 @@ pub struct Reader {
     font_step: usize,
     bookmarks: Vec<Locator>,
     notice: Option<(SharedString, Instant)>,
+    /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
+    font_changed: Option<Instant>,
 }
 
 impl Reader {
@@ -191,6 +193,7 @@ impl Reader {
             font_step: DEFAULT_FONT_STEP,
             bookmarks: Vec::new(),
             notice: None,
+            font_changed: None,
         })
     }
 
@@ -721,7 +724,10 @@ impl Render for Reader {
         let noticing = self
             .notice
             .as_ref()
-            .is_some_and(|(_, since)| now.duration_since(*since) < NOTICE + FADE);
+            .is_some_and(|(_, since)| now.duration_since(*since) < NOTICE + FADE)
+            || self
+                .font_changed
+                .is_some_and(|since| now.duration_since(since) < NOTICE + FADE);
         let animating = turning || fading || noticing;
         if animating {
             window.request_animation_frame();
