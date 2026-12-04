@@ -18,7 +18,7 @@ use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
 
-use crate::theme::{THEMES, Theme};
+use crate::theme::{DARK_THEMES, THEMES, Theme};
 
 mod chrome;
 #[cfg(target_os = "ios")]
@@ -165,6 +165,11 @@ pub struct Reader {
     font_step: usize,
     page_turn: PageTurn,
     appearance: Appearance,
+    /// 系统是深色外观（Match Device 跟着它），由原生层在启动和系统切换时告诉 Reader。
+    system_dark: bool,
+    /// 周围暗（Match Surroundings 跟着它）。iOS 没有公开的环境光接口，用屏幕亮度代替：
+    /// 自动亮度开着时，它随环境光变。
+    surroundings_dark: bool,
     bookmarks: Vec<Bookmark>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
@@ -267,6 +272,8 @@ impl Reader {
             font_step,
             page_turn: settings.page_turn,
             appearance: settings.appearance,
+            system_dark: false,
+            surroundings_dark: false,
             bookmarks,
             notice: None,
             font_changed: None,
@@ -287,7 +294,21 @@ impl Reader {
     }
 
     fn theme(&self) -> &'static Theme {
-        &THEMES[self.theme]
+        if self.night() {
+            &DARK_THEMES[self.theme]
+        } else {
+            &THEMES[self.theme]
+        }
+    }
+
+    /// 外观此刻是不是深色。
+    fn night(&self) -> bool {
+        match self.appearance {
+            Appearance::Light => false,
+            Appearance::Dark => true,
+            Appearance::MatchDevice => self.system_dark,
+            Appearance::MatchSurroundings => self.surroundings_dark,
+        }
     }
 
     fn pages(&self, spine: usize) -> Option<&Arc<Vec<Page>>> {

@@ -9,9 +9,9 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
-use lectio_core::library::PageTurn;
+use lectio_core::library::{Appearance, PageTurn};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     msg_send, sel,
@@ -19,7 +19,8 @@ use objc2::{
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, CGLineCap, CGLineJoin};
 use objc2_foundation::{
-    NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSRange, NSString,
+    NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSNotification,
+    NSNotificationCenter, NSRange, NSString,
 };
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSForegroundColorAttributeName,
@@ -41,12 +42,13 @@ use objc2_ui_kit::{
     UIPageViewControllerDelegate, UIPageViewControllerNavigationDirection,
     UIPageViewControllerNavigationOrientation, UIPageViewControllerTransitionStyle,
     UIPanGestureRecognizer, UIPresentationController, UIScreen,
-    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
-    UIScrollViewKeyboardDismissMode, UISegmentedControl, UISheetPresentationControllerDetent,
-    UISlider, UITableView, UITableViewCell, UITableViewCellSelectionStyle,
-    UITableViewCellSeparatorStyle, UITableViewCellStyle, UITableViewDataSource,
-    UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle, UITapGestureRecognizer,
-    UITextField, UITextInput, UIUserInterfaceStyle, UIView, UIViewAnimationOptions,
+    UIScreenBrightnessDidChangeNotification, UIScrollViewContentInsetAdjustmentBehavior,
+    UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
+    UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
+    UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
+    UITableViewDataSource, UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle,
+    UITapGestureRecognizer, UITextField, UITextInput, UITraitCollection, UITraitEnvironment,
+    UITraitUserInterfaceStyle, UIUserInterfaceStyle, UIView, UIViewAnimationOptions,
     UIViewAutoresizing, UIViewController, UIVisualEffectView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -71,6 +73,11 @@ pub enum Event {
     /// 点了设置面板里的一个主题色块，值是它在主题表里的序号。
     Theme(usize),
     PageTurn(PageTurn),
+    Appearance(Appearance),
+    /// 系统外观是不是深色。启动时报一次，之后系统切换时再报。
+    SystemDark(bool),
+    /// 屏幕亮度（0–1）。启动时报一次，之后变了再报。
+    Brightness(f32),
     LineGuideOn,
     Dimming(Dimming),
     LineGuideOff,
@@ -144,7 +151,10 @@ pub struct Settings {
     /// 字号刻度的不透明度：改了字号亮一会儿，再淡掉。
     pub dots: f32,
     pub theme: usize,
+    /// 色块用的那套主题：外观深色时是深色版。
+    pub themes: &'static [Theme; 6],
     pub page_turn: PageTurn,
+    pub appearance: Appearance,
     pub dark: bool,
 }
 
@@ -287,6 +297,53 @@ pub fn chrome(window: &Window, chrome: Chrome) {
             views.more.setMenu(Some(&more_menu(chrome.line_guide, mtm)));
         }
     });
+}
+
+/// Match Device 和 Match Surroundings 跟着的两样系统状态：系统外观和屏幕亮度。现在各报一次，之后变了再报。
+/// 外观从窗口场景读：浮层和面板都改过自己的外观，场景没有，它的就是系统的。
+fn observe_environment(view: &UIView) {
+    let Some(window) = view.window() else {
+        return;
+    };
+    let Some(scene) = window.windowScene() else {
+        return;
+    };
+    // SAFETY: 只在主线程上读。
+    let is_dark = |traits: &UITraitCollection| {
+        (unsafe { traits.userInterfaceStyle() }) == UIUserInterfaceStyle::Dark
+    };
+    emit(Event::SystemDark(is_dark(&scene.traitCollection())));
+    let handler = RcBlock::new(
+        move |environment: NonNull<ProtocolObject<dyn UITraitEnvironment>>,
+              _previous: NonNull<UITraitCollection>| {
+            // SAFETY: UIKit 交来的是正在通知的那个场景，回调期间活着。
+            let traits = unsafe { environment.as_ref() }.traitCollection();
+            emit(Event::SystemDark(is_dark(&traits)));
+        },
+    );
+    // SAFETY: 类对象也是对象；UIKit 要的正是一组特征类。
+    let style: &AnyObject =
+        unsafe { &*(UITraitUserInterfaceStyle::class() as *const AnyClass).cast::<AnyObject>() };
+    let traits = NSArray::from_slice(&[style]);
+    // 注册跟着场景活，返回的凭据只在要注销时用。
+    let _registration: Retained<AnyObject> =
+        unsafe { msg_send![&*scene, registerForTraitChanges: &*traits, withHandler: &*handler] };
+
+    let screen = scene.screen();
+    emit(Event::Brightness(screen.brightness() as f32));
+    let observed = screen.clone();
+    let brightness = RcBlock::new(move |_: NonNull<NSNotification>| {
+        emit(Event::Brightness(observed.brightness() as f32));
+    });
+    // SAFETY: 通知名是 UIKit 导出的常量；观察者跟着 App 活，不注销。
+    let _observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(UIScreenBrightnessDidChangeNotification),
+            Some(&screen),
+            None,
+            &brightness,
+        )
+    };
 }
 
 fn interface_style(dark: bool) -> UIUserInterfaceStyle {
@@ -446,6 +503,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         button.setHidden(true);
         overlay.addSubview(button);
     }
+    observe_environment(&superview);
     Some(Views {
         metal,
         overlay,
@@ -2147,12 +2205,12 @@ struct SettingsViews {
     dots: Retained<UIView>,
     dot_views: Vec<Retained<UIView>>,
     turn: Retained<UIButton>,
+    appearance: Retained<UIButton>,
     tiles: Vec<Retained<UIButton>>,
-    themes: &'static [Theme],
 }
 
 /// 从底部弹出设置面板：字号、翻页和外观、亮度、主题、自定义。
-pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
+pub fn open_settings(settings: Settings) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -2278,15 +2336,9 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         turn_pill.addSubview(&button);
         button
     };
-    // 菜单和按钮上的图标跟着当前方式变，由 `apply_settings` 设。
+    // 两个按钮的图标和菜单跟着当前的翻页方式、外观变，由 `apply_settings` 设。
     let turn = pill_button(TURN_ICONS[0]);
-    // 外观只做了 Light，菜单里其余几项灰着。
     let appearance = pill_button(TURN_ICONS[1]);
-    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-    configuration.setImage(symbol("sun.horizon.fill", 17.0).as_deref());
-    configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
-    appearance.setConfiguration(Some(&configuration));
-    appearance.setMenu(Some(&choice_menu(&["Light", "Dark", "Match System"], mtm)));
     view.addSubview(&turn_pill);
 
     for (name, center_x) in [("sun.min.fill", SUN_X.0), ("sun.max.fill", SUN_X.1)] {
@@ -2326,12 +2378,11 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
     );
     view.addSubview(&slider);
 
-    let tiles: Vec<Retained<UIButton>> = themes
-        .iter()
-        .enumerate()
-        .map(|(index, theme)| {
+    let tiles: Vec<Retained<UIButton>> = (0..settings.themes.len())
+        .map(|index| {
+            // 样子由 `apply_settings` 设。
             let tile = UIButton::buttonWithConfiguration_primaryAction(
-                &tile_configuration(theme, false, mtm),
+                &UIButtonConfiguration::plainButtonConfiguration(mtm),
                 Some(&action(move || emit(Event::Theme(index)), mtm)),
             );
             tile.setFrame(CGRect::new(
@@ -2376,8 +2427,8 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         dots,
         dot_views,
         turn,
+        appearance,
         tiles,
-        themes,
     };
     apply_settings(&controller, &views, settings, None, mtm);
     present(
@@ -2448,8 +2499,19 @@ fn apply_settings(
             .turn
             .setMenu(Some(&turn_menu(settings.page_turn, mtm)));
     }
-    if previous.is_none_or(|previous| previous.theme != settings.theme) {
-        for (index, (tile, theme)) in views.tiles.iter().zip(views.themes).enumerate() {
+    if previous.is_none_or(|previous| previous.appearance != settings.appearance) {
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setImage(symbol(appearance_symbol(settings.appearance), 17.0).as_deref());
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        views.appearance.setConfiguration(Some(&configuration));
+        views
+            .appearance
+            .setMenu(Some(&appearance_menu(settings.appearance, mtm)));
+    }
+    if previous.is_none_or(|previous| {
+        previous.theme != settings.theme || previous.themes != settings.themes
+    }) {
+        for (index, (tile, theme)) in views.tiles.iter().zip(settings.themes).enumerate() {
             tile.setConfiguration(Some(&tile_configuration(
                 theme,
                 index == settings.theme,
@@ -2672,31 +2734,44 @@ fn turn_icon(turn: PageTurn, scale: f64) -> Retained<UIImage> {
     image.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate)
 }
 
-/// 菜单里只有第一项做好了：打着勾，其余灰着。
-fn choice_menu(choices: &[&str], mtm: MainThreadMarker) -> Retained<UIMenu> {
-    let items: Vec<Retained<UIMenuElement>> = choices
-        .iter()
-        .enumerate()
-        .map(|(index, title)| {
-            let handler = RcBlock::new(|_: NonNull<UIAction>| {});
-            let item = unsafe {
-                UIAction::actionWithTitle_image_identifier_handler(
-                    &NSString::from_str(title),
-                    None,
-                    None,
-                    RcBlock::as_ptr(&handler),
-                    mtm,
-                )
-            };
-            if index == 0 {
-                item.setState(UIMenuElementState::On);
-            } else {
-                item.setAttributes(UIMenuElementAttributes::Disabled);
-            }
-            Retained::into_super(item)
-        })
-        .collect();
+/// 外观菜单，照录屏第 80.5 秒（crops/appearance_menu.png）：Light、Dark、Match Device、Match Surroundings
+/// 从上到下，当前那项打勾。Match Surroundings 太长，折成两行。
+fn appearance_menu(current: Appearance, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let items: Vec<Retained<UIMenuElement>> = [
+        (Appearance::Light, "Light"),
+        (Appearance::Dark, "Dark"),
+        (Appearance::MatchDevice, "Match Device"),
+        (Appearance::MatchSurroundings, "Match Surroundings"),
+    ]
+    .into_iter()
+    .map(|(appearance, title)| {
+        let handler = RcBlock::new(move |_: NonNull<UIAction>| emit(Event::Appearance(appearance)));
+        let item = unsafe {
+            UIAction::actionWithTitle_image_identifier_handler(
+                &NSString::from_str(title),
+                symbol(appearance_symbol(appearance), MENU_SYMBOL).as_deref(),
+                None,
+                RcBlock::as_ptr(&handler),
+                mtm,
+            )
+        };
+        if appearance == current {
+            item.setState(UIMenuElementState::On);
+        }
+        Retained::into_super(item)
+    })
+    .collect();
     UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
+}
+
+/// 外观的图标：日出、月亮和星星、半边实心的圆、带一圈光点的半边实心圆。
+fn appearance_symbol(appearance: Appearance) -> &'static str {
+    match appearance {
+        Appearance::Light => "sun.horizon.fill",
+        Appearance::Dark => "moon.stars.fill",
+        Appearance::MatchDevice => "circle.lefthalf.filled",
+        Appearance::MatchSurroundings => "sun.lefthalf.filled",
+    }
 }
 
 /// 胶囊形的底，上面放按钮。

@@ -1,6 +1,7 @@
 use gpui::{FontWeight, Rgba, rgb};
 
 /// 阅读主题。
+#[derive(PartialEq)]
 pub struct Theme {
     /// 设置里按名字存主题。
     pub name: &'static str,
@@ -11,8 +12,7 @@ pub struct Theme {
     pub serif: bool,
     pub weight: FontWeight,
     pub heading_weight: FontWeight,
-    // 深浅只有 iOS 上的原生设置面板、玻璃按钮读；在 Mac 上调试时没人用。
-    #[cfg_attr(not(target_os = "ios"), expect(dead_code))]
+    /// 底色是深色：状态栏、玻璃按钮和面板跟着它取深浅。Light 外观下的 Quiet 也是深色。
     pub dark: bool,
 }
 
@@ -109,5 +109,53 @@ pub const THEMES: [Theme; 6] = [
         weight: FontWeight::NORMAL,
         heading_weight: FontWeight::SEMIBOLD,
         dark: false,
+    },
+];
+
+// 外观选 Dark（或跟随到深色）时用的六个主题，字体和字重同上，只换颜色。录屏没有演示深色外观（清单 I19），
+// 这些颜色按 iOS 26 Apple 图书深色下的样子取：Original、Bold 是纯黑底，其余是带着各自色调的深底，
+// 字色压到不刺眼的亮度，muted 仍在字色和底色之间约 54% 处。
+pub const DARK_THEMES: [Theme; 6] = [
+    Theme {
+        background: 0x000000,
+        text: 0xDCDCDE,
+        muted: 0x77777A,
+        dark: true,
+        ..THEMES[0]
+    },
+    Theme {
+        background: 0x1C1C1E,
+        text: 0x9A9AA0,
+        muted: 0x58585C,
+        dark: true,
+        ..THEMES[1]
+    },
+    Theme {
+        background: 0x1E1E1E,
+        text: 0xC6C4C4,
+        muted: 0x6C6B6B,
+        dark: true,
+        ..THEMES[2]
+    },
+    Theme {
+        background: 0x000000,
+        text: 0xF2F2F4,
+        muted: 0x828284,
+        dark: true,
+        ..THEMES[3]
+    },
+    Theme {
+        background: 0x2A2621,
+        text: 0xCDC4B2,
+        muted: 0x7A7367,
+        dark: true,
+        ..THEMES[4]
+    },
+    Theme {
+        background: 0x1B1A17,
+        text: 0xE4E0D4,
+        muted: 0x7D7A73,
+        dark: true,
+        ..THEMES[5]
     },
 ];

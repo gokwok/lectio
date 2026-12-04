@@ -11,7 +11,7 @@ use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
 use super::{FONT_SIZES, Overlay, Position};
 #[cfg(target_os = "ios")]
-use crate::theme::THEMES;
+use crate::theme::{DARK_THEMES, THEMES};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -121,7 +121,7 @@ impl Reader {
                 self.set_overlay(Overlay::Contents);
             }
             Event::OpenSettings => {
-                crate::native::open_settings(self.native_settings(Instant::now()), &THEMES);
+                crate::native::open_settings(self.native_settings(Instant::now()));
                 self.set_overlay(Overlay::Settings);
             }
             Event::FontSmaller => {
@@ -146,6 +146,13 @@ impl Reader {
                 self.page_turn = turn;
                 self.save_settings();
             }
+            Event::Appearance(appearance) => {
+                self.appearance = appearance;
+                self.save_settings();
+            }
+            Event::SystemDark(dark) => self.system_dark = dark,
+            // 低于这个亮度算周围暗。自动亮度在室内灯光下通常停在四成以上，关灯后落到两成以下。
+            Event::Brightness(brightness) => self.surroundings_dark = brightness < 0.3,
             // 开启时引导条停在当前页第一行（录屏第 18 秒）。
             Event::LineGuideOn => {
                 if let Some(start) = self.page(self.at).map(|page| page.start) {
@@ -270,6 +277,8 @@ impl Reader {
             page_turn: self.page_turn,
             dots,
             theme: self.theme,
+            themes: if self.night() { &DARK_THEMES } else { &THEMES },
+            appearance: self.appearance,
             dark: self.theme().dark,
         }
     }
