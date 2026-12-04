@@ -528,6 +528,46 @@ impl Library {
         Ok(())
     }
 
+    pub fn remove_from_collection(&self, collection: i64, books: &[String]) -> Result<()> {
+        for book in books {
+            self.db.execute(
+                "DELETE FROM book_collections WHERE collection_id = ?1 AND book_id = ?2",
+                params![collection, book],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 手动排序：`books` 是用户排好的新顺序，排在前面的在前。没列出的书留在原位置之后。
+    pub fn set_manual_order(&self, books: &[String]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        // 先把所有书挪到 len 之后（新导入的书 manual_order 是负数），再给列出的书 0..len。
+        tx.execute(
+            "UPDATE books SET manual_order =
+                 manual_order - (SELECT MIN(manual_order) FROM books) + ?1",
+            params![books.len() as i64],
+        )?;
+        for (position, book) in books.iter().enumerate() {
+            tx.execute(
+                "UPDATE books SET manual_order = ?2 WHERE id = ?1",
+                params![book, position as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 标成读完（`finished_at` 给时间）或改回没读完（None）。读完的书在 Finished 分类里。
+    pub fn set_finished(&self, books: &[String], finished_at: Option<i64>) -> Result<()> {
+        for book in books {
+            self.db.execute(
+                "UPDATE books SET finished_at = ?2 WHERE id = ?1",
+                params![book, finished_at],
+            )?;
+        }
+        Ok(())
+    }
+
     /// 把书从书库删掉：记录、书签、分类成员、文件和封面一起删。先删记录再删文件，
     /// 删到一半中断时留下的只是没人指着的文件，同一本书再导入时照常复用。
     pub fn remove_books(&self, books: &[String]) -> Result<()> {

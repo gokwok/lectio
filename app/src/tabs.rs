@@ -1,0 +1,358 @@
+//! 外壳的 UIKit 部分：Liquid Glass 标签栏和五个标签页、导入用的文件选择器、提示框。
+//! 标签栏控制器从 GPUI 窗口的根控制器全屏弹出（overFullScreen），盖住下面的 GPUI 视图；打开书时收起，
+//! 露出 GPUI 画的阅读器，关书时再弹出来。这样标签栏、导航栏、菜单和面板都在正常的控制器层级里，
+//! 不用像阅读器的按钮那样挂在脱离层级的控制器上。
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{AsyncApp, Context, WeakEntity, Window};
+use lectio_core::library::Tab;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+use objc2_ui_kit::{
+    NSFontAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, UIAlertAction,
+    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIColor,
+    UIContentUnavailableConfiguration, UIContentUnavailableView, UIDocumentPickerDelegate,
+    UIDocumentPickerViewController, UIFontWeightBold, UIModalPresentationStyle,
+    UIModalTransitionStyle, UINavigationController, UINavigationItemLargeTitleDisplayMode,
+    UITabBarController, UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAutoresizing,
+    UIViewController,
+};
+use objc2_uniform_type_identifiers::UTType;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::native::{serif_font, symbol};
+use crate::shelf::LibraryList;
+use crate::shell::{Shelf, Shell, ShellEvent};
+
+/// 标签栏的五项，按显示顺序：名字、SF Symbol、对应的 `Tab`（新录屏 `crops/tabbar.png`）。
+const TABS: [(&str, &str, Tab); 5] = [
+    ("Home", "house.fill", Tab::Home),
+    ("Library", "books.vertical.fill", Tab::Library),
+    ("Book Store", "bag.fill", Tab::BookStore),
+    ("Audiobooks", "headphones", Tab::Audiobooks),
+    ("Search", "magnifyingglass", Tab::Search),
+];
+
+/// 大标题：衬线粗体，约 34pt（新录屏 `crops/lib_header.png`）；收进导航栏后 17pt。
+const LARGE_TITLE: f64 = 34.0;
+const INLINE_TITLE: f64 = 17.0;
+const TITLE_INSET: f64 = 33.0;
+
+struct Sink {
+    shell: WeakEntity<Shell>,
+    cx: AsyncApp,
+}
+
+struct Views {
+    root: Retained<UIViewController>,
+    tabs: Retained<UITabBarController>,
+    _delegate: Retained<TabsDelegate>,
+    library: LibraryList,
+    presented: bool,
+    shelf: Rc<Shelf>,
+}
+
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    static VIEWS: RefCell<Option<Views>> = const { RefCell::new(None) };
+    // 文件选择器的代理：选择器只弱引用它。
+    static PICKER: RefCell<Option<Retained<PickerDelegate>>> = const { RefCell::new(None) };
+}
+
+pub fn listen(cx: &mut Context<Shell>) {
+    let sink = Sink {
+        shell: cx.entity().downgrade(),
+        cx: cx.to_async(),
+    };
+    SINK.with(|slot| *slot.borrow_mut() = Some(sink));
+}
+
+/// 和阅读器那边一样排进前台队列：UIKit 的回调可能正落在 GPUI 更新 Shell 的中途。
+pub(crate) fn emit(event: ShellEvent) {
+    let Some((shell, mut cx)) = SINK.with(|sink| {
+        let sink = sink.borrow();
+        let sink = sink.as_ref()?;
+        Some((sink.shell.clone(), sink.cx.clone()))
+    }) else {
+        return;
+    };
+    cx.foreground_executor()
+        .clone()
+        .spawn(async move {
+            let _ = shell.update(&mut cx, |shell, cx| shell.on_native(event, cx));
+        })
+        .detach();
+}
+
+/// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
+pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let built = VIEWS.with(|views| views.borrow().is_some());
+    if !built {
+        // 窗口还没接上场景时没有根控制器，下一帧再来。
+        let Some(root) = root_controller(window) else {
+            window.request_animation_frame();
+            return;
+        };
+        let views = build(root, shelf, mtm);
+        VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
+    }
+    // 只短暂借用 VIEWS：下面调 UIKit 时它可能回调进来。
+    let Some((root, tabs, presented, changed)) = VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        let views = views.as_mut()?;
+        let changed = !Rc::ptr_eq(&views.shelf, shelf);
+        views.shelf = shelf.clone();
+        let presented = views.presented;
+        views.presented = !reading;
+        Some((views.root.clone(), views.tabs.clone(), presented, changed))
+    }) else {
+        return;
+    };
+    if changed {
+        VIEWS.with(|views| {
+            if let Some(views) = views.borrow().as_ref() {
+                views.library.show(shelf.clone());
+            }
+        });
+    }
+    match (reading, presented) {
+        (true, true) => tabs.dismissViewControllerAnimated_completion(true, None),
+        // 启动时直接盖上，不要过渡：否则先露出一帧空白的 GPUI 视图。
+        (false, false) => root.presentViewController_animated_completion(&tabs, built, None),
+        _ => {}
+    }
+}
+
+fn root_controller(window: &Window) -> Option<Retained<UIViewController>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: gpui-pre-ios 交出来的窗口句柄就是它的 Metal 视图，窗口在它就在。
+    let metal = unsafe { Retained::retain(handle.ui_view.as_ptr().cast::<UIView>()) }?;
+    metal.window()?.rootViewController()
+}
+
+fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMarker) -> Views {
+    let library = LibraryList::new(None, mtm);
+    library.show(shelf.clone());
+    let controllers: Vec<Retained<UIViewController>> = TABS
+        .iter()
+        .map(|&(title, image, tab)| {
+            let content = match tab {
+                Tab::Library => library.controller.clone(),
+                Tab::Audiobooks => unavailable(
+                    "headphones",
+                    "Audiobooks",
+                    "Audiobooks are coming in a later version of Lectio.",
+                    mtm,
+                ),
+                // 主页、书店、搜索在后面的轮次里做，这一轮只占位。
+                Tab::Home | Tab::BookStore | Tab::Search => UIViewController::new(mtm),
+            };
+            content.setTitle(Some(&NSString::from_str(title)));
+            // 新录屏第 5、8 秒：大标题和右上的按钮在同一行，往下滚时标题跟着内容滚走，不收进导航栏。
+            content
+                .navigationItem()
+                .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
+            let navigation = navigation(&content, mtm);
+            let item = UITabBarItem::initWithTitle_image_tag(
+                UITabBarItem::alloc(mtm),
+                Some(&NSString::from_str(title)),
+                symbol(image, 0.0).as_deref(),
+                0,
+            );
+            // SAFETY: 标签项是刚建的，交给控制器持有。
+            unsafe { navigation.setTabBarItem(Some(&item)) };
+            Retained::into_super(navigation)
+        })
+        .collect();
+    let tabs = UITabBarController::new(mtm);
+    // 选中项是深色的，不是系统蓝（新录屏 `crops/tabbar.png`）。
+    // SAFETY: 系统颜色。
+    unsafe { tabs.tabBar().setTintColor(Some(&UIColor::labelColor())) };
+    tabs.setViewControllers(Some(&NSArray::from_retained_slice(&controllers)));
+    tabs.setSelectedIndex(
+        TABS.iter()
+            .position(|&(_, _, tab)| tab == shelf.tab)
+            .unwrap_or(1),
+    );
+    let delegate: Retained<TabsDelegate> = unsafe { msg_send![TabsDelegate::alloc(mtm), init] };
+    tabs.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // 盖在 GPUI 视图上面而不是换掉它：收起时阅读器原样留在下面。状态栏由标签栏这边决定。
+    tabs.setModalPresentationStyle(UIModalPresentationStyle::OverFullScreen);
+    tabs.setModalTransitionStyle(UIModalTransitionStyle::CrossDissolve);
+    tabs.setModalPresentationCapturesStatusBarAppearance(true);
+    Views {
+        root,
+        tabs,
+        _delegate: delegate,
+        library,
+        presented: false,
+        shelf: shelf.clone(),
+    }
+}
+
+/// 带衬线大标题的导航控制器。
+pub(crate) fn navigation(
+    content: &UIViewController,
+    mtm: MainThreadMarker,
+) -> Retained<UINavigationController> {
+    let navigation = UINavigationController::initWithRootViewController(
+        UINavigationController::alloc(mtm),
+        content,
+    );
+    let bar = navigation.navigationBar();
+    bar.setPrefersLargeTitles(true);
+    // 大标题左缘在 x≈33，比系统的 20 靠里（新录屏 `crops/lib_header.png`）；右边的按钮仍贴着 20。
+    let bold = unsafe { UIFontWeightBold };
+    let font = |size: f64| serif_font(size, bold);
+    // 大标题左缘在 x≈33，比导航栏的边距 20 靠里（新录屏 `crops/lib_header.png`）。iOS 26 的导航栏不理会
+    // 改过的边距，只能用段落缩进把字往里推。
+    let indent = NSMutableParagraphStyle::new();
+    indent.setFirstLineHeadIndent(TITLE_INSET - 20.0);
+    let large_font = font(LARGE_TITLE);
+    let inline_font = font(INLINE_TITLE);
+    // SAFETY: 字体属性的值是 UIFont，段落属性的值是 NSParagraphStyle。
+    unsafe {
+        let large: [&AnyObject; 2] = [&large_font, &indent];
+        bar.setLargeTitleTextAttributes(Some(&NSDictionary::from_slices(
+            &[NSFontAttributeName, NSParagraphStyleAttributeName],
+            &large,
+        )));
+        let inline: [&AnyObject; 1] = [&inline_font];
+        bar.setTitleTextAttributes(Some(&NSDictionary::from_slices(
+            &[NSFontAttributeName],
+            &inline,
+        )));
+    }
+    navigation
+}
+
+/// 只有一段说明的页面：图标、标题、灰色说明，居中。
+fn unavailable(
+    image: &str,
+    title: &str,
+    detail: &str,
+    mtm: MainThreadMarker,
+) -> Retained<UIViewController> {
+    let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
+    configuration.setImage(symbol(image, 0.0).as_deref());
+    configuration.setText(Some(&NSString::from_str(title)));
+    configuration.setSecondaryText(Some(&NSString::from_str(detail)));
+    let view = UIContentUnavailableView::initWithConfiguration(
+        UIContentUnavailableView::alloc(mtm),
+        &configuration,
+    );
+    view.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    let controller = UIViewController::new(mtm);
+    if let Some(root) = controller.view() {
+        view.setFrame(root.bounds());
+        root.addSubview(&view);
+    }
+    controller
+}
+
+/// 此刻最上面的控制器：标签栏上又弹了面板时是那个面板。提示框和文件选择器从它弹出。
+pub(crate) fn top_controller() -> Option<Retained<UIViewController>> {
+    let mut top =
+        VIEWS.with(|views| Some(Retained::into_super(views.borrow().as_ref()?.tabs.clone())))?;
+    while let Some(presented) = top.presentedViewController() {
+        top = presented;
+    }
+    Some(top)
+}
+
+pub fn alert(title: &str, message: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str(title)),
+        Some(&NSString::from_str(message)),
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str("OK")),
+        UIAlertActionStyle::Default,
+        None,
+        mtm,
+    ));
+    top.presentViewController_animated_completion(&alert, true, None);
+}
+
+/// 系统的文件选择器，可以多选 EPUB。选的是副本（asCopy），不用申请安全作用域访问原文件。
+pub(crate) fn pick_books() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let Some(epub) = UTType::typeWithIdentifier(&NSString::from_str("org.idpf.epub-container"))
+    else {
+        return;
+    };
+    let picker = UIDocumentPickerViewController::initForOpeningContentTypes_asCopy(
+        UIDocumentPickerViewController::alloc(mtm),
+        &NSArray::from_retained_slice(&[epub]),
+        true,
+    );
+    picker.setAllowsMultipleSelection(true);
+    let delegate: Retained<PickerDelegate> = unsafe { msg_send![PickerDelegate::alloc(mtm), init] };
+    picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    PICKER.with(|slot| *slot.borrow_mut() = Some(delegate));
+    top.presentViewController_animated_completion(&picker, true, None);
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioTabsDelegate"]
+    struct TabsDelegate;
+
+    unsafe impl NSObjectProtocol for TabsDelegate {}
+
+    unsafe impl UITabBarControllerDelegate for TabsDelegate {
+        #[unsafe(method(tabBarController:didSelectViewController:))]
+        fn did_select(&self, tabs: &UITabBarController, _controller: &UIViewController) {
+            if let Some(&(_, _, tab)) = TABS.get(tabs.selectedIndex()) {
+                emit(ShellEvent::SelectTab(tab));
+            }
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioPickerDelegate"]
+    struct PickerDelegate;
+
+    unsafe impl NSObjectProtocol for PickerDelegate {}
+
+    unsafe impl UIDocumentPickerDelegate for PickerDelegate {
+        #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
+        fn did_pick(&self, _picker: &UIDocumentPickerViewController, urls: &NSArray<NSURL>) {
+            let paths: Vec<PathBuf> = urls
+                .iter()
+                .filter_map(|url| url.path().map(|path| PathBuf::from(path.to_string())))
+                .collect();
+            emit(ShellEvent::Import(paths));
+        }
+    }
+);

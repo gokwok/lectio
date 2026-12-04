@@ -321,7 +321,8 @@ pub(crate) fn resolve(base_dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn percent_decode(input: &str) -> String {
+/// 还原 URL 里的百分号转义（`%E4%B8%AD`）；不是合法转义的原样留着。
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

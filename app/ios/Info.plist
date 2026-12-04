@@ -6,6 +6,53 @@
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
 	<string>Lectio</string>
+	<!-- 在"文件"等 App 里"用 Lectio 打开" EPUB。系统把文件拷进 Documents/Inbox 再交给 Lectio（不就地打开），
+	     Lectio 导入书库后删掉这份副本。 -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>EPUB</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.idpf.epub-container</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<!-- EPUB 的类型由"图书"App 声明。没装图书的机器（比如模拟器）上系统不认识它，"打开方式"里就没有 Lectio，
+	     所以这里也声明一份（导入声明，系统已有时以系统的为准）。 -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.idpf.epub-container</string>
+			<key>UTTypeDescription</key>
+			<string>EPUB</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.archive</string>
+				<string>public.composite-content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>epub</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/epub+zip</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>lectio</string>
 	<key>CFBundleIdentifier</key>

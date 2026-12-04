@@ -56,6 +56,8 @@ use crate::theme::Theme;
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// 界面栏上的 ✕：合上书回到书库。
+    CloseBook,
     ToggleBookmark,
     Share,
     OpenContents,
@@ -421,6 +423,10 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         )
     };
     let close = glass_button("xmark");
+    close.addAction_forControlEvents(
+        &action(|| emit(Event::CloseBook), mtm),
+        UIControlEvents::PrimaryActionTriggered,
+    );
     let bookmark = glass_button("bookmark");
     let haptic_view = metal.clone();
     bookmark.addAction_forControlEvents(
@@ -907,7 +913,7 @@ fn menu_item(title: &str, symbol: &str, event: Event, mtm: MainThreadMarker) -> 
     }
 }
 
-fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {
+pub(crate) fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {
     let block = RcBlock::new(move |_: NonNull<UIAction>| handler());
     unsafe { UIAction::actionWithHandler(RcBlock::as_ptr(&block), mtm) }
 }
@@ -919,7 +925,7 @@ const MENU_SYMBOL: f64 = 0.0;
 
 /// SF Symbol。按英文取图：App 的开发语言是中文，不指定时 textformat.size 会变成“大小”，录屏里是“AA”。
 /// `point_size` 为 0 时用系统默认大小。
-fn symbol(name: &str, point_size: f64) -> Option<Retained<UIImage>> {
+pub(crate) fn symbol(name: &str, point_size: f64) -> Option<Retained<UIImage>> {
     let english = UIImageSymbolConfiguration::configurationWithLocale(Some(
         &NSLocale::localeWithLocaleIdentifier(&NSString::from_str("en")),
     ));
@@ -2735,7 +2741,7 @@ fn ui_weight(weight: FontWeight) -> UIFontWeight {
 }
 
 /// 系统的衬线体（New York），Apple 图书的空状态标题和 Paper 主题名都用它。
-fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont> {
+pub(crate) fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont> {
     let system = UIFont::systemFontOfSize_weight(size, weight);
     let serif = unsafe { system.fontDescriptor() }
         .fontDescriptorWithDesign(unsafe { UIFontDescriptorSystemDesignSerif });
@@ -2982,7 +2988,7 @@ fn set_position(label: &UILabel, position: Option<(usize, usize)>) {
     label.setAttributedText(Some(&text));
 }
 
-fn label(
+pub(crate) fn label(
     text: &str,
     size: CGFloat,
     weight: UIFontWeight,
