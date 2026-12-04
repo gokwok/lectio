@@ -9,20 +9,21 @@ use gpui::{BackgroundExecutor, ForegroundExecutor};
 use lectio_core::store::{self, BookSummary, Session};
 use objc2::rc::{Retained, Weak};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
-use objc2_foundation::{NSArray, NSCache, NSData, NSString};
+use objc2_foundation::{NSArray, NSCache, NSData, NSDictionary, NSString};
 use objc2_ui_kit::{
-    NSDirectionalEdgeInsets, NSLayoutConstraint, NSObjectUIAccessibility, UIActivityIndicatorView,
-    UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIBarButtonItem, UIButton, UIButtonConfiguration, UIColor,
-    UIControlEvents, UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold, UIImage,
-    UIImageView, UILabel, UILayoutConstraintAxis, UINavigationController,
+    NSDirectionalEdgeInsets, NSFontAttributeName, NSLayoutConstraint, NSObjectUIAccessibility,
+    UIActivityIndicatorView, UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle,
+    UIAlertController, UIAlertControllerStyle, UIBarButtonItem, UIButton, UIButtonConfiguration,
+    UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont, UIFontWeightBold,
+    UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageView, UILabel,
+    UILayoutConstraintAxis, UINavigationController, UINavigationItemBackButtonDisplayMode,
     UINavigationItemLargeTitleDisplayMode, UIScrollView, UIScrollViewKeyboardDismissMode,
     UIStackView, UIStackViewAlignment, UIView, UIViewContentMode, UIViewController,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::native::{action, glass_configuration, label, rgb, serif_font, symbol};
+use crate::native::{action, label, serif_font, styled, symbol};
 
 mod account;
 mod catalog;
@@ -148,6 +149,7 @@ impl Store {
         };
         if let Some(image) = unsafe { self.covers.objectForKey(&NSString::from_str(url)) } {
             view.setImage(Some(&image));
+            view.setBackgroundColor(None);
             return;
         }
         let mut waiters = self.cover_waiters.borrow_mut();
@@ -200,6 +202,7 @@ impl Store {
                         };
                         for view in waiters.into_iter().filter_map(|view| view.load()) {
                             view.setImage(Some(&image));
+                            view.setBackgroundColor(None);
                         }
                     }
                     store.load_covers();
@@ -294,30 +297,6 @@ impl RecentBook {
     }
 }
 
-fn tint() -> Retained<UIColor> {
-    adaptive_color(rgb(0x185e57), rgb(0x61ccc0))
-}
-
-fn background() -> Retained<UIColor> {
-    adaptive_color(rgb(0xf9f6ee), UIColor::systemBackgroundColor())
-}
-
-fn adaptive_color(light: Retained<UIColor>, dark: Retained<UIColor>) -> Retained<UIColor> {
-    let provider = block2::RcBlock::new(
-        move |traits: std::ptr::NonNull<objc2_ui_kit::UITraitCollection>| {
-            let color = if unsafe { traits.as_ref().userInterfaceStyle() }
-                == objc2_ui_kit::UIUserInterfaceStyle::Dark
-            {
-                &dark
-            } else {
-                &light
-            };
-            std::ptr::NonNull::from(&**color)
-        },
-    );
-    unsafe { UIColor::colorWithDynamicProvider(&provider) }
-}
-
 fn vertical(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
     let stack = UIStackView::new(mtm);
     stack.setAxis(UILayoutConstraintAxis::Vertical);
@@ -353,12 +332,11 @@ fn page(
 ) -> (Retained<UIScrollView>, Retained<UIStackView>) {
     let mtm = controller.mtm();
     let root = controller.view().expect("UIKit controller view");
-    root.setBackgroundColor(Some(&background()));
-    unsafe { root.setTintColor(Some(&tint())) };
+    root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
     controller.setTitle(Some(&NSString::from_str(title)));
-    controller
-        .navigationItem()
-        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
+    let item = controller.navigationItem();
+    item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
+    item.setBackButtonDisplayMode(UINavigationItemBackButtonDisplayMode::Minimal);
     let scroll = UIScrollView::new(mtm);
     scroll.setAlwaysBounceVertical(true);
     scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::OnDrag);
@@ -415,9 +393,29 @@ fn navigation(
         UINavigationController::alloc(mtm),
         controller,
     );
-    nav.navigationBar().setPrefersLargeTitles(large_titles);
-    unsafe { nav.navigationBar().setTintColor(Some(&tint())) };
+    let bar = nav.navigationBar();
+    bar.setPrefersLargeTitles(large_titles);
+    unsafe {
+        bar.setTintColor(Some(&UIColor::labelColor()));
+        let title = serif_font(18.0, UIFontWeightBold);
+        bar.setTitleTextAttributes(Some(&NSDictionary::from_slices(
+            &[NSFontAttributeName],
+            &[title.as_ref()],
+        )));
+    }
     nav
+}
+
+fn tab_title(controller: &UIViewController, title: &str) {
+    let mtm = controller.mtm();
+    let title = padded(&heading(title, 38.0, mtm), insets(0.0, 10.0, 0.0, 0.0));
+    title.setUserInteractionEnabled(false);
+    let bar_title = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &title);
+    bar_title.setHidesSharedBackground(true);
+    controller.setTitle(None);
+    let item = controller.navigationItem();
+    item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
+    item.setLeftBarButtonItem(Some(&bar_title));
 }
 
 fn remove_content(stack: &UIStackView) {
@@ -457,6 +455,14 @@ fn heading(title: &str, size: f64, mtm: MainThreadMarker) -> Retained<UILabel> {
     title
 }
 
+fn padded(view: &UIView, padding: NSDirectionalEdgeInsets) -> Retained<UIStackView> {
+    let wrapper = vertical(0.0, view.mtm());
+    wrapper.setDirectionalLayoutMargins(padding);
+    wrapper.setLayoutMarginsRelativeArrangement(true);
+    wrapper.addArrangedSubview(view);
+    wrapper
+}
+
 fn button(
     title: &str,
     prominent: bool,
@@ -466,17 +472,16 @@ fn button(
     let configuration = if prominent {
         UIButtonConfiguration::filledButtonConfiguration(mtm)
     } else {
-        UIButtonConfiguration::tintedButtonConfiguration(mtm)
+        UIButtonConfiguration::plainButtonConfiguration(mtm)
     };
     configuration.setTitle(Some(&NSString::from_str(title)));
     configuration.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
-    configuration.setBaseBackgroundColor(Some(&tint()));
-    let foreground = if prominent {
-        adaptive_color(UIColor::whiteColor(), rgb(0x112e2b))
+    if prominent {
+        configuration.setBaseBackgroundColor(Some(&UIColor::labelColor()));
+        configuration.setBaseForegroundColor(Some(&UIColor::systemBackgroundColor()));
     } else {
-        tint()
-    };
-    configuration.setBaseForegroundColor(Some(&foreground));
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    }
     UIButton::buttonWithConfiguration_primaryAction(&configuration, Some(&action(handler, mtm)))
 }
 
@@ -545,10 +550,8 @@ fn alert(controller: &UIViewController, title: &str, message: &str) {
 }
 
 fn loading(mtm: MainThreadMarker) -> Retained<UIStackView> {
-    let view = vertical(9.0, mtm);
+    let view = vertical(6.0, mtm);
     view.setAlignment(UIStackViewAlignment::Center);
-    view.setDirectionalLayoutMargins(insets(32.0, 0.0, 22.0, 0.0));
-    view.setLayoutMarginsRelativeArrangement(true);
     let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
         UIActivityIndicatorView::alloc(mtm),
         UIActivityIndicatorViewStyle::Medium,
@@ -557,6 +560,31 @@ fn loading(mtm: MainThreadMarker) -> Retained<UIStackView> {
     view.addArrangedSubview(&spinner);
     view.addArrangedSubview(&secondary("Loading…", 15.0, mtm));
     view
+}
+
+fn page_loading(scroll: &UIScrollView, content: &UIStackView) -> Retained<UIView> {
+    let mtm = scroll.mtm();
+    let holder = UIView::new(mtm);
+    let indicator = loading(mtm);
+    indicator.setTranslatesAutoresizingMaskIntoConstraints(false);
+    holder.addSubview(&indicator);
+    content.addArrangedSubview(&holder);
+    activate(
+        &[
+            holder.heightAnchor().constraintEqualToAnchor_multiplier(
+                &scroll.frameLayoutGuide().heightAnchor(),
+                0.76,
+            ),
+            indicator
+                .centerXAnchor()
+                .constraintEqualToAnchor(&holder.centerXAnchor()),
+            indicator
+                .centerYAnchor()
+                .constraintEqualToAnchor(&holder.centerYAnchor()),
+        ],
+        mtm,
+    );
+    holder
 }
 
 fn cover_view(
@@ -574,7 +602,7 @@ fn cover_view(
     view.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
     view.setContentMode(UIViewContentMode::ScaleAspectFit);
     view.setClipsToBounds(true);
-    view.layer().setCornerRadius(5.0);
+    view.layer().setCornerRadius(3.0);
     activate(
         &[
             view.widthAnchor().constraintEqualToConstant(width),
@@ -604,17 +632,58 @@ fn book_button(
     button
 }
 
+fn book_get(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    book: &BookSummary,
+    cover: &UIImageView,
+) -> Retained<UIButton> {
+    let mtm = controller.mtm();
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    configuration.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
+    configuration.setContentInsets(insets(0.0, 8.0, 0.0, 8.0));
+    let color = UIColor::labelColor();
+    configuration.setBaseForegroundColor(Some(&color));
+    let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
+    configuration.setAttributedTitle(Some(&styled("GET", &font, &color)));
+    let background = configuration.background();
+    background.setStrokeWidth(1.0);
+    background.setStrokeColor(Some(&color));
+    configuration.setBackground(&background);
+
+    let from = Weak::from(controller);
+    let source = Weak::from(cover);
+    let store = store.clone();
+    let book = book.clone();
+    let get = UIButton::buttonWithConfiguration_primaryAction(
+        &configuration,
+        Some(&action(
+            move || {
+                if let Some(from) = from.load() {
+                    product::open(&store, &from, book.clone(), source.load().as_deref(), true);
+                }
+            },
+            mtm,
+        )),
+    );
+    get.setAccessibilityLabel(Some(&NSString::from_str("Get")), mtm);
+    get.heightAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
+    get
+}
+
 fn book_row(
     store: &Rc<Store>,
     controller: &UIViewController,
     book: &BookSummary,
 ) -> Retained<UIStackView> {
     let mtm = controller.mtm();
-    let cover = cover_view(store, book, 44.0, 63.0, mtm);
-    let text_block = vertical(3.0, mtm);
+    let cover = cover_view(store, book, 52.0, 76.0, mtm);
+    let text_block = vertical(2.0, mtm);
     let title = label(
         &book.title,
-        16.0,
+        14.0,
         unsafe { UIFontWeightSemibold },
         &UIColor::labelColor(),
         mtm,
@@ -622,45 +691,29 @@ fn book_row(
     title.setNumberOfLines(2);
     text_block.addArrangedSubview(&title);
     if let Some(author) = &book.author {
-        let author = secondary(author, 14.0, mtm);
+        let author = secondary(author, 13.0, mtm);
         author.setNumberOfLines(1);
         text_block.addArrangedSubview(&author);
     }
-    if let Some(format) = &book.extension {
-        text_block.addArrangedSubview(&secondary(&format.to_ascii_uppercase(), 11.0, mtm));
-    }
-    let info = horizontal(12.0, mtm);
+    let caption = match (book.extension.as_deref(), book.rating) {
+        (Some(extension), Some(rating)) => {
+            format!("{} · ★ {rating:.1}", extension.to_ascii_uppercase())
+        }
+        (Some(extension), None) => extension.to_ascii_uppercase(),
+        (None, Some(rating)) => format!("★ {rating:.1}"),
+        (None, None) => "Book".to_owned(),
+    };
+    text_block.addArrangedSubview(&secondary(&caption, 11.0, mtm));
+    let info = horizontal(16.0, mtm);
     info.addArrangedSubview(&cover);
     info.addArrangedSubview(&text_block);
     book_hit_area(store, controller, book, &cover, &info);
 
-    let row = horizontal(10.0, mtm);
+    let row = horizontal(16.0, mtm);
     row.addArrangedSubview(&info);
-    let from = Weak::from(controller);
-    let source = Weak::from(&*cover);
-    let get_store = store.clone();
-    let selected = book.clone();
-    let get = button(
-        "Get",
-        false,
-        move || {
-            if let Some(from) = from.load() {
-                product::open(
-                    &get_store,
-                    &from,
-                    selected.clone(),
-                    source.load().as_deref(),
-                    true,
-                );
-            }
-        },
-        mtm,
-    );
+    let get = book_get(store, controller, book, &cover);
     get.widthAnchor()
-        .constraintEqualToConstant(74.0)
-        .setActive(true);
-    get.heightAnchor()
-        .constraintGreaterThanOrEqualToConstant(38.0)
+        .constraintEqualToConstant(58.0)
         .setActive(true);
     row.addArrangedSubview(&get);
     row
@@ -719,17 +772,19 @@ fn shelf(
     let scroll = UIScrollView::new(mtm);
     scroll.setShowsHorizontalScrollIndicator(false);
     scroll.setDirectionalLockEnabled(true);
-    let row = horizontal(13.0, mtm);
+    let row = horizontal(16.0, mtm);
     row.setAlignment(UIStackViewAlignment::Top);
+    row.setDirectionalLayoutMargins(insets(0.0, 32.0, 0.0, 32.0));
+    row.setLayoutMarginsRelativeArrangement(true);
     row.setTranslatesAutoresizingMaskIntoConstraints(false);
     scroll.addSubview(&row);
     let content = scroll.contentLayoutGuide();
-    let height = width * 1.46;
+    let height = (width * 1.5).round();
     activate(
         &[
             scroll
                 .heightAnchor()
-                .constraintEqualToConstant(height + 48.0),
+                .constraintEqualToConstant(height + 85.0),
             row.topAnchor()
                 .constraintEqualToAnchor(&content.topAnchor()),
             row.bottomAnchor()
@@ -744,22 +799,24 @@ fn shelf(
         mtm,
     );
     for book in books {
-        let tile = vertical(6.0, mtm);
+        let tile = vertical(5.0, mtm);
+        tile.setAlignment(UIStackViewAlignment::Leading);
         let cover = cover_view(store, book, width, height, mtm);
-        tile.addArrangedSubview(&cover);
-        let title = label(
-            &book.title,
-            14.0,
-            unsafe { UIFontWeightSemibold },
-            &UIColor::labelColor(),
-            mtm,
-        );
-        title.setNumberOfLines(2);
-        let labels = vertical(0.0, mtm);
+        let info = vertical(6.0, mtm);
+        info.addArrangedSubview(&cover);
+        let labels = vertical(2.0, mtm);
+        let title = text(&book.title, 14.0, mtm);
+        title.setNumberOfLines(1);
         labels.addArrangedSubview(&title);
-        labels.addArrangedSubview(&UIView::new(mtm));
-        tile.addArrangedSubview(&labels);
-        book_hit_area(store, controller, book, &cover, &tile);
+        if let Some(author) = &book.author {
+            let author = secondary(author, 13.0, mtm);
+            author.setNumberOfLines(1);
+            labels.addArrangedSubview(&author);
+        }
+        info.addArrangedSubview(&labels);
+        book_hit_area(store, controller, book, &cover, &info);
+        tile.addArrangedSubview(&info);
+        tile.addArrangedSubview(&book_get(store, controller, book, &cover));
         row.addArrangedSubview(&tile);
     }
     scroll

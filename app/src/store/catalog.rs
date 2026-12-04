@@ -1,6 +1,8 @@
-use std::cell::Cell;
-
-use objc2_ui_kit::{UIAction, UIMenu};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, define_class, msg_send};
+use objc2_ui_kit::{
+    NSDirectionalRectEdge, UIAction, UIImageRenderingMode, UIMenu, UIScrollViewDelegate,
+};
 
 use super::*;
 
@@ -29,6 +31,38 @@ impl Feed {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FeedTitle {
+    feed: Feed,
+    collapsed: bool,
+}
+
+define_class!(
+    #[unsafe(super(UIViewController))]
+    #[name = "LectioStoreFeedController"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Option<FeedTitle>>]
+    struct FeedController;
+
+    unsafe impl NSObjectProtocol for FeedController {}
+
+    unsafe impl UIScrollViewDelegate for FeedController {
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn did_scroll(&self, scroll: &UIScrollView) {
+            let Some(mut title) = self.ivars().get() else {
+                return;
+            };
+            let collapsed = scroll.contentOffset().y + scroll.adjustedContentInset().top >= 53.0;
+            if title.collapsed != collapsed {
+                title.collapsed = collapsed;
+                self.ivars().set(Some(title));
+                let label = collapsed.then(|| NSString::from_str(title.feed.title()));
+                self.navigationItem().setTitle(label.as_deref());
+            }
+        }
+    }
+);
+
 impl Store {
     pub(crate) fn storefront(self: &Rc<Self>, mtm: MainThreadMarker) -> Retained<UIViewController> {
         let controller = UIViewController::new(mtm);
@@ -36,24 +70,10 @@ impl Store {
             &controller,
             "Book Store",
             29.0,
-            insets(15.0, 24.0, 28.0, 24.0),
+            insets(22.0, 0.0, 28.0, 0.0),
         );
+        tab_title(&controller, "Book Store");
         let nav = navigation(&controller, true);
-        let owner = Weak::from(&*controller);
-        let store = self.clone();
-        controller
-            .navigationItem()
-            .setLeftBarButtonItem(Some(&bar_item(
-                "Account",
-                "person.crop.circle",
-                move || {
-                    if let Some(owner) = owner.load() {
-                        store.present_account(&owner);
-                    }
-                },
-                mtm,
-            )));
-
         storefront(self, &controller, &content);
         let signed_in = Cell::new(self.session().is_some());
         let owner = Weak::from(&*controller);
@@ -113,31 +133,48 @@ fn storefront(store: &Rc<Store>, controller: &UIViewController, content: &UIStac
         )));
 
     for feed in feeds {
-        let section = vertical(11.0, mtm);
-        let header = horizontal(12.0, mtm);
-        header.addArrangedSubview(&heading(feed.title(), 28.0, mtm));
+        let section = vertical(12.0, mtm);
+        let header = vertical(2.0, mtm);
+        let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        let title = styled(
+            feed.title(),
+            &serif_font(26.0, unsafe { UIFontWeightBold }),
+            &UIColor::labelColor(),
+        );
+        config.setAttributedTitle(Some(&title));
+        let chevron = symbol("chevron.right", 10.0).map(|image| {
+            image.imageWithTintColor_renderingMode(
+                &UIColor::tertiaryLabelColor(),
+                UIImageRenderingMode::AlwaysOriginal,
+            )
+        });
+        config.setImage(chevron.as_deref());
+        config.setImagePlacement(NSDirectionalRectEdge::Trailing);
+        config.setImagePadding(5.0);
+        config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
         let owner = Weak::from(controller);
         let open_store = store.clone();
-        let see_all = button(
-            "See All",
-            false,
-            move || {
-                if let Some(owner) = owner.load() {
-                    push_feed(&open_store, &owner, feed);
-                }
-            },
-            mtm,
+        let open = UIButton::buttonWithConfiguration_primaryAction(
+            &config,
+            Some(&action(
+                move || {
+                    if let Some(owner) = owner.load() {
+                        push_feed(&open_store, &owner, feed);
+                    }
+                },
+                mtm,
+            )),
         );
-        see_all
-            .widthAnchor()
-            .constraintEqualToConstant(87.0)
-            .setActive(true);
-        header.addArrangedSubview(&see_all);
-        section.addArrangedSubview(&header);
+        open.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
+        header.addArrangedSubview(&open);
+        if feed == Feed::Popular {
+            header.addArrangedSubview(&secondary("Popular books on Z-Library", 15.0, mtm));
+        }
+        section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, 32.0)));
         let books = vertical(16.0, mtm);
         section.addArrangedSubview(&books);
         content.addArrangedSubview(&section);
-        load_feed(store, controller, &books, feed, true);
+        load_feed(store, controller, &books, feed, None);
     }
 }
 
@@ -156,15 +193,19 @@ fn push_feed(store: &Rc<Store>, from: &UIViewController, feed: Feed) {
     let Some(nav) = from.navigationController() else {
         return;
     };
-    let controller = UIViewController::new(mtm);
-    let (_, content) = page(
-        &controller,
-        feed.title(),
-        15.0,
-        insets(16.0, 24.0, 28.0, 24.0),
-    );
+    let controller: Retained<FeedController> = unsafe {
+        msg_send![
+            super(FeedController::alloc(mtm).set_ivars(Cell::new(None))),
+            init
+        ]
+    };
+    let (scroll, content) = page(&controller, "", 40.0, insets(7.0, 0.0, 32.0, 0.0));
+    controller
+        .navigationItem()
+        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
+    unsafe { scroll.setDelegate(Some(ProtocolObject::from_ref(&*controller))) };
     nav.pushViewController_animated(&controller, true);
-    load_feed(store, &controller, &content, feed, false);
+    load_feed(store, &controller, &content, feed, Some(&scroll));
 }
 
 fn load_feed(
@@ -172,14 +213,20 @@ fn load_feed(
     controller: &UIViewController,
     content: &UIStackView,
     feed: Feed,
-    preview: bool,
+    section_scroll: Option<&UIScrollView>,
 ) {
+    let mtm = controller.mtm();
     remove_content(content);
-    content.addArrangedSubview(&loading(controller.mtm()));
+    if let Some(scroll) = section_scroll {
+        page_loading(scroll, content);
+    } else {
+        content.addArrangedSubview(&padded(&loading(mtm), insets(24.0, 0.0, 24.0, 0.0)));
+    }
     let domain = store.domain.clone();
     let session = store.session();
     let owner = Weak::from(controller);
     let target = Weak::from(content);
+    let section_scroll = section_scroll.map(Weak::from);
     let screen_store = store.clone();
     store.run(
         move || feed.fetch(&domain, session.as_ref()),
@@ -191,69 +238,75 @@ fn load_feed(
             remove_content(&content);
             match result {
                 Ok(books) if books.is_empty() => {
-                    content.addArrangedSubview(&secondary("No books available.", 16.0, mtm));
+                    let empty = secondary("No books available.", 16.0, mtm);
+                    content.addArrangedSubview(&padded(&empty, insets(0.0, 32.0, 0.0, 32.0)));
                 }
-                Ok(books) if preview => {
+                Ok(books) if section_scroll.is_none() => {
                     content.addArrangedSubview(&shelf(
                         &screen_store,
                         &owner,
                         &books[..books.len().min(10)],
-                        118.0,
+                        180.0,
                     ));
-                    if feed == Feed::Popular {
-                        let next = vertical(14.0, mtm);
-                        next.addArrangedSubview(&heading("From the charts", 23.0, mtm));
-                        for book in books.iter().skip(1).take(4) {
-                            next.addArrangedSubview(&book_row(&screen_store, &owner, book));
-                        }
-                        content.addArrangedSubview(&next);
-                    }
                 }
                 Ok(books) => {
-                    let list = FeedList {
+                    let title = padded(
+                        &heading(feed.title(), 38.0, mtm),
+                        insets(0.0, 32.0, 0.0, 32.0),
+                    );
+                    content.addArrangedSubview(&title);
+                    content.setCustomSpacing_afterView(28.0, &title);
+                    if let Some(controller) = owner.downcast_ref::<FeedController>() {
+                        controller.ivars().set(Some(FeedTitle {
+                            feed,
+                            collapsed: false,
+                        }));
+                    }
+                    Rc::new(FeedPage {
                         store: screen_store,
                         owner: Weak::from(&*owner),
                         content: Weak::from(&*content),
                         books,
+                        feed,
                         displayed: Cell::new(0),
-                    };
-                    Rc::new(list).append();
+                    })
+                    .append();
                 }
                 Err(_) => {
-                    content.addArrangedSubview(&secondary(
-                        "This section couldn’t load.",
-                        16.0,
-                        mtm,
-                    ));
+                    let error = vertical(10.0, mtm);
+                    error.addArrangedSubview(&secondary("This section couldn’t load.", 16.0, mtm));
                     let owner = Weak::from(&*owner);
                     let content_weak = Weak::from(&*content);
-                    content.addArrangedSubview(&button(
+                    error.addArrangedSubview(&button(
                         "Try Again",
                         false,
                         move || {
                             if let (Some(owner), Some(content)) =
                                 (owner.load(), content_weak.load())
                             {
-                                load_feed(&screen_store, &owner, &content, feed, preview);
+                                let scroll = section_scroll.as_ref().and_then(Weak::load);
+                                load_feed(&screen_store, &owner, &content, feed, scroll.as_deref());
                             }
                         },
                         mtm,
                     ));
+                    content.addArrangedSubview(&padded(&error, insets(0.0, 32.0, 0.0, 32.0)));
                 }
             }
         },
     );
 }
 
-struct FeedList {
+struct FeedPage {
     store: Rc<Store>,
     owner: Weak<UIViewController>,
     content: Weak<UIStackView>,
     books: Vec<BookSummary>,
+    feed: Feed,
     displayed: Cell<usize>,
 }
 
-impl FeedList {
+impl FeedPage {
     fn append(self: &Rc<Self>) {
         let (Some(owner), Some(content)) = (self.owner.load(), self.content.load()) else {
             return;
@@ -267,13 +320,24 @@ impl FeedList {
             more.removeFromSuperview();
         }
         let end = (first + 24).min(self.books.len());
-        for book in &self.books[first..end] {
-            content.addArrangedSubview(&book_row(&self.store, &owner, book));
+        for (index, books) in self.books[first..end].chunks(12).enumerate() {
+            let start = first + index * 12;
+            let label = match self.feed {
+                Feed::Popular => format!("Ranks {}–{}", start + 1, start + books.len()),
+                Feed::Recommended => format!("Books {}–{}", start + 1, start + books.len()),
+            };
+            let section = vertical(15.0, mtm);
+            section.addArrangedSubview(&padded(
+                &heading(&label, 21.0, mtm),
+                insets(0.0, 32.0, 0.0, 32.0),
+            ));
+            section.addArrangedSubview(&shelf(&self.store, &owner, books, 180.0));
+            content.addArrangedSubview(&section);
         }
         self.displayed.set(end);
         if end < self.books.len() {
-            let list = self.clone();
-            content.addArrangedSubview(&button("Show More", false, move || list.append(), mtm));
+            let page = self.clone();
+            content.addArrangedSubview(&button("Show More", false, move || page.append(), mtm));
         }
     }
 }

@@ -2746,7 +2746,11 @@ pub(crate) fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont
 }
 
 /// 整段同一种字体和颜色的文字。
-fn styled(text: &str, font: &UIFont, color: &UIColor) -> Retained<NSMutableAttributedString> {
+pub(crate) fn styled(
+    text: &str,
+    font: &UIFont,
+    color: &UIColor,
+) -> Retained<NSMutableAttributedString> {
     let string = NSString::from_str(text);
     let range = NSRange::new(0, string.length());
     let styled =

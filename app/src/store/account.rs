@@ -77,7 +77,11 @@ impl Store {
     pub(crate) fn present_account(self: &Rc<Self>, presenter: &UIViewController) {
         let mtm = presenter.mtm();
         let account = UIViewController::new(mtm);
-        let (_, content) = page(&account, "Account", 24.0, insets(20.0, 24.0, 24.0, 24.0));
+        let (_, content) = page(&account, "Account", 23.0, insets(12.0, 17.0, 24.0, 17.0));
+        account
+            .view()
+            .expect("Account view")
+            .setBackgroundColor(Some(&UIColor::systemGroupedBackgroundColor()));
         account
             .navigationItem()
             .setRightBarButtonItem(Some(&close_item(&account)));
@@ -103,7 +107,7 @@ impl Store {
     pub(super) fn present_sign_in(self: &Rc<Self>, presenter: &UIViewController) {
         let mtm = presenter.mtm();
         let controller = UIViewController::new(mtm);
-        let (_, stack) = page(&controller, "Sign In", 15.0, insets(24.0, 24.0, 22.0, 24.0));
+        let (_, stack) = page(&controller, "Sign In", 15.0, insets(20.0, 32.0, 22.0, 32.0));
         controller
             .navigationItem()
             .setRightBarButtonItem(Some(&close_item(&controller)));
@@ -262,28 +266,28 @@ impl Store {
 fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &UIStackView) {
     let mtm = controller.mtm();
     remove_content(content);
-    let identity = vertical(12.0, mtm);
-    identity.setDirectionalLayoutMargins(insets(18.0, 19.0, 18.0, 19.0));
+    let identity = vertical(11.0, mtm);
+    identity.setDirectionalLayoutMargins(insets(12.0, 10.0, 12.0, 10.0));
     identity.setLayoutMarginsRelativeArrangement(true);
     identity.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
-    identity.layer().setCornerRadius(20.0);
-    let name = horizontal(12.0, mtm);
+    identity.layer().setCornerRadius(24.0);
+    let name = horizontal(13.0, mtm);
     let avatar = UIImageView::initWithImage(
         UIImageView::alloc(mtm),
-        symbol("person.crop.circle.fill", 43.0).as_deref(),
+        symbol("person.crop.circle.fill", 54.0).as_deref(),
     );
-    unsafe { avatar.setTintColor(Some(&tint())) };
+    unsafe { avatar.setTintColor(Some(&UIColor::labelColor())) };
     avatar.setContentMode(UIViewContentMode::ScaleAspectFit);
     activate(
         &[
-            avatar.widthAnchor().constraintEqualToConstant(44.0),
-            avatar.heightAnchor().constraintEqualToConstant(44.0),
+            avatar.widthAnchor().constraintEqualToConstant(56.0),
+            avatar.heightAnchor().constraintEqualToConstant(56.0),
         ],
         mtm,
     );
     name.addArrangedSubview(&avatar);
     let labels = vertical(3.0, mtm);
-    labels.addArrangedSubview(&heading("Z-Library", 24.0, mtm));
+    labels.addArrangedSubview(&text("Z-Library", 18.0, mtm));
     let session = store.session();
     let keychain_error = store.session.borrow().is_err();
     labels.addArrangedSubview(&secondary(
@@ -299,8 +303,12 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
     ));
     name.addArrangedSubview(&labels);
     identity.addArrangedSubview(&name);
+    content.addArrangedSubview(&identity);
     let owner = Weak::from(controller);
     let account_store = store.clone();
+    let account_actions = vertical(0.0, mtm);
+    account_actions.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
+    account_actions.layer().setCornerRadius(24.0);
     if let Some(session) = session {
         let quota = secondary("Checking download quota…", 15.0, mtm);
         identity.addArrangedSubview(&quota);
@@ -323,7 +331,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
                 }
             },
         );
-        identity.addArrangedSubview(&button(
+        account_actions.addArrangedSubview(&button(
             "Sign Out",
             false,
             move || {
@@ -343,7 +351,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
             mtm,
         ));
     } else if keychain_error {
-        identity.addArrangedSubview(&button(
+        account_actions.addArrangedSubview(&button(
             "Try Again",
             false,
             move || {
@@ -353,9 +361,9 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
             mtm,
         ));
     } else {
-        identity.addArrangedSubview(&button(
+        account_actions.addArrangedSubview(&button(
             "Sign In",
-            true,
+            false,
             move || {
                 if let Some(owner) = owner.load() {
                     account_store.present_sign_in(&owner);
@@ -364,12 +372,18 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
             mtm,
         ));
     }
-    content.addArrangedSubview(&identity);
-
-    let preferences = vertical(10.0, mtm);
-    preferences.addArrangedSubview(&heading("Reading Preferences", 24.0, mtm));
-    reading_preferences(store, controller, &preferences);
+    let preferences = vertical(7.0, mtm);
+    preferences.addArrangedSubview(&padded(
+        &secondary("READING PREFERENCES", 13.0, mtm),
+        insets(0.0, 12.0, 0.0, 12.0),
+    ));
+    let rows = vertical(0.0, mtm);
+    rows.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
+    rows.layer().setCornerRadius(24.0);
+    reading_preferences(store, controller, &rows);
+    preferences.addArrangedSubview(&rows);
     content.addArrangedSubview(&preferences);
+    content.addArrangedSubview(&account_actions);
 }
 
 fn page_turn_name(turn: PageTurn) -> &'static str {
@@ -446,12 +460,33 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
                 .collect(),
         ),
     ];
-    for (title, current, choices) in groups {
+    for (index, (title, current, choices)) in groups.into_iter().enumerate() {
+        if index != 0 {
+            let separator = UIView::new(mtm);
+            separator.setBackgroundColor(Some(&UIColor::separatorColor()));
+            separator
+                .heightAnchor()
+                .constraintEqualToConstant(0.5)
+                .setActive(true);
+            content.addArrangedSubview(&padded(&separator, insets(0.0, 16.0, 0.0, 16.0)));
+        }
         let row = horizontal(10.0, mtm);
+        row.setDirectionalLayoutMargins(insets(5.0, 16.0, 5.0, 12.0));
+        row.setLayoutMarginsRelativeArrangement(true);
         row.addArrangedSubview(&text(title, 17.0, mtm));
         let select = UIButton::new(mtm);
-        let config = glass_configuration(None, mtm);
+        let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
         config.setTitle(Some(&NSString::from_str(&current)));
+        config.setImage(symbol("chevron.up.chevron.down", 10.0).as_deref());
+        config.setImagePlacement(objc2_ui_kit::NSDirectionalRectEdge::Trailing);
+        config.setImagePadding(8.0);
+        config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
+        config.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
+        select.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Trailing);
+        select
+            .heightAnchor()
+            .constraintEqualToConstant(42.0)
+            .setActive(true);
         select.setConfiguration(Some(&config));
         select.setAccessibilityLabel(
             Some(&NSString::from_str(&format!("{title}, {current}"))),

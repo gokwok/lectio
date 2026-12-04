@@ -26,20 +26,45 @@ pub(super) fn open(
     let mtm = from.mtm();
     let controller: Retained<ProductController> =
         unsafe { msg_send![ProductController::alloc(mtm), init] };
-    let (_, content) = page(&controller, "", 24.0, insets(15.0, 24.0, 28.0, 24.0));
+    let (_, content) = page(&controller, "", 0.0, insets(0.0, 0.0, 32.0, 0.0));
     controller
         .navigationItem()
         .setLeftBarButtonItem(Some(&close_item(&controller)));
     let resolved = Rc::new(RefCell::new(book.clone()));
-    let hero = vertical(14.0, mtm);
+    let hero = vertical(26.0, mtm);
+    hero.setDirectionalLayoutMargins(insets(9.0, 32.0, 28.0, 32.0));
+    hero.setLayoutMarginsRelativeArrangement(true);
+    content.addArrangedSubview(&hero);
+    let backdrop = UIView::new(mtm);
+    backdrop.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.25, 1.0)));
+    backdrop.setTranslatesAutoresizingMaskIntoConstraints(false);
+    content.insertSubview_atIndex(&backdrop, 0);
+    activate(
+        &[
+            backdrop
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&hero.topAnchor(), -160.0),
+            backdrop
+                .bottomAnchor()
+                .constraintEqualToAnchor(&hero.bottomAnchor()),
+            backdrop
+                .leadingAnchor()
+                .constraintEqualToAnchor(&hero.leadingAnchor()),
+            backdrop
+                .trailingAnchor()
+                .constraintEqualToAnchor(&hero.trailingAnchor()),
+        ],
+        mtm,
+    );
     let download_status = vertical(8.0, mtm);
     download_status.setHidden(true);
     product_header(store, &controller, &hero, &resolved, &download_status);
-    content.addArrangedSubview(&hero);
-    content.addArrangedSubview(&download_status);
-    let description = vertical(10.0, mtm);
+    hero.addArrangedSubview(&download_status);
+    let description = vertical(8.0, mtm);
+    description.setDirectionalLayoutMargins(insets(28.0, 32.0, 30.0, 32.0));
+    description.setLayoutMarginsRelativeArrangement(true);
     content.addArrangedSubview(&description);
-    let related = vertical(11.0, mtm);
+    let related = vertical(18.0, mtm);
     content.addArrangedSubview(&related);
 
     let get_after_presentation = get.then(|| {
@@ -57,6 +82,9 @@ pub(super) fn open(
         && let Some(nav) = from.navigationController()
     {
         nav.setViewControllers_animated(&NSArray::from_slice(&[controller.as_super()]), false);
+        if let Some(get) = &get_after_presentation {
+            get.call(());
+        }
         true
     } else {
         let nav = navigation(&controller, false);
@@ -106,9 +134,9 @@ pub(super) fn open(
         &hero,
         &description,
         &download_status,
+        &related,
         &resolved,
     );
-    load_related(store, &owner, &related, &resolved);
 
     owner
 }
@@ -121,80 +149,148 @@ fn product_header(
     status: &UIStackView,
 ) {
     let mtm = controller.mtm();
-    remove_content(hero);
+    let color = UIColor::whiteColor();
+    let muted = color.colorWithAlphaComponent(0.74);
     let book = resolved.borrow();
-    let top = vertical(9.0, mtm);
+    let top = vertical(8.0, mtm);
     top.setAlignment(UIStackViewAlignment::Center);
-    top.setDirectionalLayoutMargins(insets(12.0, 16.0, 20.0, 16.0));
-    top.setLayoutMarginsRelativeArrangement(true);
-    top.setBackgroundColor(Some(&tint().colorWithAlphaComponent(0.10)));
-    top.layer().setCornerRadius(23.0);
-    let cover = cover_view(store, &book, 192.0, 271.0, mtm);
+    let cover = cover_view(store, &book, 232.0, 306.0, mtm);
     top.addArrangedSubview(&cover);
-    top.setCustomSpacing_afterView(17.0, &cover);
+    top.setCustomSpacing_afterView(28.0, &cover);
     if let Some(series) = &book.series {
-        let series = secondary(series, 13.0, mtm);
+        let series = secondary(&series.to_uppercase(), 11.0, mtm);
+        unsafe { series.setTextColor(Some(&muted)) };
         series.setTextAlignment(NSTextAlignment::Center);
         top.addArrangedSubview(&series);
     }
-    let title = heading(&book.title, 29.0, mtm);
+    let title = heading(&book.title, 24.0, mtm);
+    unsafe { title.setTextColor(Some(&color)) };
     title.setTextAlignment(NSTextAlignment::Center);
     top.addArrangedSubview(&title);
     if let Some(author) = &book.author {
-        let author = text(author, 16.0, mtm);
+        let author = text(author, 17.0, mtm);
+        unsafe { author.setTextColor(Some(&muted)) };
         author.setTextAlignment(NSTextAlignment::Center);
         top.addArrangedSubview(&author);
     }
-    hero.addArrangedSubview(&top);
+    if let Some(rating) = book.rating {
+        let score = secondary(&format!("★ {rating:.1}"), 13.0, mtm);
+        unsafe { score.setTextColor(Some(&muted)) };
+        top.setCustomSpacing_afterView(
+            14.0,
+            &top.arrangedSubviews().lastObject().expect("book title"),
+        );
+        top.addArrangedSubview(&score);
+    }
 
-    let card = vertical(11.0, mtm);
-    card.setDirectionalLayoutMargins(insets(14.0, 17.0, 15.0, 17.0));
+    let card = vertical(8.0, mtm);
+    card.setDirectionalLayoutMargins(insets(13.0, 13.0, 13.0, 13.0));
     card.setLayoutMarginsRelativeArrangement(true);
-    card.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
-    card.layer().setCornerRadius(17.0);
-    card.addArrangedSubview(&heading("Book", 19.0, mtm));
-    let metadata = [
+    card.setBackgroundColor(Some(&color.colorWithAlphaComponent(0.14)));
+    card.layer().setCornerRadius(21.0);
+    let metadata: Vec<_> = [
         book.extension
             .as_ref()
             .map(|format| format.to_ascii_uppercase()),
         book.language.clone(),
         book.year.map(|year| year.to_string()),
-        book.file_size.map(|size| {
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let full_metadata: Vec<_> = metadata
+        .iter()
+        .cloned()
+        .chain(book.publisher.clone())
+        .chain(book.file_size.map(|size| {
             if size >= 1024 * 1024 {
                 format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
             } else {
                 format!("{:.0} KB", size as f64 / 1024.0)
             }
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+        }))
+        .collect();
+    if full_metadata.is_empty() {
+        let kind = text("Book", 17.0, mtm);
+        unsafe { kind.setTextColor(Some(&color)) };
+        card.addArrangedSubview(&kind);
+    } else {
+        let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        config.setTitle(Some(&NSString::from_str("Book")));
+        config.setImage(symbol("info.circle", 12.0).as_deref());
+        config.setImagePlacement(objc2_ui_kit::NSDirectionalRectEdge::Trailing);
+        config.setImagePadding(4.0);
+        config.setBaseForegroundColor(Some(&color));
+        config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
+        let owner = Weak::from(controller);
+        let info = UIButton::buttonWithConfiguration_primaryAction(
+            &config,
+            Some(&action(
+                move || {
+                    if let Some(owner) = owner.load() {
+                        alert(
+                            &owner,
+                            "Book Information",
+                            &full_metadata.join(
+                                "
+",
+                            ),
+                        );
+                    }
+                },
+                mtm,
+            )),
+        );
+        info.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
+        card.addArrangedSubview(&info);
+    }
     if !metadata.is_empty() {
-        card.addArrangedSubview(&secondary(&metadata.join(" · "), 14.0, mtm));
+        let metadata = secondary(&metadata.join(" · "), 13.0, mtm);
+        unsafe { metadata.setTextColor(Some(&muted)) };
+        card.addArrangedSubview(&metadata);
     }
-    if let Some(publisher) = &book.publisher {
-        card.addArrangedSubview(&secondary(publisher, 14.0, mtm));
-    }
+
     let owner = Weak::from(controller);
-    let status = Weak::from(status);
+    let download_status = Weak::from(status);
     let get_store = store.clone();
     let resolved = resolved.clone();
-    let get = button(
-        "Get",
-        true,
-        move || {
-            if let (Some(owner), Some(status)) = (owner.load(), status.load()) {
-                start_download(&get_store, &owner, resolved.borrow().clone(), &status);
-            }
-        },
-        mtm,
+    let config = UIButtonConfiguration::filledButtonConfiguration(mtm);
+    config.setTitle(Some(&NSString::from_str("Get")));
+    config.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
+    config.setBaseBackgroundColor(Some(&color));
+    config.setBaseForegroundColor(Some(&UIColor::blackColor()));
+    let get = UIButton::buttonWithConfiguration_primaryAction(
+        &config,
+        Some(&action(
+            move || {
+                if let (Some(owner), Some(status)) = (owner.load(), download_status.load()) {
+                    start_download(&get_store, &owner, resolved.borrow().clone(), &status);
+                }
+            },
+            mtm,
+        )),
     );
     get.heightAnchor()
-        .constraintGreaterThanOrEqualToConstant(44.0)
+        .constraintEqualToConstant(48.0)
         .setActive(true);
-    card.addArrangedSubview(&get);
-    hero.addArrangedSubview(&card);
+    let actions = horizontal(0.0, mtm);
+    actions.addArrangedSubview(&UIView::new(mtm));
+    actions.addArrangedSubview(&get);
+    card.addArrangedSubview(&actions);
+    get.widthAnchor()
+        .constraintEqualToAnchor_multiplier(&card.layoutMarginsGuide().widthAnchor(), 0.48)
+        .setActive(true);
+
+    for view in hero
+        .arrangedSubviews()
+        .iter()
+        .filter(|view| &**view != status.as_super())
+    {
+        hero.removeArrangedSubview(&view);
+        view.removeFromSuperview();
+    }
+    hero.insertArrangedSubview_atIndex(&top, 0);
+    hero.insertArrangedSubview_atIndex(&card, 1);
 }
 
 fn load_description(
@@ -203,6 +299,7 @@ fn load_description(
     hero: &UIStackView,
     content: &UIStackView,
     status: &UIStackView,
+    related: &UIStackView,
     resolved: &Rc<RefCell<BookSummary>>,
 ) {
     remove_content(content);
@@ -215,6 +312,7 @@ fn load_description(
     let target = Weak::from(content);
     let hero = Weak::from(hero);
     let status = Weak::from(status);
+    let related = Weak::from(related);
     let resolved = resolved.clone();
     let screen_store = store.clone();
     store.run(
@@ -224,9 +322,13 @@ fn load_description(
             Ok::<_, anyhow::Error>((detail.summary, description))
         },
         move |result| {
-            let (Some(owner), Some(content), Some(hero), Some(status)) =
-                (owner.load(), target.load(), hero.load(), status.load())
-            else {
+            let (Some(owner), Some(content), Some(hero), Some(status), Some(related)) = (
+                owner.load(),
+                target.load(),
+                hero.load(),
+                status.load(),
+                related.load(),
+            ) else {
                 return;
             };
             let mtm = owner.mtm();
@@ -235,13 +337,20 @@ fn load_description(
                 Ok((book, description)) => {
                     *resolved.borrow_mut() = book;
                     product_header(&screen_store, &owner, &hero, &resolved, &status);
-                    let Some(description) = description.filter(|text| !text.is_empty()) else {
-                        content.setHidden(true);
+                    let description = description.filter(|text| !text.is_empty());
+                    content.setHidden(description.is_none());
+                    related.setLayoutMarginsRelativeArrangement(true);
+                    let top = if description.is_none() { 28.0 } else { 0.0 };
+                    related.setDirectionalLayoutMargins(insets(top, 0.0, 0.0, 0.0));
+                    load_related(&screen_store, &owner, &related, &resolved);
+                    let Some(description) = description else {
                         return;
                     };
-                    content.addArrangedSubview(&heading("From the Publisher", 23.0, mtm));
+                    content.addArrangedSubview(&heading("From the Publisher", 22.0, mtm));
                     let body = text(&description, 16.0, mtm);
-                    let width = content.bounds().size.width;
+                    let width = owner
+                        .view()
+                        .map_or(0.0, |view| view.bounds().size.width - 64.0);
                     let needs_more = width > 0.0
                         && body.font().is_some_and(|font| {
                             let fitting = body
@@ -279,7 +388,10 @@ fn load_description(
                             mtm,
                         );
                         *more.borrow_mut() = Weak::from(&*toggle);
-                        content.addArrangedSubview(&toggle);
+                        let actions = horizontal(0.0, mtm);
+                        actions.addArrangedSubview(&UIView::new(mtm));
+                        actions.addArrangedSubview(&toggle);
+                        content.addArrangedSubview(&actions);
                     }
                 }
                 Err(_) => {
@@ -291,20 +403,32 @@ fn load_description(
                     let target = Weak::from(&*content);
                     let hero = Weak::from(&*hero);
                     let status = Weak::from(&*status);
+                    let related = Weak::from(&*related);
                     let owner = Weak::from(&*owner);
                     content.addArrangedSubview(&button(
                         "Try Again",
                         false,
                         move || {
-                            if let (Some(owner), Some(hero), Some(content), Some(status)) =
-                                (owner.load(), hero.load(), target.load(), status.load())
-                            {
+                            if let (
+                                Some(owner),
+                                Some(hero),
+                                Some(content),
+                                Some(status),
+                                Some(related),
+                            ) = (
+                                owner.load(),
+                                hero.load(),
+                                target.load(),
+                                status.load(),
+                                related.load(),
+                            ) {
                                 load_description(
                                     &screen_store,
                                     &owner,
                                     &hero,
                                     &content,
                                     &status,
+                                    &related,
                                     &resolved,
                                 );
                             }
@@ -390,16 +514,20 @@ fn load_related(
                                 .is_some_and(|name| other.series.as_ref() == Some(name))
                         });
                     if !series.is_empty() {
-                        content.addArrangedSubview(&heading(
-                            "Other Books in This Series",
-                            23.0,
-                            mtm,
+                        content.addArrangedSubview(&padded(
+                            &heading("Other Books in This Series", 22.0, mtm),
+                            insets(0.0, 32.0, 0.0, 32.0),
                         ));
-                        content.addArrangedSubview(&shelf(&screen_store, &owner, &series, 104.0));
+                        let shelf = shelf(&screen_store, &owner, &series, 180.0);
+                        content.addArrangedSubview(&shelf);
+                        content.setCustomSpacing_afterView(35.0, &shelf);
                     }
                     if !similar.is_empty() {
-                        content.addArrangedSubview(&heading("Similar Books", 23.0, mtm));
-                        content.addArrangedSubview(&shelf(&screen_store, &owner, &similar, 104.0));
+                        content.addArrangedSubview(&padded(
+                            &heading("Similar Books", 22.0, mtm),
+                            insets(0.0, 32.0, 0.0, 32.0),
+                        ));
+                        content.addArrangedSubview(&shelf(&screen_store, &owner, &similar, 180.0));
                     }
                 }
                 Err(_) => {
@@ -452,7 +580,9 @@ fn start_download(
     }
     remove_content(status);
     status.setHidden(false);
-    status.addArrangedSubview(&secondary("Downloading…", 15.0, owner.mtm()));
+    let message = text("Downloading…", 15.0, owner.mtm());
+    unsafe { message.setTextColor(Some(&UIColor::whiteColor())) };
+    status.addArrangedSubview(&message);
     let domain = store.domain.clone();
     let pending_store = store.clone();
     let owner = Weak::from(owner);
@@ -473,11 +603,9 @@ fn start_download(
                 Ok(event) => {
                     (pending_store.emit)(event);
                     if let Some(status) = status.load() {
-                        status.addArrangedSubview(&secondary(
-                            "Download complete",
-                            15.0,
-                            status.mtm(),
-                        ));
+                        let message = text("Download complete", 15.0, status.mtm());
+                        unsafe { message.setTextColor(Some(&UIColor::whiteColor())) };
+                        status.addArrangedSubview(&message);
                     }
                 }
                 Err(failure) => {

@@ -39,6 +39,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(didPresentSearchController:))]
+        fn did_present(&self, _search: &UISearchController) {
+            if let Some(screen) = self.ivars().borrow().as_ref() {
+                screen.scroll_to_top();
+            }
+        }
+
         #[unsafe(method(willDismissSearchController:))]
         fn will_dismiss(&self, _search: &UISearchController) {
             if let Some(screen) = self.ivars().borrow().clone() {
@@ -48,6 +55,13 @@ define_class!(
                     field.setText(None);
                 }
                 screen.show_discovery();
+            }
+        }
+
+        #[unsafe(method(didDismissSearchController:))]
+        fn did_dismiss(&self, _search: &UISearchController) {
+            if let Some(screen) = self.ivars().borrow().as_ref() {
+                screen.scroll_to_top();
             }
         }
     }
@@ -95,7 +109,8 @@ fn search_controller(
             init
         ]
     };
-    let (scroll, content) = page(&controller, "Search", 17.0, insets(17.0, 24.0, 24.0, 24.0));
+    let (scroll, content) = page(&controller, "Search", 23.0, insets(24.0, 32.0, 24.0, 32.0));
+    tab_title(&controller, "Search");
     controller.setDefinesPresentationContext(true);
     let search =
         UISearchController::initWithSearchResultsController(UISearchController::alloc(mtm), None);
@@ -105,7 +120,7 @@ fn search_controller(
     search.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     search
         .searchBar()
-        .setPlaceholder(Some(&NSString::from_str("Titles and authors")));
+        .setPlaceholder(Some(&NSString::from_str("Search Z-Library")));
     let bar = search.searchBar();
     bar.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     let field = bar.searchTextField();
@@ -170,6 +185,14 @@ fn search_controller(
 }
 
 impl SearchScreen {
+    fn scroll_to_top(&self) {
+        if let Some(scroll) = self.scroll.load() {
+            scroll.layoutIfNeeded();
+            let inset = scroll.adjustedContentInset();
+            scroll.setContentOffset(objc2_core_foundation::CGPoint::new(-inset.left, -inset.top));
+        }
+    }
+
     fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.query.borrow_mut().clear();
@@ -207,21 +230,20 @@ impl SearchScreen {
         let mtm = content.mtm();
         if page == 1 {
             remove_content(&content);
-            if let Some(scroll) = self.scroll.load() {
-                scroll.scrollRectToVisible_animated(
-                    objc2_core_foundation::CGRect::new(
-                        objc2_core_foundation::CGPoint::ZERO,
-                        objc2_core_foundation::CGSize::new(1.0, 1.0),
-                    ),
-                    false,
-                );
-            }
+            self.scroll_to_top();
         } else if let Some(more) = content.arrangedSubviews().lastObject() {
             content.removeArrangedSubview(&more);
             more.removeFromSuperview();
         }
-        let pending = loading(mtm);
-        content.addArrangedSubview(&pending);
+        let pending = if page == 1
+            && let Some(scroll) = self.scroll.load()
+        {
+            page_loading(&scroll, &content)
+        } else {
+            let pending = padded(&loading(mtm), insets(16.0, 0.0, 16.0, 0.0));
+            content.addArrangedSubview(&pending);
+            pending.into_super()
+        };
         let pending = Weak::from(&*pending);
         let generation = self.generation.get();
         let query = self.query.borrow().clone();
@@ -271,12 +293,11 @@ impl SearchScreen {
                         ));
                     }
                     Ok(results) => {
-                        if page == 1 {
-                            content.addArrangedSubview(&heading("Books", 25.0, mtm));
-                        }
+                        let rows = vertical(13.0, mtm);
                         for book in &results.books {
-                            content.addArrangedSubview(&book_row(&screen.store, &owner, book));
+                            rows.addArrangedSubview(&book_row(&screen.store, &owner, book));
                         }
+                        content.addArrangedSubview(&rows);
                         if let Some(next) = results.pagination.next_page.filter(|&next| next > page)
                         {
                             let weak = Rc::downgrade(&screen);
@@ -328,7 +349,7 @@ impl SearchScreen {
             ("Recently Searched", false, history.queries.is_empty()),
             ("Recently Viewed", true, history.viewed.is_empty()),
         ] {
-            let section = vertical(12.0, mtm);
+            let section = vertical(13.0, mtm);
             let header = horizontal(10.0, mtm);
             header.addArrangedSubview(&heading(title, 24.0, mtm));
             section.addArrangedSubview(&header);
@@ -363,9 +384,25 @@ impl SearchScreen {
                     },
                     mtm,
                 );
+                if let Some(config) = clear.configuration() {
+                    config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
+                    let font =
+                        UIFont::systemFontOfSize_weight(15.0, unsafe { UIFontWeightRegular });
+                    config.setAttributedTitle(Some(&styled(
+                        "Clear",
+                        &font,
+                        &UIColor::labelColor(),
+                    )));
+                    clear.setConfiguration(Some(&config));
+                }
+                clear.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Trailing);
                 clear
                     .widthAnchor()
-                    .constraintEqualToConstant(66.0)
+                    .constraintEqualToConstant(52.0)
+                    .setActive(true);
+                clear
+                    .heightAnchor()
+                    .constraintEqualToConstant(36.0)
                     .setActive(true);
                 header.addArrangedSubview(&clear);
                 if viewed {
@@ -386,8 +423,16 @@ impl SearchScreen {
         let text = query.to_owned();
         let weak = Rc::downgrade(self);
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        configuration.setImage(symbol("magnifyingglass", 14.0).as_deref());
-        configuration.setImagePadding(9.0);
+        let icon = symbol("magnifyingglass", 15.0).map(|image| {
+            image.imageWithTintColor_renderingMode(
+                &UIColor::secondaryLabelColor(),
+                objc2_ui_kit::UIImageRenderingMode::AlwaysOriginal,
+            )
+        });
+        configuration.setImage(icon.as_deref());
+        configuration.setImagePadding(8.0);
+        configuration.setContentInsets(insets(0.0, 5.0, 0.0, 0.0));
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
         configuration.setTitle(Some(&NSString::from_str(query)));
         let button = UIButton::buttonWithConfiguration_primaryAction(
             &configuration,
@@ -400,9 +445,11 @@ impl SearchScreen {
                 mtm,
             )),
         );
-        button.setContentHorizontalAlignment(
-            objc2_ui_kit::UIControlContentHorizontalAlignment::Leading,
-        );
+        button.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(42.0)
+            .setActive(true);
         button
     }
 
@@ -430,9 +477,10 @@ impl SearchScreen {
         };
         let mtm = owner.mtm();
         remove_content(&content);
-        content.addArrangedSubview(&heading("Discover", 28.0, mtm));
         match self.discovery.borrow().as_ref() {
-            None => content.addArrangedSubview(&loading(mtm)),
+            None => {
+                content.addArrangedSubview(&padded(&loading(mtm), insets(20.0, 0.0, 20.0, 0.0)))
+            }
             Some(Err(_)) => {
                 content.addArrangedSubview(&secondary(
                     "Discovery couldn’t load. You can still search for a book.",
@@ -456,9 +504,34 @@ impl SearchScreen {
                     content.addArrangedSubview(&secondary("No books available.", 15.0, mtm));
                     return;
                 }
-                let count = books.len().min(10);
-                content.addArrangedSubview(&shelf(&self.store, &owner, &books[..count], 106.0));
-                let authors = vertical(4.0, mtm);
+                let featured = vertical(10.0, mtm);
+                featured.setDirectionalLayoutMargins(insets(14.0, 16.0, 16.0, 16.0));
+                featured.setLayoutMarginsRelativeArrangement(true);
+                featured.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
+                featured.layer().setCornerRadius(18.0);
+                featured.addArrangedSubview(&heading("Most Popular", 23.0, mtm));
+                let covers = horizontal(10.0, mtm);
+                covers.setDistribution(objc2_ui_kit::UIStackViewDistribution::FillEqually);
+                for book in books.iter().take(3) {
+                    let tile = vertical(0.0, mtm);
+                    let cover = cover_view(&self.store, book, 99.0, 119.0, mtm);
+                    tile.setAlignment(UIStackViewAlignment::Center);
+                    tile.addArrangedSubview(&cover);
+                    book_hit_area(&self.store, &owner, book, &cover, &tile);
+                    covers.addArrangedSubview(&tile);
+                }
+                featured.addArrangedSubview(&covers);
+                content.addArrangedSubview(&featured);
+                if books.len() > 3 {
+                    let discovery = vertical(13.0, mtm);
+                    discovery.addArrangedSubview(&heading("Discover", 26.0, mtm));
+                    for book in books.iter().skip(3).take(3) {
+                        discovery.addArrangedSubview(&book_row(&self.store, &owner, book));
+                    }
+                    content.addArrangedSubview(&discovery);
+                }
+                let authors = vertical(7.0, mtm);
+                authors.addArrangedSubview(&heading("Authors in Most Popular", 24.0, mtm));
                 let mut seen = HashSet::new();
                 for author in books
                     .iter()
@@ -468,8 +541,7 @@ impl SearchScreen {
                 {
                     authors.addArrangedSubview(&self.query_button(author, mtm));
                 }
-                if authors.arrangedSubviews().count() > 0 {
-                    content.addArrangedSubview(&heading("Popular Authors", 24.0, mtm));
+                if !seen.is_empty() {
                     content.addArrangedSubview(&authors);
                 }
             }
