@@ -13,7 +13,7 @@ use block2::RcBlock;
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use lectio_core::library::{Collection, Tab};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSString, NSURL,
@@ -27,8 +27,8 @@ use objc2_ui_kit::{
     UIDocumentPickerViewController, UIFontWeightBold, UIModalPresentationStyle,
     UIModalTransitionStyle, UINavigationController, UINavigationControllerDelegate,
     UINavigationItemLargeTitleDisplayMode, UITabBarController, UITabBarControllerDelegate,
-    UITabBarItem, UIView, UIViewAutoresizing, UIViewController, UIViewControllerTransition,
-    UIZoomTransitionSourceViewProviderContext,
+    UITabBarItem, UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewController,
+    UIViewControllerTransition, UIZoomTransitionSourceViewProviderContext,
 };
 use objc2_uniform_type_identifiers::UTType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -188,7 +188,33 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         });
     }
     match (reading, presented) {
-        (true, true) => tabs.dismissViewControllerAnimated_completion(true, None),
+        // 动画的模态退场在整段过渡里吞掉触摸，书已经露出来了第一下点按却没反应。
+        // 改成立刻退场，再让一张不接触摸的快照淡出。
+        (true, true) => {
+            let snapshot = tabs
+                .view()
+                .and_then(|view| view.snapshotViewAfterScreenUpdates(false));
+            tabs.dismissViewControllerAnimated_completion(false, None);
+            let Some(snapshot) = snapshot else {
+                return;
+            };
+            let Some(window) = root.view().and_then(|view| view.window()) else {
+                return;
+            };
+            snapshot.setUserInteractionEnabled(false);
+            window.addSubview(&snapshot);
+            let fading = snapshot.clone();
+            let fade = RcBlock::new(move || fading.setAlpha(0.0));
+            let remove = RcBlock::new(move |_: Bool| snapshot.removeFromSuperview());
+            UIView::animateWithDuration_delay_options_animations_completion(
+                0.35,
+                0.0,
+                UIViewAnimationOptions::CurveEaseInOut,
+                &fade,
+                Some(&remove),
+                mtm,
+            );
+        }
         // 启动时直接盖上，不要过渡：否则先露出一帧空白的 GPUI 视图。
         (false, false) => root.presentViewController_animated_completion(&tabs, built, None),
         _ => {}
