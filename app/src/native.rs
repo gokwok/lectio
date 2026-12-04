@@ -1,6 +1,6 @@
 //! 原生 UIKit 视图层。GPUI 画不到原生视图上面，所以玻璃按钮和按钮上的图标、菜单、分享面板、
-//! 目录、搜索和设置三个面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
-//! 用户的操作作为 `Event` 交回 Reader。
+//! 目录、搜索和设置三个面板，还有卷页（Curl）的翻页控制器都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，
+//! 这里只留 UIKit 自己必须持有的东西；用户的操作作为 `Event` 交回 Reader。
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -11,12 +11,13 @@ use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEnti
 use lectio_core::flow::Locator;
 use lectio_core::library::PageTurn;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+    msg_send, sel,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGLineCap, CGLineJoin};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGImage, CGLineCap, CGLineJoin};
 use objc2_foundation::{
     NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSRange, NSString,
 };
@@ -30,18 +31,23 @@ use objc2_ui_kit::{
     UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
     UIContextMenuConfigurationElementOrder, UIControlEvents, UICornerConfiguration, UIEdgeInsets,
     UIEvent, UIFont, UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightBold,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGlassEffect,
-    UIGlassEffectStyle, UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage,
+    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIGlassEffect, UIGlassEffectStyle,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage, UIImageOrientation,
     UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView,
-    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits,
-    UIPresentationController, UIScreen, UIScrollViewContentInsetAdjustmentBehavior,
-    UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
-    UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
-    UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
-    UITableViewDataSource, UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle,
-    UITextField, UITextInput, UIUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController,
-    UIVisualEffectView,
+    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UILongPressGestureRecognizer,
+    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
+    UIMenuOptions, UIMutableTraits, UIPageViewController, UIPageViewControllerDataSource,
+    UIPageViewControllerDelegate, UIPageViewControllerNavigationDirection,
+    UIPageViewControllerNavigationOrientation, UIPageViewControllerTransitionStyle,
+    UIPanGestureRecognizer, UIPresentationController, UIScreen,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
+    UIScrollViewKeyboardDismissMode, UISegmentedControl, UISheetPresentationControllerDetent,
+    UISlider, UITableView, UITableViewCell, UITableViewCellSelectionStyle,
+    UITableViewCellSeparatorStyle, UITableViewCellStyle, UITableViewDataSource,
+    UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle, UITapGestureRecognizer,
+    UITextField, UITextInput, UIUserInterfaceStyle, UIView, UIViewAnimationOptions,
+    UIViewAutoresizing, UIViewController, UIVisualEffectView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -74,6 +80,33 @@ pub enum Event {
     ClearRecentSearches,
     /// 点了一条搜索结果：命中从 `Locator` 起，到章内偏移 `end` 止。
     OpenHit(Locator, usize),
+    /// 手指拖起了一页，卷页开始。
+    CurlBegan,
+    /// 一次卷页落定；`completed` 为假时页面落回了原处。
+    CurlEnded {
+        forward: bool,
+        completed: bool,
+    },
+    /// 卷页接管触摸时页面上的一次点按，逻辑点。
+    PageTap(f32, f32),
+    /// 卷页接管触摸时按住引导条再拖，`f32` 是手指的 y。
+    PagePress(Press, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    Began,
+    Moved,
+    Ended,
+}
+
+/// 卷页要的三张整页图：当前页和前后各一页。书的两头没有的那一页是 None。
+pub struct CurlPages {
+    pub current: CFRetained<CGImage>,
+    pub before: Option<CFRetained<CGImage>>,
+    pub after: Option<CFRetained<CGImage>>,
+    /// 设备像素每点。
+    pub scale: f64,
 }
 
 /// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -156,6 +189,8 @@ struct Views {
     metal: Retained<UIView>,
     overlay: Retained<Overlay>,
     _controller: Retained<UIViewController>,
+    pages: Retained<UIPageViewController>,
+    curl: Retained<CurlSource>,
     close: Retained<UIButton>,
     bookmark: Retained<UIButton>,
     more: Retained<UIButton>,
@@ -262,11 +297,20 @@ fn interface_style(dark: bool) -> UIUserInterfaceStyle {
     }
 }
 
+/// 浮层里的卷页控制器（搜索框那一行借用这个类时没有），和此刻要不要把页面上的触摸交给它。
+struct OverlayState {
+    pages: Option<Retained<UIPageViewController>>,
+    capture: Cell<bool>,
+}
+
 define_class!(
     /// 盖在 Metal 视图上的透明浮层：点到空白处时 `hitTest` 返回 nil，触摸落回下面的 GPUI。
+    /// 卷页接管触摸时，按钮以外的触摸都交给翻页控制器正显示的那页：控制器的拖动手势只认落在它自己视图里的触摸，
+    /// 挂到 Metal 视图或更上层都不会开始；交给控制器的根视图也不行，那样每次拖动都被当成往回翻（原型实测）。
     #[unsafe(super(UIView))]
     #[thread_kind = MainThreadOnly]
     #[name = "LectioOverlay"]
+    #[ivars = OverlayState]
     struct Overlay;
 
     impl Overlay {
@@ -274,10 +318,27 @@ define_class!(
         fn hit_test(&self, point: CGPoint, event: Option<&UIEvent>) -> Option<Retained<UIView>> {
             let hit: Option<Retained<UIView>> =
                 unsafe { msg_send![super(self), hitTest: point, withEvent: event] };
-            hit.filter(|view| !std::ptr::eq(&**view, &**self))
+            self.touched(hit)
         }
     }
 );
+
+impl Overlay {
+    /// 按钮拿到落在自己上面的触摸；其余的卷页接管时交给翻页控制器正显示的那页，否则落回 GPUI。
+    fn touched(&self, hit: Option<Retained<UIView>>) -> Option<Retained<UIView>> {
+        let pages = self.ivars().pages.as_ref();
+        let button = hit.filter(|view| {
+            !std::ptr::eq(&**view, &**self)
+                && !pages
+                    .and_then(|pages| pages.viewIfLoaded())
+                    .is_some_and(|pages| view.isDescendantOfView(&pages))
+        });
+        if button.is_some() || !self.ivars().capture.get() {
+            return button;
+        }
+        pages?.viewControllers()?.firstObject()?.viewIfLoaded()
+    }
+}
 
 fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -287,16 +348,71 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
     // SAFETY: gpui-pre-ios 交出来的窗口句柄就是它的 Metal 视图，窗口在它就在。
     let metal = unsafe { Retained::retain(handle.ui_view.as_ptr().cast::<UIView>()) }?;
     let superview = metal.superview()?;
+    let pages = unsafe {
+        UIPageViewController::initWithTransitionStyle_navigationOrientation_options(
+            UIPageViewController::alloc(mtm),
+            UIPageViewControllerTransitionStyle::PageCurl,
+            UIPageViewControllerNavigationOrientation::Horizontal,
+            None,
+        )
+    };
+    let overlay = Overlay::alloc(mtm).set_ivars(OverlayState {
+        pages: Some(pages.clone()),
+        capture: Cell::new(false),
+    });
     let overlay: Retained<Overlay> =
-        unsafe { msg_send![Overlay::alloc(mtm), initWithFrame: metal.frame()] };
-    overlay.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
-    );
+        unsafe { msg_send![super(overlay), initWithFrame: metal.frame()] };
+    let fill = UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight;
+    overlay.setAutoresizingMask(fill);
     // 按钮的下拉菜单沿响应链找视图控制器来弹出。浮层是 Metal 视图的兄弟，不在 GPUI 控制器的视图里，
     // 没有自己的控制器时菜单根本不出来（原型实测）。也不挂成 GPUI 控制器的子控制器：那样子视图会落在父视图外面。
     let controller = UIViewController::new(mtm);
     controller.setView(Some(&overlay));
     superview.insertSubview_aboveSubview(&overlay, &metal);
+
+    // 卷页控制器垫在按钮底下，平时藏着，由 GPUI 画静止的页面；卷页时露出来，卷的是 Reader 画好的整页图。
+    let curl = CurlSource::alloc(mtm).set_ivars(CurlState {
+        slots: RefCell::new(None),
+        busy: Cell::new(false),
+        forward: Cell::new(true),
+        band: Cell::new(None),
+    });
+    let curl: Retained<CurlSource> = unsafe { msg_send![super(curl), init] };
+    pages.setDoubleSided(false);
+    pages.setDataSource(Some(ProtocolObject::from_ref(&*curl)));
+    pages.setDelegate(Some(ProtocolObject::from_ref(&*curl)));
+    controller.addChildViewController(&pages);
+    let pages_view = pages.view()?;
+    pages_view.setFrame(overlay.bounds());
+    pages_view.setAutoresizingMask(fill);
+    pages_view.setHidden(true);
+    overlay.addSubview(&pages_view);
+    pages.didMoveToParentViewController(Some(&controller));
+    // 控制器自己的点按只在页边翻页，不要它：点哪里做什么由 Reader 的三分区和引导条定。拖动手势留着。
+    for recognizer in pages.gestureRecognizers() {
+        if !recognizer.isKindOfClass(UIPanGestureRecognizer::class()) {
+            recognizer.setEnabled(false);
+        }
+    }
+    let tap = unsafe {
+        UITapGestureRecognizer::initWithTarget_action(
+            UITapGestureRecognizer::alloc(mtm),
+            Some(&curl),
+            Some(sel!(tapped:)),
+        )
+    };
+    pages_view.addGestureRecognizer(&tap);
+    // 引导条上的长按：开始时其余手势（翻页控制器的拖动）都让位，之后跟着手指换行。只在按在引导条上时开始。
+    let press = unsafe {
+        UILongPressGestureRecognizer::initWithTarget_action(
+            UILongPressGestureRecognizer::alloc(mtm),
+            Some(&curl),
+            Some(sel!(pressed:)),
+        )
+    };
+    press.setMinimumPressDuration(LONG_PRESS);
+    press.setDelegate(Some(ProtocolObject::from_ref(&*curl)));
+    pages_view.addGestureRecognizer(&press);
 
     let glass_button = |name: &str| {
         UIButton::buttonWithConfiguration_primaryAction(
@@ -334,11 +450,352 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         metal,
         overlay,
         _controller: controller,
+        pages,
+        curl,
         close,
         bookmark,
         more,
         chrome: None,
     })
+}
+
+/// 和 GPUI 那边（`reader::LONG_PRESS`）一样，按住这么久才算长按。
+const LONG_PRESS: f64 = 0.5;
+/// UIKit 代码翻页的卷曲要 430ms 左右，Apple 图书点按翻页约 280ms（录屏 6.12–6.48 秒）。
+/// 卷页时把控制器视图图层的时钟调快，拖动跟着手指走，不受影响。
+const TAP_CURL_SPEED: f32 = 1.55;
+/// 往前翻完时，UIKit 在一帧里撤掉离开那页压在左边缘的阴影，Apple 图书是淡出的。
+/// 照模拟器录屏量出的剖面重画一条，在这段时间里淡掉：左边 10 个像素（页边本身）以外，每 2pt 一个透明度。
+/// 这道阴影不是纯黑：同一处在 Calm 上暗 38%、在 Quiet 上只暗 31%，两个主题一起拟合出来是
+/// 35/255 的灰，两边的残差都在 2/255 以内（纯黑要差到 7/255）。
+const EDGE_SHADOW: [f64; 26] = [
+    0.472, 0.446, 0.417, 0.389, 0.353, 0.319, 0.289, 0.26, 0.235, 0.208, 0.184, 0.165, 0.145,
+    0.128, 0.11, 0.096, 0.081, 0.067, 0.056, 0.044, 0.039, 0.029, 0.022, 0.015, 0.007, 0.0,
+];
+const EDGE_SHADOW_WHITE: f64 = 35.0 / 255.0;
+const EDGE_SHADOW_LEFT: f64 = 10.0 / 3.0;
+const EDGE_SHADOW_STEP: f64 = 2.0;
+const EDGE_SHADOW_FADE: f64 = 0.12;
+
+/// 翻页控制器手上的三页。数据源只认当前页：卷页落定后控制器停在新的一页上，Reader 换上新的三页之前，
+/// 往哪边都翻不动。
+struct CurlSlots {
+    current: Retained<UIViewController>,
+    before: Option<Retained<UIViewController>>,
+    after: Option<Retained<UIViewController>>,
+}
+
+struct CurlState {
+    slots: RefCell<Option<CurlSlots>>,
+    /// 一次卷页开始到 `hide_curl` 之间。这时不换页，也不开始新的卷页。
+    busy: Cell<bool>,
+    forward: Cell<bool>,
+    /// Line Guide 引导条的上下边，逻辑点。
+    band: Cell<Option<(f64, f64)>>,
+}
+
+define_class!(
+    /// 卷页控制器的数据源和代理，也接页面上的点按和长按。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioCurl"]
+    #[ivars = CurlState]
+    struct CurlSource;
+
+    unsafe impl NSObjectProtocol for CurlSource {}
+
+    unsafe impl UIPageViewControllerDataSource for CurlSource {
+        #[unsafe(method_id(pageViewController:viewControllerBeforeViewController:))]
+        fn before(
+            &self,
+            _pages: &UIPageViewController,
+            controller: &UIViewController,
+        ) -> Option<Retained<UIViewController>> {
+            self.neighbour(controller, false)
+        }
+
+        #[unsafe(method_id(pageViewController:viewControllerAfterViewController:))]
+        fn after(
+            &self,
+            _pages: &UIPageViewController,
+            controller: &UIViewController,
+        ) -> Option<Retained<UIViewController>> {
+            self.neighbour(controller, true)
+        }
+    }
+
+    unsafe impl UIPageViewControllerDelegate for CurlSource {
+        #[unsafe(method(pageViewController:willTransitionToViewControllers:))]
+        fn will_transition(
+            &self,
+            pages: &UIPageViewController,
+            pending: &NSArray<UIViewController>,
+        ) {
+            let forward = self.ivars().slots.borrow().as_ref().is_some_and(|slots| {
+                slots.after.as_deref().zip(pending.firstObject().as_deref()).is_some_and(
+                    |(after, pending)| std::ptr::eq(after, pending),
+                )
+            });
+            self.ivars().forward.set(forward);
+            self.ivars().busy.set(true);
+            if let Some(view) = pages.viewIfLoaded() {
+                view.setHidden(false);
+            }
+            emit(Event::CurlBegan);
+        }
+
+        #[unsafe(method(pageViewController:didFinishAnimating:previousViewControllers:transitionCompleted:))]
+        fn did_finish(
+            &self,
+            _pages: &UIPageViewController,
+            _finished: bool,
+            _previous: &NSArray<UIViewController>,
+            completed: bool,
+        ) {
+            let forward = self.ivars().forward.get();
+            if forward && completed {
+                soften_edge_shadow();
+            }
+            emit(Event::CurlEnded { forward, completed });
+        }
+    }
+
+    unsafe impl UIGestureRecognizerDelegate for CurlSource {
+        #[unsafe(method(gestureRecognizerShouldBegin:))]
+        fn should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
+            let y = recognizer.locationInView(recognizer.view().as_deref()).y;
+            self.ivars()
+                .band
+                .get()
+                .is_some_and(|(top, bottom)| (top..bottom).contains(&y))
+        }
+    }
+
+    impl CurlSource {
+        #[unsafe(method(tapped:))]
+        fn tapped(&self, recognizer: &UITapGestureRecognizer) {
+            let point = recognizer.locationInView(recognizer.view().as_deref());
+            emit(Event::PageTap(point.x as f32, point.y as f32));
+        }
+
+        #[unsafe(method(pressed:))]
+        fn pressed(&self, recognizer: &UILongPressGestureRecognizer) {
+            let y = recognizer.locationInView(recognizer.view().as_deref()).y as f32;
+            let press = match recognizer.state() {
+                UIGestureRecognizerState::Began => Press::Began,
+                UIGestureRecognizerState::Changed => Press::Moved,
+                _ => Press::Ended,
+            };
+            emit(Event::PagePress(press, y));
+        }
+    }
+);
+
+impl CurlSource {
+    fn neighbour(
+        &self,
+        controller: &UIViewController,
+        forward: bool,
+    ) -> Option<Retained<UIViewController>> {
+        let slots = self.ivars().slots.borrow();
+        let slots = slots
+            .as_ref()
+            .filter(|slots| std::ptr::eq(&*slots.current, controller))?;
+        if forward {
+            slots.after.clone()
+        } else {
+            slots.before.clone()
+        }
+    }
+}
+
+/// 卷页控制器和它的数据源。只短暂借用 `VIEWS`：交给 UIKit 的调用可能同步回调进来。
+fn curl_views() -> Option<(Retained<UIPageViewController>, Retained<CurlSource>)> {
+    VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.pages.clone(), views.curl.clone()))
+    })
+}
+
+/// 换上新的三页。卷页途中不换，返回 false。
+pub fn set_curl_pages(curl_pages: CurlPages) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some((pages, curl)) = curl_views() else {
+        return false;
+    };
+    if curl.ivars().busy.get() {
+        return false;
+    }
+    let page = |image: &CGImage| {
+        let controller = UIViewController::new(mtm);
+        let image = UIImage::imageWithCGImage_scale_orientation(
+            image,
+            curl_pages.scale,
+            UIImageOrientation::Up,
+        );
+        let image_view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+        if let Some(view) = controller.view() {
+            image_view.setFrame(view.bounds());
+            image_view.setAutoresizingMask(
+                UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+            );
+            view.addSubview(&image_view);
+        }
+        controller
+    };
+    let slots = CurlSlots {
+        current: page(&curl_pages.current),
+        before: curl_pages.before.as_deref().map(page),
+        after: curl_pages.after.as_deref().map(page),
+    };
+    let current = slots.current.clone();
+    *curl.ivars().slots.borrow_mut() = Some(slots);
+    pages.setViewControllers_direction_animated_completion(
+        Some(&NSArray::from_retained_slice(&[current])),
+        UIPageViewControllerNavigationDirection::Forward,
+        false,
+        None,
+    );
+    true
+}
+
+/// 点按翻页：代码驱动的卷页。那边没有页或正在卷页时返回 false。
+pub fn curl_turn(forward: bool) -> bool {
+    let Some((pages, curl)) = curl_views() else {
+        return false;
+    };
+    let state = curl.ivars();
+    if state.busy.get() {
+        return false;
+    }
+    let target = state.slots.borrow().as_ref().and_then(|slots| {
+        if forward {
+            slots.after.clone()
+        } else {
+            slots.before.clone()
+        }
+    });
+    let (Some(target), Some(view)) = (target, pages.viewIfLoaded()) else {
+        return false;
+    };
+    state.busy.set(true);
+    state.forward.set(forward);
+    view.setHidden(false);
+    let layer: Retained<AnyObject> = unsafe { msg_send![&*view, layer] };
+    let _: () = unsafe { msg_send![&*layer, setSpeed: TAP_CURL_SPEED] };
+    let done = RcBlock::new(move |finished: Bool| {
+        let _: () = unsafe { msg_send![&*layer, setSpeed: 1.0f32] };
+        if forward && finished.as_bool() {
+            soften_edge_shadow();
+        }
+        emit(Event::CurlEnded {
+            forward,
+            completed: finished.as_bool(),
+        });
+    });
+    let direction = if forward {
+        UIPageViewControllerNavigationDirection::Forward
+    } else {
+        UIPageViewControllerNavigationDirection::Reverse
+    };
+    pages.setViewControllers_direction_animated_completion(
+        Some(&NSArray::from_retained_slice(&[target])),
+        direction,
+        true,
+        Some(&done),
+    );
+    true
+}
+
+/// 卷页落定、GPUI 已经画出同样的页面之后，藏起翻页控制器。
+pub fn hide_curl() {
+    let Some((pages, curl)) = curl_views() else {
+        return;
+    };
+    curl.ivars().busy.set(false);
+    if let Some(view) = pages.viewIfLoaded() {
+        view.setHidden(true);
+    }
+}
+
+/// 卷页时页面上的触摸归翻页控制器，否则归 GPUI。
+pub fn set_curl_capture(capture: bool) {
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow().as_ref() {
+            views.overlay.ivars().capture.set(capture);
+        }
+    });
+}
+
+/// Line Guide 引导条此刻的上下边（逻辑点）：卷页接管触摸时，长按落在这里才拖引导条。
+pub fn set_guide_band(band: Option<(f32, f32)>) {
+    let Some((_, curl)) = curl_views() else {
+        return;
+    };
+    curl.ivars()
+        .band
+        .set(band.map(|(top, bottom)| (f64::from(top), f64::from(bottom))));
+}
+
+fn soften_edge_shadow() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((overlay, pages)) = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.overlay.clone(), views.pages.view()?))
+    }) else {
+        return;
+    };
+    let width = EDGE_SHADOW_STEP * (EDGE_SHADOW.len() - 1) as f64;
+    // 一点高的横条，每个设备像素一列，照 CAGradientLayer 在均匀分布的色标之间线性插值。
+    let renderer = UIGraphicsImageRenderer::initWithSize(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(width, 1.0),
+    );
+    let scale = overlay
+        .window()
+        .map_or(3.0, |window| window.screen().scale());
+    let columns = (width * scale).round() as usize;
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        let last = EDGE_SHADOW.len() - 1;
+        for column in 0..columns {
+            let at = (column as f64 + 0.5) / columns as f64 * last as f64;
+            let (index, t) = (at.floor() as usize, at.fract());
+            let next = EDGE_SHADOW[(index + 1).min(last)];
+            let alpha = EDGE_SHADOW[index] + (next - EDGE_SHADOW[index]) * t;
+            UIColor::colorWithWhite_alpha(EDGE_SHADOW_WHITE, alpha).setFill();
+            UIBezierPath::bezierPathWithRect(CGRect::new(
+                CGPoint::new(column as f64 / scale, 0.0),
+                CGSize::new(1.0 / scale, 1.0),
+            ))
+            .fill();
+        }
+    });
+    // SAFETY: 绘制块只在这次调用里同步执行。
+    let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+    let shadow = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+    shadow.setFrame(CGRect::new(
+        CGPoint::new(EDGE_SHADOW_LEFT, 0.0),
+        CGSize::new(width, overlay.bounds().size.height),
+    ));
+    overlay.insertSubview_aboveSubview(&shadow, &pages);
+    let fading = shadow.clone();
+    let fade = RcBlock::new(move || fading.setAlpha(0.0));
+    let removed = shadow.clone();
+    let remove = RcBlock::new(move |_: Bool| removed.removeFromSuperview());
+    UIView::animateWithDuration_delay_options_animations_completion(
+        EDGE_SHADOW_FADE,
+        0.0,
+        UIViewAnimationOptions::CurveLinear,
+        &fade,
+        Some(&remove),
+        mtm,
+    );
 }
 
 /// “…”菜单，照录屏第 16 秒：上面一排 Line Guide、Share，下面 Contents、Search Book、Themes & Settings。
@@ -1136,7 +1593,11 @@ pub fn open_search(search: Search) {
 /// 建好搜索框和 ✕，竖直位置交给自动布局：平时贴底，键盘起来时跟着键盘顶走，动画也随键盘。
 fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker) -> SearchBar {
     // 框两边的空白不挡列表：透明浮层只把落在框和 ✕ 上的触摸留下。
-    let row: Retained<Overlay> = unsafe { msg_send![Overlay::alloc(mtm), init] };
+    let row = Overlay::alloc(mtm).set_ivars(OverlayState {
+        pages: None,
+        capture: Cell::new(false),
+    });
+    let row: Retained<Overlay> = unsafe { msg_send![super(row), init] };
     row.setTranslatesAutoresizingMaskIntoConstraints(false);
     sheet.addSubview(&row);
     let keyboard = sheet.keyboardLayoutGuide();
@@ -2082,7 +2543,7 @@ fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
         if turn == current {
             item.setState(UIMenuElementState::On);
         }
-        if turn != PageTurn::Slide {
+        if matches!(turn, PageTurn::FastFade | PageTurn::Scroll) {
             item.setAttributes(UIMenuElementAttributes::Disabled);
         }
         Retained::into_super(item)

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, SharedString, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    App, AppContext as _, Context, PlatformTextSystem, SharedString, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 
 #[cfg(target_os = "ios")]
@@ -35,6 +36,7 @@ impl Render for Message {
 fn open_main_window(
     book: Option<PathBuf>,
     library: &Path,
+    text_system: Arc<dyn PlatformTextSystem>,
     probe_log: Option<PathBuf>,
     cx: &mut App,
 ) {
@@ -46,7 +48,7 @@ fn open_main_window(
     };
     // 还没有书架和导入，书由环境变量指定；模拟器里用 SIMCTL_CHILD_LECTIO_BOOK 传入（见 app/ios/run-simulator.sh）。
     let reader = match book {
-        Some(path) => Reader::open(&path, library, cx),
+        Some(path) => Reader::open(&path, library, text_system, cx),
         None => Err(anyhow::anyhow!("没有指定要打开的书（LECTIO_BOOK）")),
     };
     let opened = match reader {
@@ -93,10 +95,13 @@ fn main() {
     let probe_log = std::env::var_os("LECTIO_PROBE")
         .filter(|value| value == "1")
         .map(|_| home.join("Documents/probe.log"));
-    gpui_platform::application().run(move |cx| {
+    // 平台交给 GPUI 之前先拿出它的文字系统：卷页的整页图要和 GPUI 用同一份字体、同一样的字形蒙版。
+    let platform = gpui_platform::current_platform(false);
+    let text_system = platform.text_system();
+    gpui::Application::with_platform(platform).run(move |cx| {
         #[cfg(target_os = "ios")]
         gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-        open_main_window(book, &library, probe_log, cx);
+        open_main_window(book, &library, text_system, probe_log, cx);
         #[cfg(target_os = "ios")]
         ios::install();
     });

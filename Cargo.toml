@@ -27,7 +27,7 @@ gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
 block2 = "0.6.2"
 objc2-core-foundation = "0.3.2"
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGPath"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage", "CGPath"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSIndexPath", "NSLocale", "NSObject", "NSRange", "NSString"] }
 # 版本和 gpui-pre-ios 用的一致；它从 iOS 26 SDK 生成，玻璃按钮、浮动 sheet 都有类型化的绑定。
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
@@ -57,6 +57,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIFeedbackGenerator",
     "UIFont",
     "UIFontDescriptor",
+    "UIGestureRecognizer",
     "UIGeometry",
     "UIGlassEffect",
     "UIGraphicsImageRenderer",
@@ -70,8 +71,11 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIKeyboardLayoutGuide",
     "UILabel",
     "UILayoutGuide",
+    "UILongPressGestureRecognizer",
     "UIMenu",
     "UIMenuElement",
+    "UIPageViewController",
+    "UIPanGestureRecognizer",
     "UIPresentationController",
     "UIResponder",
     "UIScene",
@@ -82,6 +86,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UISlider",
     "UITableView",
     "UITableViewCell",
+    "UITapGestureRecognizer",
     "UITextField",
     "UITextInput",
     "UITextInputTraits",

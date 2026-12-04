@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Result, anyhow};
 use gpui::{
     App, BoxShadow, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
-    IntoElement, Render, Rgba, SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem,
-    TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img, point,
-    prelude::*, px,
+    IntoElement, Pixels, PlatformTextSystem, Render, RenderImage, Rgba, SharedString, SpringConfig,
+    SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem,
+    canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
@@ -22,6 +22,8 @@ use crate::theme::{THEMES, Theme};
 
 mod chrome;
 #[cfg(target_os = "ios")]
+mod curl;
+#[cfg(target_os = "ios")]
 mod probe;
 mod search;
 
@@ -29,7 +31,8 @@ pub const FONT_SIZES: [f32; 9] = [14.0, 15.5, 17.0, 18.5, 20.2, 22.0, 24.0, 26.5
 const DEFAULT_FONT_STEP: usize = 4;
 /// Calm：录屏里阅读页用的就是它（第 52 秒的设置面板里它被选中），从它开始才能和参考帧逐像素对照。
 const DEFAULT_THEME: usize = 4;
-const DEFAULT_PAGE_TURN: PageTurn = PageTurn::Slide;
+/// 录屏第 77.5 秒的翻页方式菜单里勾着的是 Curl。
+const DEFAULT_PAGE_TURN: PageTurn = PageTurn::Curl;
 
 // 版心按 Apple 图书在 440×956pt 的 Pro Max 上的排法量出（.design/reference/apple-books/t008、t004）：
 // 正文字号 20.2pt 时每行 19 个汉字，行距 32.67pt，段距 12.7pt，首行基线约在 y=138。
@@ -147,6 +150,7 @@ pub struct Reader {
     anchor: Locator,
     turn: Turn,
     page_width: f32,
+    page_height: f32,
     overlay: Overlay,
     overlay_from: Overlay,
     overlay_changed: Instant,
@@ -165,10 +169,20 @@ pub struct Reader {
     search: search::Search,
     /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
     mark: Option<(usize, Range<usize>)>,
+    #[cfg(target_os = "ios")]
+    curl: curl::Curl,
 }
 
 impl Reader {
-    pub fn open(path: &Path, library_path: &Path, cx: &App) -> Result<Reader> {
+    /// `text_system` 是 GPUI 窗口用的那个平台文字系统：卷页的整页图要它的字形蒙版。
+    pub fn open(
+        path: &Path,
+        library_path: &Path,
+        #[cfg_attr(not(target_os = "ios"), expect(unused_variables))] text_system: Arc<
+            dyn PlatformTextSystem,
+        >,
+        cx: &App,
+    ) -> Result<Reader> {
         let epub = Epub::open(path)?;
         let book_id = book_id(path)?;
         let library = Library::open(library_path)?;
@@ -235,6 +249,7 @@ impl Reader {
                 last_frame: now,
             },
             page_width: 440.0,
+            page_height: 956.0,
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
@@ -255,6 +270,8 @@ impl Reader {
                 task: Task::ready(()),
             },
             mark: None,
+            #[cfg(target_os = "ios")]
+            curl: curl::Curl::new(text_system, now),
         })
     }
 
@@ -502,12 +519,41 @@ impl Reader {
         from + (to - from) * eased
     }
 
+    /// 点按和引导条走出页面带出来的翻页，照设置里的翻页方式。`by_hand` 的翻页收起界面栏。
+    /// 卷页只在 iPhone 上有，Mac 上的调试窗口照横滑翻。
+    fn turn(&mut self, forward: bool, by_hand: bool) {
+        if by_hand && self.overlay == Overlay::Chrome {
+            self.set_overlay(Overlay::None);
+        }
+        #[cfg(target_os = "ios")]
+        if self.page_turn == PageTurn::Curl {
+            self.queue_curl(forward);
+            return;
+        }
+        // 上一次翻页还在走就又点了一下：让它落定，新的一页从屏幕边上进来，每一下都翻一页。
+        self.turn.offset = 0.0;
+        self.turn_page(forward, 0.0);
+    }
+
+    /// 横滑翻页：换到相邻一页，让页面从 `velocity` 起滑回原位。
     fn turn_page(&mut self, forward: bool, velocity: f32) {
         self.turn.velocity = velocity;
         self.turn.settling = true;
         self.turn.last_frame = Instant::now();
-        let Some(next) = self.step(self.at, forward) else {
+        if !self.land(forward) {
             return;
+        }
+        self.turn.offset += if forward {
+            self.page_width
+        } else {
+            -self.page_width
+        };
+    }
+
+    /// 换到相邻一页，去掉搜索标记。那边没有页时返回 false。
+    fn land(&mut self, forward: bool) -> bool {
+        let Some(next) = self.step(self.at, forward) else {
+            return false;
         };
         self.go_to(next);
         self.mark = None;
@@ -520,11 +566,12 @@ impl Reader {
         {
             self.guide = Some(last.start);
         }
-        self.turn.offset += if forward {
-            self.page_width
-        } else {
-            -self.page_width
-        };
+        true
+    }
+
+    /// 拖动是不是拖着页面横滑。卷页时拖动归 UIKit 的翻页控制器；它还没接管的那几帧里拖动不翻页。
+    fn drags_pages(&self) -> bool {
+        cfg!(not(target_os = "ios")) || self.page_turn == PageTurn::Slide
     }
 
     /// 点按或拖动翻页时界面栏随之收起；引导条走到页头页尾带出来的翻页不收。
@@ -565,8 +612,35 @@ impl Reader {
             self.guide = Some(line.start);
             return;
         }
-        self.turn.offset = 0.0;
-        self.turn_page(down, 0.0);
+        self.turn(down, false);
+    }
+
+    /// 引导条移到离 `y` 最近的一行（按住引导条后拖动）。
+    fn guide_to(&mut self, y: f32) {
+        let distance = |line: &&PageLine| (line.top - y).max(y - line.bottom).max(0.0);
+        if let Some(line) = self.page(self.at).and_then(|page| {
+            page.lines
+                .iter()
+                .filter(|line| line.start < line.end)
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        }) {
+            self.guide = Some(line.start);
+        }
+    }
+
+    /// Line Guide 在一页上的样子：框住 `line`，其余正文按压暗档位朝底色褪去；`strength` 是开关过渡中的显现程度。
+    fn band(&self, line: &PageLine, strength: f32) -> Band {
+        let (top, bottom) = Self::guide_band(line);
+        Band {
+            top,
+            bottom,
+            line: line.start..line.end,
+            veil: Rgba {
+                a: strength * self.dimming.fade(),
+                ..self.theme().background()
+            },
+            strength,
+        }
     }
 
     /// 引导条的上下边：比行框高出 1pt，量自录屏第 18 秒（第一行的行框是 114–146.7，引导条 113–145.7）。
@@ -604,21 +678,14 @@ impl Reader {
                     let start_y = self.turn.drag.as_ref().map_or(y, |drag| drag.start_y);
                     (top..bottom).contains(&start_y)
                 });
+                let drags_pages = self.drags_pages();
                 let Some(drag) = self.turn.drag.as_mut() else {
                     return;
                 };
                 let dx = x - drag.start_x;
                 let dy = y - drag.start_y;
                 if drag.guide {
-                    let distance = |line: &&PageLine| (line.top - y).max(y - line.bottom).max(0.0);
-                    if let Some(line) = self.page(self.at).and_then(|page| {
-                        page.lines
-                            .iter()
-                            .filter(|line| line.start < line.end)
-                            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-                    }) {
-                        self.guide = Some(line.start);
-                    }
+                    self.guide_to(y);
                     cx.notify();
                     return;
                 }
@@ -628,6 +695,9 @@ impl Reader {
                     }
                     if on_band && now.duration_since(drag.started) >= LONG_PRESS {
                         drag.guide = true;
+                        return;
+                    }
+                    if !drags_pages {
                         return;
                     }
                     // 和 Apple 图书一样，翻页途中开始的拖动先让上一页落定，再从这里拖：
@@ -716,22 +786,15 @@ impl Reader {
             return;
         }
         let third = self.page_width / 3.0;
-        let forward = if x < third {
-            false
+        if x < third {
+            self.turn(false, true);
         } else if x > 2.0 * third {
-            true
+            self.turn(true, true);
+        } else if self.overlay == Overlay::None {
+            self.set_overlay(Overlay::Chrome);
         } else {
-            let next = if self.overlay == Overlay::None {
-                Overlay::Chrome
-            } else {
-                Overlay::None
-            };
-            self.set_overlay(next);
-            return;
-        };
-        // 上一次翻页还在走就又点了一下：让它落定，新的一页从屏幕边上进来，每一下都翻一页。
-        self.turn.offset = 0.0;
-        self.turn_page_by_hand(forward, 0.0);
+            self.set_overlay(Overlay::None);
+        }
     }
 
     /// 推进一帧回弹，返回是否还要继续出帧。手指按着但还没拖动时，回弹照走。
@@ -814,175 +877,177 @@ impl Reader {
         })
     }
 
-    fn page_view(
+    /// 一页从底到顶要画的东西，`folio` 是页眉、页码的不透明度。插图要等 GPUI 解码好，没好的这一帧先不画，
+    /// 好了 GPUI 会再要一帧。
+    fn page_paint(
         &self,
         at: Position,
-        dx: f32,
-        folio_opacity: f32,
-        height: f32,
+        folio: f32,
         band: Option<Band>,
         mark: Option<Range<usize>>,
-    ) -> impl IntoElement + use<> {
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<Paint> {
+        let mut paint = Vec::new();
+        let Some(page) = self.page(at) else {
+            return paint;
+        };
         let theme = self.theme();
-        let pages = self.pages(at.spine).cloned();
-        let number = self.page_number(at);
-        let images: Vec<_> = pages
-            .as_ref()
-            .and_then(|pages| pages.get(at.page))
-            .map(|page| {
-                page.images
-                    .iter()
-                    .filter_map(|image| Some((self.images.get(&image.href)?.clone(), image.rect)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (text, muted, background) = (theme.text(), theme.muted(), theme.background());
-        div()
-            .absolute()
-            .top_0()
-            .left(px(dx))
-            .w(px(self.page_width))
-            .h(px(height))
-            .children(images.into_iter().map(|(image, rect)| {
-                img(image)
-                    .absolute()
-                    .left(px(rect.x))
-                    .top(px(rect.y))
-                    .w(px(rect.width))
-                    .h(px(rect.height))
-            }))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let Some(page) = pages.as_ref().and_then(|pages| pages.get(at.page)) else {
-                            return;
-                        };
-                        let paint_glyphs = |window: &mut Window, lines: Range<usize>| {
-                            for run in &page.runs {
-                                let color = match run.ink {
-                                    Ink::Text => text,
-                                    Ink::Grey(level) => theme.grey(level),
-                                    Ink::Muted => muted,
-                                };
-                                for glyph in &run.glyphs {
-                                    if !lines.contains(&glyph.offset) {
-                                        continue;
-                                    }
-                                    let origin = bounds.origin + point(px(glyph.x), px(glyph.y));
-                                    window
-                                        .paint_glyph(
-                                            origin,
-                                            FontId(run.font),
-                                            GlyphId(glyph.id),
-                                            px(run.size),
-                                            color.into(),
-                                        )
-                                        .ok();
-                                }
-                            }
-                        };
-                        // 搜索命中垫在字底下，像系统的查找高亮。
-                        if let Some(mark) = mark {
-                            for rect in
-                                page.rects(mark.start.max(page.start), mark.end.min(page.end))
-                            {
-                                window.paint_quad(
-                                    gpui::fill(
-                                        gpui::Bounds::new(
-                                            bounds.origin
-                                                + point(px(rect.x - 1.0), px(rect.y - 1.0)),
-                                            gpui::size(px(rect.width + 2.0), px(rect.height + 2.0)),
-                                        ),
-                                        Rgba {
-                                            r: 1.0,
-                                            g: 0.8,
-                                            b: 0.0,
-                                            a: 0.4,
-                                        },
-                                    )
-                                    .corner_radii(px(3.0)),
-                                );
-                            }
-                        }
-                        paint_glyphs(window, 0..usize::MAX);
-                        let Some(band) = band else {
-                            return;
-                        };
-                        // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
-                        let width = bounds.size.width;
-                        for (from, to) in [
-                            (CONTENT_TOP - 8.0, band.top),
-                            (band.bottom, height - CONTENT_BOTTOM + 8.0),
-                        ] {
-                            window.paint_quad(gpui::fill(
-                                gpui::Bounds::new(
-                                    bounds.origin + point(px(0.0), px(from)),
-                                    gpui::size(width, px(to - from)),
-                                ),
-                                band.veil,
-                            ));
-                        }
-                        // 引导条照录屏第 18 秒的亮度剖面：x 4–436 的胶囊，四周一圈软投影（下方最深、延到 9pt），
-                        // 条内顶上 9pt 渐暗，约 1pt 的亮边，条里是不透明的页面底色。GPUI 的投影不挖空元素本身，
-                        // 所以先铺底色再把这一行的字重画一遍。
-                        let rect = gpui::Bounds::new(
-                            bounds.origin + point(px(4.0), px(band.top)),
-                            gpui::size(width - px(8.0), px(band.bottom - band.top)),
-                        );
-                        let radius = gpui::Corners::all(px((band.bottom - band.top) / 2.0));
-                        let black = |alpha: f32| gpui::hsla(0.0, 0.0, 0.0, alpha * band.strength);
-                        window.paint_drop_shadows(
-                            rect,
-                            radius,
-                            &[BoxShadow {
-                                color: black(0.065),
-                                offset: point(px(0.0), px(3.0)),
-                                blur_radius: px(5.0),
-                                spread_radius: px(0.0),
-                                inset: false,
-                            }],
-                        );
-                        window.paint_quad(gpui::fill(rect, background).corner_radii(radius));
-                        paint_glyphs(window, band.line);
-                        window.paint_quad(
-                            gpui::fill(
-                                rect,
-                                gpui::linear_gradient(
-                                    180.0,
-                                    gpui::linear_color_stop(black(0.035), 0.0),
-                                    gpui::linear_color_stop(black(0.0), 0.28),
-                                ),
-                            )
-                            .corner_radii(radius),
-                        );
-                        window.paint_quad(
-                            gpui::outline(
-                                rect,
-                                gpui::hsla(0.0, 0.0, 1.0, 0.6 * band.strength),
-                                gpui::BorderStyle::Solid,
-                            )
-                            .corner_radii(radius),
-                        );
+        for image in &page.images {
+            let Some(decoded) = self
+                .images
+                .get(&image.href)
+                .and_then(|source| source.clone().use_render_image(window, cx))
+            else {
+                continue;
+            };
+            paint.push(Paint::Image {
+                image: decoded,
+                rect: image.rect,
+            });
+        }
+        // 搜索命中垫在字底下，像系统的查找高亮。
+        if let Some(mark) = mark {
+            for rect in page.rects(mark.start.max(page.start), mark.end.min(page.end)) {
+                paint.push(Paint::Quad {
+                    rect: Rect {
+                        x: rect.x - 1.0,
+                        y: rect.y - 1.0,
+                        width: rect.width + 2.0,
+                        height: rect.height + 2.0,
                     },
-                )
-                .absolute()
-                .size_full(),
-            )
-            .when(folio_opacity > 0.0, |page| {
-                page.child(
-                    centered_line(HEADER_Y, 14.0)
-                        .text_color(muted)
-                        .opacity(folio_opacity)
-                        .child(self.title.clone()),
-                )
-                .children(number.map(|number| {
-                    centered_line(FOLIO_Y, 14.0)
-                        .text_color(muted)
-                        .opacity(folio_opacity)
-                        .child(number.to_string())
-                }))
-            })
+                    radius: 3.0,
+                    fill: Fill::Solid(Rgba {
+                        r: 1.0,
+                        g: 0.8,
+                        b: 0.0,
+                        a: 0.4,
+                    }),
+                    border: None,
+                });
+            }
+        }
+        let glyphs = |paint: &mut Vec<Paint>, lines: &Range<usize>| {
+            for run in &page.runs {
+                let glyphs: Vec<(u32, f32, f32)> = run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| lines.contains(&glyph.offset))
+                    .map(|glyph| (glyph.id, glyph.x, glyph.y))
+                    .collect();
+                if glyphs.is_empty() {
+                    continue;
+                }
+                let color = match run.ink {
+                    Ink::Text => theme.text(),
+                    Ink::Grey(level) => theme.grey(level),
+                    Ink::Muted => theme.muted(),
+                };
+                paint.push(Paint::Glyphs {
+                    font: run.font,
+                    size: run.size,
+                    color,
+                    glyphs,
+                });
+            }
+        };
+        glyphs(&mut paint, &(0..usize::MAX));
+        if let Some(band) = band {
+            let width = self.page_width;
+            // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
+            for (from, to) in [
+                (CONTENT_TOP - 8.0, band.top),
+                (band.bottom, self.page_height - CONTENT_BOTTOM + 8.0),
+            ] {
+                paint.push(Paint::Quad {
+                    rect: Rect {
+                        x: 0.0,
+                        y: from,
+                        width,
+                        height: to - from,
+                    },
+                    radius: 0.0,
+                    fill: Fill::Solid(band.veil),
+                    border: None,
+                });
+            }
+            // 引导条照录屏第 18 秒的亮度剖面：x 4–436 的胶囊，四周一圈软投影（下方最深、延到 9pt），
+            // 条内顶上 9pt 渐暗，约 1pt 的亮边，条里是不透明的页面底色。GPUI 的投影不挖空元素本身，
+            // 所以先铺底色再把这一行的字重画一遍。
+            let rect = Rect {
+                x: 4.0,
+                y: band.top,
+                width: width - 8.0,
+                height: band.bottom - band.top,
+            };
+            let radius = rect.height / 2.0;
+            let black = |alpha: f32| Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: alpha * band.strength,
+            };
+            paint.push(Paint::Shadow {
+                rect,
+                radius,
+                color: black(0.065),
+                offset_y: 3.0,
+                blur: 5.0,
+            });
+            paint.push(Paint::Quad {
+                rect,
+                radius,
+                fill: Fill::Solid(theme.background()),
+                border: None,
+            });
+            glyphs(&mut paint, &band.line);
+            paint.push(Paint::Quad {
+                rect,
+                radius,
+                fill: Fill::Down {
+                    from: black(0.035),
+                    to: black(0.0),
+                    until: 0.28,
+                },
+                border: None,
+            });
+            paint.push(Paint::Quad {
+                rect,
+                radius,
+                fill: Fill::Solid(Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }),
+                border: Some(Rgba {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.6 * band.strength,
+                }),
+            });
+        }
+        if folio > 0.0 {
+            let muted = Rgba {
+                a: folio,
+                ..theme.muted()
+            };
+            let number = self.page_number(at).map(|number| number.to_string());
+            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
+                let Some(text) = text else {
+                    continue;
+                };
+                paint.extend(centered_glyphs(
+                    &text,
+                    center_y,
+                    self.page_width,
+                    muted,
+                    window,
+                ));
+            }
+        }
+        paint
     }
 
     /// 全屏的翻页手势层，接管每一次触摸：GPUI 不再把它识别成滚动或点按，点按由 `tap` 自己判断。
@@ -1013,6 +1078,7 @@ impl Render for Reader {
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         self.page_width = width;
+        self.page_height = height;
         let theme = self.theme();
         let key = LayoutKey {
             width,
@@ -1065,12 +1131,16 @@ impl Render for Reader {
                 matches!(o, Overlay::Chrome | Overlay::Settings)
             });
             let on_page = if self.overlay == Overlay::None && self.is_bookmarked() {
-                1.0 - (self.turn.offset.abs() / width).min(1.0)
+                (1.0 - (self.turn.offset.abs() / width).min(1.0)) * self.curl_bookmark(now)
             } else {
                 0.0
             };
+            if self.curl_fading(now) {
+                window.request_animation_frame();
+            }
             let bookmark = shown.max(on_page);
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+            self.drive_curl(window, cx);
             if self.overlay == Overlay::Contents {
                 crate::native::update_contents(&self.native_contents());
             }
@@ -1093,21 +1163,7 @@ impl Render for Reader {
             Some(offset) => (eased, offset),
             None => (1.0 - eased, self.guide_toggled.1),
         };
-        let veil = Rgba {
-            a: strength * self.dimming.fade(),
-            ..theme.background()
-        };
-        let band = |line: Option<&PageLine>| {
-            let line = line?;
-            let (top, bottom) = Self::guide_band(line);
-            (strength > 0.0).then_some(Band {
-                top,
-                bottom,
-                line: line.start..line.end,
-                veil,
-                strength,
-            })
-        };
+        let band = |line: Option<&PageLine>| (strength > 0.0).then_some(self.band(line?, strength));
         // 翻页时滑进滑出的那一页，引导条停在翻过去后它会在的地方：上一页的末行，下一页的首行。
         let text_lines = |at: Position| {
             self.page(at)
@@ -1142,7 +1198,12 @@ impl Render for Reader {
                     .as_ref()
                     .filter(|(spine, _)| *spine == at.spine)
                     .map(|(_, range)| range.clone());
-                self.page_view(at, dx, folio, height, band, mark)
+                page_view(
+                    dx,
+                    width,
+                    height,
+                    self.page_paint(at, folio, band, mark, window, cx),
+                )
             }))
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
@@ -1163,6 +1224,189 @@ fn centered_line(center_y: f32, size: f32) -> gpui::Div {
         .items_center()
         .justify_center()
         .text_size(px(size))
+}
+
+/// 一页叠在 `dx` 处，照 `paint` 从底到顶画出来。
+fn page_view(dx: f32, width: f32, height: f32, paint: Vec<Paint>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_page(&paint, bounds.origin, window),
+    )
+    .absolute()
+    .top_0()
+    .left(px(dx))
+    .w(px(width))
+    .h(px(height))
+}
+
+/// 一页上的一笔，页内逻辑坐标。GPUI 的画布（`paint_page`）和卷页用的整页图（`curl::draw`）照同一张单子画，
+/// 卷页的原生视图盖上来、撤下去时两边逐像素一致。
+#[derive(Clone)]
+enum Paint {
+    Image {
+        image: Arc<RenderImage>,
+        rect: Rect,
+    },
+    /// 字形的 id 和基线原点。
+    Glyphs {
+        font: usize,
+        size: f32,
+        color: Rgba,
+        glyphs: Vec<(u32, f32, f32)>,
+    },
+    /// `border` 是 1pt 描边的颜色。
+    Quad {
+        rect: Rect,
+        radius: f32,
+        fill: Fill,
+        border: Option<Rgba>,
+    },
+    /// GPUI 的外投影：`rect` 下移 `offset_y` 后按 `blur` 模糊。
+    Shadow {
+        rect: Rect,
+        radius: f32,
+        color: Rgba,
+        offset_y: f32,
+        blur: f32,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Fill {
+    Solid(Rgba),
+    /// 从上往下的线性渐变：顶边是 `from`，到高度的 `until` 处变成 `to`。
+    Down {
+        from: Rgba,
+        to: Rgba,
+        until: f32,
+    },
+}
+
+fn paint_page(paint: &[Paint], origin: gpui::Point<Pixels>, window: &mut Window) {
+    let bounds = |rect: &Rect| {
+        gpui::Bounds::new(
+            origin + point(px(rect.x), px(rect.y)),
+            gpui::size(px(rect.width), px(rect.height)),
+        )
+    };
+    for paint in paint {
+        match paint {
+            Paint::Image { image, rect } => {
+                let bounds = bounds(rect);
+                window
+                    .paint_image(
+                        bounds,
+                        bounds,
+                        gpui::Corners::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    )
+                    .ok();
+            }
+            Paint::Glyphs {
+                font,
+                size,
+                color,
+                glyphs,
+            } => {
+                for &(id, x, y) in glyphs {
+                    window
+                        .paint_glyph(
+                            origin + point(px(x), px(y)),
+                            FontId(*font),
+                            GlyphId(id),
+                            px(*size),
+                            (*color).into(),
+                        )
+                        .ok();
+                }
+            }
+            Paint::Quad {
+                rect,
+                radius,
+                fill,
+                border,
+            } => {
+                let background: gpui::Background = match *fill {
+                    Fill::Solid(color) => color.into(),
+                    Fill::Down { from, to, until } => gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(from, 0.0),
+                        gpui::linear_color_stop(to, until),
+                    ),
+                };
+                let mut quad = gpui::fill(bounds(rect), background).corner_radii(px(*radius));
+                if let Some(color) = border {
+                    quad = quad.border_widths(px(1.0)).border_color(*color);
+                }
+                window.paint_quad(quad);
+            }
+            Paint::Shadow {
+                rect,
+                radius,
+                color,
+                offset_y,
+                blur,
+            } => window.paint_drop_shadows(
+                bounds(rect),
+                gpui::Corners::all(px(*radius)),
+                &[BoxShadow {
+                    color: (*color).into(),
+                    offset: point(px(0.0), px(*offset_y)),
+                    blur_radius: px(*blur),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }],
+            ),
+        }
+    }
+}
+
+/// 以 `center_y` 为垂直中心、在页面上横向居中的一行 14pt 字（页眉、页码），用窗口的默认字体，
+/// 落点和 `centered_line` 里的文字元素一样。
+fn centered_glyphs(
+    text: &str,
+    center_y: f32,
+    page_width: f32,
+    color: Rgba,
+    window: &Window,
+) -> Vec<Paint> {
+    let size = 14.0;
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .layout_line(text, px(size), &[run], None);
+    // GPUI 的文字元素把宽度向上取整到整点，居中后左边对齐到设备像素。
+    let scale = window.scale_factor();
+    let left =
+        round_half_toward_zero((page_width - f32::from(line.width).ceil()) / 2.0 * scale) / scale;
+    let baseline = center_y + (f32::from(line.ascent) - f32::from(line.descent)) / 2.0;
+    line.runs
+        .iter()
+        .map(|run| Paint::Glyphs {
+            font: run.font_id.0,
+            size,
+            color,
+            glyphs: run
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.id.0, left + f32::from(glyph.position.x), baseline))
+                .collect(),
+        })
+        .collect()
+}
+
+/// GPUI 对齐设备像素的取整：恰在一半时朝零取。
+fn round_half_toward_zero(value: f32) -> f32 {
+    (value.abs() - 0.5).ceil().copysign(value)
 }
 
 fn unix_now() -> i64 {
