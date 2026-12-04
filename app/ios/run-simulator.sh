@@ -21,8 +21,15 @@ target_dir="${CARGO_TARGET_DIR:-$root/target}"
 app="$target_dir/ios-sim/Lectio.app"
 
 cd "$root"
+entitlements="$root/app/ios/Simulator.entitlements"
+entitlements_der="$target_dir/ios-sim/Simulator.entitlements.der"
+mkdir -p "$target_dir/ios-sim"
+# 模拟器从 Mach-O 的模拟权限段读取 Keychain 标识。
+/usr/bin/derq query -f xml -i "$entitlements" -o "$entitlements_der" --raw
 IPHONEOS_DEPLOYMENT_TARGET=26.0 \
-    cargo build -p lectio --target aarch64-apple-ios-sim ${cargo_flags[@]+"${cargo_flags[@]}"}
+    cargo rustc -p lectio --target aarch64-apple-ios-sim ${cargo_flags[@]+"${cargo_flags[@]}"} -- \
+    "-Clink-arg=-Wl,-sectcreate,__TEXT,__entitlements,$entitlements" \
+    "-Clink-arg=-Wl,-sectcreate,__TEXT,__ents_der,$entitlements_der"
 
 rm -rf "$app"
 mkdir -p "$app"
@@ -30,7 +37,9 @@ cp "$target_dir/aarch64-apple-ios-sim/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
 codesign --force --sign - "$app"
 
-udid="$(xcrun simctl list devices -j | python3 -c '
+udid="${LECTIO_SIMULATOR_UDID:-}"
+if [[ -z "$udid" ]]; then
+    udid="$(xcrun simctl list devices -j | python3 -c '
 import json, sys
 name = sys.argv[1]
 for devices in json.load(sys.stdin)["devices"].values():
@@ -38,6 +47,7 @@ for devices in json.load(sys.stdin)["devices"].values():
         if d["name"] == name and d["isAvailable"]:
             print(d["udid"]); sys.exit()
 ' "$device_name")"
+fi
 if [[ -z "$udid" ]]; then
     udid="$(xcrun simctl create "$device_name" "$device_type" "$runtime")"
 fi
@@ -50,4 +60,4 @@ xcrun simctl install "$udid" "$app"
 xcrun simctl terminate "$udid" "$bundle_id" 2>/dev/null || true
 # simctl 会把 SIMCTL_CHILD_ 前缀的环境变量去掉前缀后传给应用。
 SIMCTL_CHILD_LECTIO_BOOK="$book" xcrun simctl launch "$udid" "$bundle_id"
-printf '已在 %s (%s) 上启动 Lectio\n' "$device_name" "$udid"
+printf '已在模拟器 %s 上启动 Lectio\n' "$udid"
