@@ -5,10 +5,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui::{
-    App, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Hitbox, HitboxBehavior, Image,
-    ImageFormat, IntoElement, Render, SharedString, SpringConfig, SpringState, Task, TextRun,
-    TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img,
-    point, prelude::*, px,
+    App, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
+    IntoElement, Render, SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem,
+    TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img, point,
+    prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
@@ -39,10 +39,8 @@ const FOLIO_Y: f32 = 906.0;
 
 /// 翻页的弹簧：接近临界阻尼，约 0.3 秒到位，松手时的速度原样带进来。
 const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
-/// 界面栏和菜单的淡入淡出。
+/// 界面栏、书签提示和字号刻度的淡入淡出。
 const FADE: Duration = Duration::from_millis(220);
-/// 目录、设置面板从底部滑上来。
-const SHEET: Duration = Duration::from_millis(380);
 const NOTICE: Duration = Duration::from_millis(1600);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
@@ -397,7 +395,7 @@ impl Reader {
         self.overlay_changed = Instant::now();
     }
 
-    /// 某一层（界面栏、菜单、目录、设置）此刻显现了多少，0 到 1，过渡期间按 ease-out 走完 `duration`。
+    /// 界面栏或书签按钮此刻显现了多少，0 到 1，过渡期间按 ease-out 走完 `duration`。
     fn presence(&self, now: Instant, duration: Duration, visible: impl Fn(Overlay) -> bool) -> f32 {
         let t = (now.duration_since(self.overlay_changed).as_secs_f32() / duration.as_secs_f32())
             .min(1.0);
@@ -430,6 +428,11 @@ impl Reader {
         let x = f32::from(event.position.x);
         match event.phase {
             TouchPhase::Started => {
+                // 目录和设置面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
+                // 这时落下的触摸不能翻书，也不能把 overlay 改回 None、让面板还开着状态却已经关了。
+                if matches!(self.overlay, Overlay::Contents | Overlay::Settings) {
+                    return;
+                }
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
                 self.turn.drag = Some(Drag {
                     start_x: f32::from(event.start_position.x),
@@ -690,21 +693,18 @@ impl Reader {
             })
     }
 
-    /// 全屏的翻页手势层。只在按下时手指正落在它上面（没有被按钮、面板挡住）才接管这次触摸，
-    /// 接管后 GPUI 不再把它识别成滚动或点按，点按由 `tap` 自己判断。
+    /// 全屏的翻页手势层，接管每一次触摸：GPUI 不再把它识别成滚动或点按，点按由 `tap` 自己判断。
+    /// 按钮和面板都是 UIKit 视图，落在它们上面的触摸到不了这里。
     fn gesture_layer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let reader = cx.entity();
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |_, hitbox: Hitbox, window, _| {
+            |_, _, _| (),
+            move |_, _, window, _| {
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
                     if event.phase == TouchPhase::Started {
-                        if !hitbox.is_hovered_at(event.start_position, window) {
-                            return;
-                        }
                         window.prevent_default();
                     }
                     reader.update(cx, |reader, cx| reader.touch(event, cx));
@@ -740,7 +740,7 @@ impl Render for Reader {
 
         let now = Instant::now();
         let turning = self.advance_turn(now);
-        let fading = now.duration_since(self.overlay_changed) < SHEET;
+        let fading = now.duration_since(self.overlay_changed) < FADE;
         let noticing = self
             .notice
             .as_ref()

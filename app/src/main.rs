@@ -5,7 +5,6 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-mod icons;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
@@ -94,13 +93,11 @@ fn main() {
     let probe_log = std::env::var_os("LECTIO_PROBE")
         .filter(|value| value == "1")
         .map(|_| home.join("Documents/probe.log"));
-    gpui_platform::application()
-        .with_assets(icons::Icons)
-        .run(move |cx| {
-            #[cfg(target_os = "ios")]
-            gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-            open_main_window(book, &library, probe_log, cx);
-            #[cfg(target_os = "ios")]
-            ios::install();
-        });
+    gpui_platform::application().run(move |cx| {
+        #[cfg(target_os = "ios")]
+        gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
+        open_main_window(book, &library, probe_log, cx);
+        #[cfg(target_os = "ios")]
+        ios::install();
+    });
 }
