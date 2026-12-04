@@ -2,6 +2,8 @@ use gpui::{FontWeight, Rgba, rgb};
 
 /// 阅读主题。
 pub struct Theme {
+    // 主题名和深浅只有 iOS 上的原生设置面板、玻璃按钮读；在 Mac 上调试时没人用。
+    #[cfg_attr(not(target_os = "ios"), expect(dead_code))]
     pub name: &'static str,
     pub background: u32,
     pub text: u32,
@@ -10,6 +12,7 @@ pub struct Theme {
     pub serif: bool,
     pub weight: FontWeight,
     pub heading_weight: FontWeight,
+    #[cfg_attr(not(target_os = "ios"), expect(dead_code))]
     pub dark: bool,
 }
 

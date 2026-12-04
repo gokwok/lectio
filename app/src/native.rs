@@ -1,14 +1,14 @@
 //! 原生 UIKit 视图层。GPUI 画不到原生视图上面，所以玻璃按钮和按钮上的图标、菜单、分享面板、
-//! 目录面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
+//! 目录和设置两个面板都用 UIKit。Reader 是唯一的状态持有者：它把要显示的值交给这里，这里只留 UIKit 自己必须持有的东西；
 //! 用户的操作作为 `Event` 交回 Reader。
 
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use gpui::{AsyncApp, Bounds, Context, Pixels, SharedString, WeakEntity, Window};
+use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -18,16 +18,19 @@ use objc2_foundation::{
     NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSRange, NSString,
 };
 use objc2_ui_kit::{
-    NSDirectionalEdgeInsets, NSForegroundColorAttributeName, NSIndexPathUIKitAdditions,
-    NSTextAlignment, UIAction, UIActivityViewController, UIAdaptivePresentationControllerDelegate,
-    UIBackgroundConfiguration, UIButton, UIButtonConfiguration, UIColor,
-    UIContentUnavailableConfiguration, UIContentUnavailableView,
-    UIContextMenuConfigurationElementOrder, UIControlEvents, UIEdgeInsets, UIEvent, UIFont,
-    UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightRegular, UIFontWeightSemibold,
-    UIImage, UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight,
-    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIMenuElementSize, UIMenuOptions, UIPresentationController,
-    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UISegmentedControl,
+    NSDirectionalEdgeInsets, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSIndexPathUIKitAdditions, NSTextAlignment, UIAction, UIActivityViewController,
+    UIAdaptivePresentationControllerDelegate, UIBackgroundConfiguration, UIButton,
+    UIButtonConfiguration, UIButtonConfigurationCornerStyle, UIButtonConfigurationTitleAlignment,
+    UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
+    UIContextMenuConfigurationElementOrder, UIControlEvents, UICornerConfiguration, UIEdgeInsets,
+    UIEvent, UIFont, UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightBold,
+    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageRenderingMode,
+    UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator,
+    UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement, UIMenuElementAttributes,
+    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits,
+    UIPresentationController, UIScreen, UIScrollViewContentInsetAdjustmentBehavior,
+    UIScrollViewDelegate, UISegmentedControl, UISheetPresentationControllerDetent, UISlider,
     UITableView, UITableViewCell, UITableViewCellSeparatorStyle, UITableViewCellStyle,
     UITableViewDataSource, UITableViewDelegate, UITableViewStyle, UIUserInterfaceStyle, UIView,
     UIViewAutoresizing, UIViewController,
@@ -35,6 +38,7 @@ use objc2_ui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::reader::Reader;
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
@@ -48,6 +52,10 @@ pub enum Event {
     SheetDismissed,
     /// 点了目录里的一章或一张书签卡片。
     Jump(Locator),
+    FontSmaller,
+    FontLarger,
+    /// 点了设置面板里的一个主题色块，值是它在主题表里的序号。
+    Theme(usize),
 }
 
 /// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -72,6 +80,17 @@ pub struct Contents {
     pub chapters: Vec<Chapter>,
     pub current_chapter: Option<usize>,
     pub bookmarks: Vec<BookmarkCard>,
+    pub dark: bool,
+}
+
+/// 设置面板显示的状态。面板开着时 Reader 每帧交来一份，和上次不同才改视图。
+#[derive(Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub font_step: usize,
+    pub font_steps: usize,
+    /// 字号刻度的不透明度：改了字号亮一会儿，再淡掉。
+    pub dots: f32,
+    pub theme: usize,
     pub dark: bool,
 }
 
@@ -109,7 +128,7 @@ struct Sink {
 thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
     static VIEWS: RefCell<Option<Views>> = const { RefCell::new(None) };
-    static CONTENTS: RefCell<Option<ContentsSheet>> = const { RefCell::new(None) };
+    static SHEET: RefCell<Option<Sheet>> = const { RefCell::new(None) };
 }
 
 pub fn listen(cx: &mut Context<Reader>) {
@@ -420,14 +439,24 @@ const ROW: f64 = 52.0;
 const CARD: f64 = 71.0;
 const CARD_INSET: f64 = 8.0;
 
-/// 弹出着的目录面板。关面板时从这里取出来，只关它自己。
-struct ContentsSheet {
+/// 弹出着的面板，同一时间只有一个。关面板时从这里取出来，只关它自己。
+struct Sheet {
     controller: Retained<UIViewController>,
     // 展示代理、数据源都是 UIKit 的弱引用，得有人拿着。
     _delegate: Retained<SheetDelegate>,
-    list: Retained<ContentsList>,
-    table: Retained<UITableView>,
-    position: Retained<UILabel>,
+    content: SheetContent,
+}
+
+enum SheetContent {
+    Contents {
+        list: Retained<ContentsList>,
+        table: Retained<UITableView>,
+        position: Retained<UILabel>,
+    },
+    Settings {
+        views: SettingsViews,
+        shown: Settings,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -589,7 +618,7 @@ pub fn open_contents(contents: Contents) {
     });
     let list: Retained<ContentsList> = unsafe { msg_send![super(list), init] };
     table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
-    // SAFETY: `list` 由 CONTENTS 拿着，活得比面板长。
+    // SAFETY: `list` 由 SHEET 拿着，活得比面板长。
     unsafe { table.setDelegate(Some(ProtocolObject::from_ref(&*list))) };
     view.addSubview(&table);
 
@@ -675,21 +704,38 @@ pub fn open_contents(contents: Contents) {
     reload(&list, &table, mtm);
     scroll_home(&list, &table);
 
-    let delegate: Retained<SheetDelegate> = unsafe { msg_send![SheetDelegate::alloc(mtm), init] };
-    if let Some(presentation) = controller.presentationController() {
-        // SAFETY: `delegate` 由 CONTENTS 拿着，活得比面板长。
-        unsafe { presentation.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
-    }
-    CONTENTS.with(|slot| {
-        *slot.borrow_mut() = Some(ContentsSheet {
-            controller: controller.clone(),
-            _delegate: delegate,
+    present(
+        &root,
+        &controller,
+        SheetContent::Contents {
             list,
             table,
             position: position_label,
+        },
+        mtm,
+    );
+}
+
+/// 记下面板，接上拖下去关面板的通知，再弹出来。
+fn present(
+    root: &UIViewController,
+    controller: &Retained<UIViewController>,
+    content: SheetContent,
+    mtm: MainThreadMarker,
+) {
+    let delegate: Retained<SheetDelegate> = unsafe { msg_send![SheetDelegate::alloc(mtm), init] };
+    if let Some(presentation) = controller.presentationController() {
+        // SAFETY: `delegate` 由 SHEET 拿着，活得比面板长。
+        unsafe { presentation.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    }
+    SHEET.with(|slot| {
+        *slot.borrow_mut() = Some(Sheet {
+            controller: controller.clone(),
+            _delegate: delegate,
+            content,
         });
     });
-    root.presentViewController_animated_completion(&controller, true, None);
+    root.presentViewController_animated_completion(controller, true, None);
 }
 
 /// 面板开着时每帧调用；和上次显示的一样就什么都不做。只刷新内容，不动滚动位置和页签。
@@ -697,14 +743,22 @@ pub fn update_contents(contents: &Contents) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some((controller, list, table, position)) = CONTENTS.with(|slot| {
+    let Some((controller, list, table, position)) = SHEET.with(|slot| {
         let slot = slot.borrow();
         let sheet = slot.as_ref()?;
+        let SheetContent::Contents {
+            list,
+            table,
+            position,
+        } = &sheet.content
+        else {
+            return None;
+        };
         Some((
             sheet.controller.clone(),
-            sheet.list.clone(),
-            sheet.table.clone(),
-            sheet.position.clone(),
+            list.clone(),
+            table.clone(),
+            position.clone(),
         ))
     }) else {
         return;
@@ -730,10 +784,10 @@ pub fn update_contents(contents: &Contents) {
     }
 }
 
-/// 关掉目录面板。两次关（先点 ✕ 再收到拖下去的通知，或者反过来）时第二次什么都不做；
+/// 关掉开着的面板。两次关（先点 ✕ 再收到拖下去的通知，或者反过来）时第二次什么都不做；
 /// 面板已经被拖下去时它不再有 presenting，也什么都不做。只关它自己，不碰别的弹出层。
-pub fn close_contents() {
-    let Some(sheet) = CONTENTS.with(|slot| slot.borrow_mut().take()) else {
+pub fn close_sheet() {
+    let Some(sheet) = SHEET.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
     let Some(presenting) = sheet.controller.presentingViewController() else {
@@ -747,6 +801,490 @@ pub fn close_contents() {
     if ours {
         presenting.dismissViewControllerAnimated_completion(true, None);
     }
+}
+
+// 设置面板，量自录屏第 52、72 秒（t072、sheet_02）：浮在底部的玻璃面板，左右各缩进 8pt，底边离屏幕 9pt，
+// 顶边在 y=466。iOS 26 的浮动面板按整屏宽 440 排版、再整体缩到 424 宽显示，所以下面的数都是录屏上
+// 量的乘以 440/424，相对面板左上角：
+// ✕ 圆心 (41.5, 40.5)，标题左缘 x=77；
+// A/A 胶囊 x 31–268.5、y 74.5–122.5，刻度点在它下面 8pt、间距 10；
+// 翻页和外观胶囊 x 281–409.5，两个图标的中心在胶囊里 x=36、88；
+// 亮度条中心 y=149.5，轨道 x 57–381；
+// 主题色块 117.5×90.5、圆角 18.5，三列左缘 31、161、291.5，两行上缘 193、301；
+// Customize y 408–454.5。
+const SETTINGS_HEIGHT: f64 = 500.0;
+const SETTINGS_CLOSE: (f64, f64) = (41.5, 40.5);
+const SETTINGS_TITLE_X: f64 = 77.0;
+const PILL_TOP: f64 = 74.5;
+const PILL_HEIGHT: f64 = 48.0;
+const FONT_PILL: (f64, f64) = (31.0, 237.5);
+const TURN_PILL: (f64, f64) = (281.0, 128.5);
+const TURN_ICONS: [f64; 2] = [36.0, 88.0];
+const DOT: f64 = 3.5;
+const DOT_GAP: f64 = 6.5;
+const BRIGHTNESS_Y: f64 = 149.5;
+const TRACK: (f64, f64) = (57.0, 381.0);
+const SUN_X: (f64, f64) = (39.5, 399.5);
+const TILE: (f64, f64) = (117.5, 90.5);
+const TILE_X: [f64; 3] = [31.0, 161.0, 291.5];
+const TILE_Y: [f64; 2] = [193.0, 301.0];
+const CUSTOMIZE_TOP: f64 = 408.0;
+const CUSTOMIZE_HEIGHT: f64 = 46.5;
+
+/// 设置面板上随 Reader 的值变化的视图。
+#[derive(Clone)]
+struct SettingsViews {
+    smaller: Retained<UIButton>,
+    larger: Retained<UIButton>,
+    dots: Retained<UIView>,
+    dot_views: Vec<Retained<UIView>>,
+    tiles: Vec<Retained<UIButton>>,
+    themes: &'static [Theme],
+}
+
+/// 从底部弹出设置面板：字号、翻页和外观、亮度、主题、自定义。
+pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(root) = root_controller() else {
+        return;
+    };
+    let Some(root_view) = root.view() else {
+        return;
+    };
+    let controller = UIViewController::new(mtm);
+    let Some(view) = controller.view() else {
+        return;
+    };
+    let width = root_view.bounds().size.width;
+    view.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(width, SETTINGS_HEIGHT),
+    ));
+
+    let close = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
+        Some(&action(|| emit(Event::CloseSheet), mtm)),
+    );
+    close.setFrame(CGRect::new(
+        CGPoint::new(SETTINGS_CLOSE.0 - 22.0, SETTINGS_CLOSE.1 - 22.0),
+        CGSize::new(44.0, 44.0),
+    ));
+    view.addSubview(&close);
+    let title = label(
+        "Themes & Settings",
+        17.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(
+        CGPoint::new(SETTINGS_TITLE_X, SETTINGS_CLOSE.1 - 12.0),
+        CGSize::new(width - SETTINGS_TITLE_X - 20.0, 24.0),
+    ));
+    view.addSubview(&title);
+
+    let font_pill = capsule(
+        CGRect::new(
+            CGPoint::new(FONT_PILL.0, PILL_TOP),
+            CGSize::new(FONT_PILL.1, PILL_HEIGHT),
+        ),
+        mtm,
+    );
+    let font_button = |size: f64, x: f64, event: Event| {
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setAttributedTitle(Some(&styled(
+            "A",
+            &UIFont::systemFontOfSize_weight(size, unsafe { UIFontWeightSemibold }),
+            &UIColor::labelColor(),
+        )));
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        let button = UIButton::buttonWithConfiguration_primaryAction(
+            &configuration,
+            Some(&action(move || emit(event), mtm)),
+        );
+        button.setFrame(CGRect::new(
+            CGPoint::new(x, 0.0),
+            CGSize::new(FONT_PILL.1 / 2.0, PILL_HEIGHT),
+        ));
+        font_pill.addSubview(&button);
+        button
+    };
+    let smaller = font_button(17.0, 0.0, Event::FontSmaller);
+    let larger = font_button(23.0, FONT_PILL.1 / 2.0, Event::FontLarger);
+    let divider = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(FONT_PILL.1 / 2.0, (PILL_HEIGHT - 35.0) / 2.0),
+            CGSize::new(1.0, 35.0),
+        ),
+    );
+    divider.setBackgroundColor(Some(&UIColor::separatorColor()));
+    font_pill.addSubview(&divider);
+    view.addSubview(&font_pill);
+
+    let dots = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(FONT_PILL.0, PILL_TOP + PILL_HEIGHT + 8.0),
+            CGSize::new(FONT_PILL.1, DOT),
+        ),
+    );
+    let row = settings.font_steps as f64 * (DOT + DOT_GAP) - DOT_GAP;
+    let dot_views: Vec<Retained<UIView>> = (0..settings.font_steps)
+        .map(|step| {
+            let dot = UIView::initWithFrame(
+                UIView::alloc(mtm),
+                CGRect::new(
+                    CGPoint::new(
+                        (FONT_PILL.1 - row) / 2.0 + step as f64 * (DOT + DOT_GAP),
+                        0.0,
+                    ),
+                    CGSize::new(DOT, DOT),
+                ),
+            );
+            dot.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+            dots.addSubview(&dot);
+            dot
+        })
+        .collect();
+    view.addSubview(&dots);
+
+    // 翻页方式和外观只做了 Slide 和 Light，菜单里其余几项灰着。
+    let turn_pill = capsule(
+        CGRect::new(
+            CGPoint::new(TURN_PILL.0, PILL_TOP),
+            CGSize::new(TURN_PILL.1, PILL_HEIGHT),
+        ),
+        mtm,
+    );
+    for (center_x, name, choices) in [
+        (
+            TURN_ICONS[0],
+            "doc",
+            ["Slide", "Curl", "Fade", "Scroll"].as_slice(),
+        ),
+        (
+            TURN_ICONS[1],
+            "sun.horizon.fill",
+            ["Light", "Dark", "Match System"].as_slice(),
+        ),
+    ] {
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setImage(symbol(name, 17.0).as_deref());
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
+        button.setFrame(CGRect::new(
+            CGPoint::new(center_x - 26.0, 0.0),
+            CGSize::new(52.0, PILL_HEIGHT),
+        ));
+        button.setMenu(Some(&choice_menu(choices, mtm)));
+        button.setShowsMenuAsPrimaryAction(true);
+        turn_pill.addSubview(&button);
+    }
+    view.addSubview(&turn_pill);
+
+    for (name, center_x) in [("sun.min.fill", SUN_X.0), ("sun.max.fill", SUN_X.1)] {
+        let sun =
+            UIImageView::initWithImage(UIImageView::alloc(mtm), symbol(name, 17.0).as_deref());
+        // SAFETY: 颜色是系统给的现成对象。
+        unsafe { sun.setTintColor(Some(&UIColor::labelColor())) };
+        sun.setCenter(CGPoint::new(center_x, BRIGHTNESS_Y));
+        view.addSubview(&sun);
+    }
+    let slider = UISlider::initWithFrame(
+        UISlider::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(TRACK.0, BRIGHTNESS_Y - 15.0),
+            CGSize::new(TRACK.1 - TRACK.0, 30.0),
+        ),
+    );
+    slider.setMinimumTrackTintColor(Some(&UIColor::labelColor()));
+    // 亮度是系统的状态，不归 Reader 管：滑块直接读写屏幕亮度。
+    if let Some(screen) = screen(&root_view) {
+        slider.setValue(screen.brightness() as f32);
+    }
+    let weak = Weak::from_retained(&slider);
+    slider.addAction_forControlEvents(
+        &action(
+            move || {
+                let Some(slider) = weak.load() else {
+                    return;
+                };
+                if let Some(screen) = screen(&slider) {
+                    screen.setBrightness(CGFloat::from(slider.value()));
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::ValueChanged,
+    );
+    view.addSubview(&slider);
+
+    let tiles: Vec<Retained<UIButton>> = themes
+        .iter()
+        .enumerate()
+        .map(|(index, theme)| {
+            let tile = UIButton::buttonWithConfiguration_primaryAction(
+                &tile_configuration(theme, false, mtm),
+                Some(&action(move || emit(Event::Theme(index)), mtm)),
+            );
+            tile.setFrame(CGRect::new(
+                CGPoint::new(TILE_X[index % 3], TILE_Y[index / 3]),
+                CGSize::new(TILE.0, TILE.1),
+            ));
+            view.addSubview(&tile);
+            tile
+        })
+        .collect();
+
+    // 自定义主题还没做：按钮在，点了没反应。
+    let customize = UIButtonConfiguration::grayButtonConfiguration(mtm);
+    customize.setImage(symbol("gear", 14.0).as_deref());
+    customize.setImagePadding(8.0);
+    customize.setAttributedTitle(Some(&styled(
+        "Customize",
+        &UIFont::systemFontOfSize_weight(17.0, unsafe { UIFontWeightSemibold }),
+        &UIColor::labelColor(),
+    )));
+    customize.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    customize.setCornerStyle(UIButtonConfigurationCornerStyle::Capsule);
+    let customize = UIButton::buttonWithConfiguration_primaryAction(&customize, None);
+    customize.setFrame(CGRect::new(
+        CGPoint::new(FONT_PILL.0, CUSTOMIZE_TOP),
+        CGSize::new(TURN_PILL.0 + TURN_PILL.1 - FONT_PILL.0, CUSTOMIZE_HEIGHT),
+    ));
+    view.addSubview(&customize);
+
+    if let Some(sheet) = controller.sheetPresentationController() {
+        // detent 量的是底部安全区以上的那段，面板自己会往下再伸出安全区那么高。
+        let bottom = root_view.safeAreaInsets().bottom;
+        let height = RcBlock::new(move |_| SETTINGS_HEIGHT - bottom);
+        let detent = UISheetPresentationControllerDetent::customDetentWithIdentifier_resolver(
+            None, &height, mtm,
+        );
+        sheet.setDetents(&NSArray::from_retained_slice(&[detent]));
+    }
+    let views = SettingsViews {
+        smaller,
+        larger,
+        dots,
+        dot_views,
+        tiles,
+        themes,
+    };
+    apply_settings(&controller, &views, settings, None, mtm);
+    present(
+        &root,
+        &controller,
+        SheetContent::Settings {
+            views,
+            shown: settings,
+        },
+        mtm,
+    );
+}
+
+/// 面板开着时每帧调用；和上次显示的一样就什么都不做。
+pub fn update_settings(settings: Settings) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((controller, views, previous)) = SHEET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let sheet = slot.as_mut()?;
+        let SheetContent::Settings { views, shown } = &mut sheet.content else {
+            return None;
+        };
+        if *shown == settings {
+            return None;
+        }
+        let previous = std::mem::replace(shown, settings);
+        Some((sheet.controller.clone(), views.clone(), previous))
+    }) else {
+        return;
+    };
+    apply_settings(&controller, &views, settings, Some(previous), mtm);
+}
+
+/// 把 `settings` 里和 `previous` 不同的部分画上去；`previous` 为 None 时全画。
+fn apply_settings(
+    controller: &UIViewController,
+    views: &SettingsViews,
+    settings: Settings,
+    previous: Option<Settings>,
+    mtm: MainThreadMarker,
+) {
+    if previous.is_none_or(|previous| previous.font_step != settings.font_step) {
+        views.smaller.setEnabled(settings.font_step > 0);
+        views
+            .larger
+            .setEnabled(settings.font_step + 1 < settings.font_steps);
+        for (step, dot) in views.dot_views.iter().enumerate() {
+            let color = if step <= settings.font_step {
+                UIColor::labelColor()
+            } else {
+                UIColor::tertiaryLabelColor()
+            };
+            dot.setBackgroundColor(Some(&color));
+        }
+    }
+    if previous.is_none_or(|previous| previous.dots != settings.dots) {
+        views.dots.setAlpha(CGFloat::from(settings.dots));
+        views.dots.setHidden(settings.dots == 0.0);
+    }
+    if previous.is_none_or(|previous| previous.theme != settings.theme) {
+        for (index, (tile, theme)) in views.tiles.iter().zip(views.themes).enumerate() {
+            tile.setConfiguration(Some(&tile_configuration(
+                theme,
+                index == settings.theme,
+                mtm,
+            )));
+        }
+    }
+    if previous.is_none_or(|previous| previous.dark != settings.dark) {
+        let style = interface_style(settings.dark);
+        controller.setOverrideUserInterfaceStyle(style);
+        // 面板的玻璃跟着弹出它的那一侧取深浅，只改控制器的话深色主题下是浅色玻璃配白字。
+        if let Some(presentation) = controller.presentationController() {
+            presentation.traitOverrides().setUserInterfaceStyle(style);
+        }
+    }
+}
+
+/// 主题色块：上面一个大“大”配一个小“小”，下面是主题名，都用这个主题的字色、字重和底色。
+fn tile_configuration(
+    theme: &Theme,
+    selected: bool,
+    mtm: MainThreadMarker,
+) -> Retained<UIButtonConfiguration> {
+    let text = rgb(theme.text);
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    let glyphs = styled(
+        "大小",
+        &UIFont::systemFontOfSize_weight(28.0, ui_weight(theme.heading_weight)),
+        &text,
+    );
+    // SAFETY: 字体属性的值就是 UIFont。
+    unsafe {
+        glyphs.addAttribute_value_range(
+            NSFontAttributeName,
+            &UIFont::systemFontOfSize_weight(14.0, ui_weight(theme.heading_weight)),
+            NSRange::new(1, 1),
+        );
+    }
+    configuration.setAttributedTitle(Some(&glyphs));
+    let name_weight = if theme.weight == FontWeight::NORMAL {
+        unsafe { UIFontWeightMedium }
+    } else {
+        ui_weight(theme.heading_weight)
+    };
+    let name_font = if theme.serif {
+        serif_font(15.0, name_weight)
+    } else {
+        UIFont::systemFontOfSize_weight(15.0, name_weight)
+    };
+    configuration.setAttributedSubtitle(Some(&styled(theme.name, &name_font, &text)));
+    configuration.setTitleAlignment(UIButtonConfigurationTitleAlignment::Center);
+    configuration.setTitlePadding(0.0);
+    configuration.setBaseForegroundColor(Some(&text));
+    let background = configuration.background();
+    background.setBackgroundColor(Some(&rgb(theme.background)));
+    background.setCornerRadius(18.5);
+    if selected {
+        background.setStrokeColor(Some(&UIColor::labelColor()));
+        background.setStrokeWidth(2.5);
+    } else {
+        background.setStrokeColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.06)));
+        background.setStrokeWidth(1.0);
+    }
+    configuration.setBackground(&background);
+    configuration
+}
+
+/// 菜单里只有第一项做好了：打着勾，其余灰着。
+fn choice_menu(choices: &[&str], mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let items: Vec<Retained<UIMenuElement>> = choices
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let handler = RcBlock::new(|_: NonNull<UIAction>| {});
+            let item = unsafe {
+                UIAction::actionWithTitle_image_identifier_handler(
+                    &NSString::from_str(title),
+                    None,
+                    None,
+                    RcBlock::as_ptr(&handler),
+                    mtm,
+                )
+            };
+            if index == 0 {
+                item.setState(UIMenuElementState::On);
+            } else {
+                item.setAttributes(UIMenuElementAttributes::Disabled);
+            }
+            Retained::into_super(item)
+        })
+        .collect();
+    UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
+}
+
+/// 胶囊形的底，上面放按钮。
+fn capsule(frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+    let view = UIView::initWithFrame(UIView::alloc(mtm), frame);
+    view.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
+    view.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+    view
+}
+
+fn screen(view: &UIView) -> Option<Retained<UIScreen>> {
+    Some(view.window()?.windowScene()?.screen())
+}
+
+fn rgb(color: u32) -> Retained<UIColor> {
+    let channel = |shift: u32| CGFloat::from(((color >> shift) & 0xFF) as u8) / 255.0;
+    UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+}
+
+fn ui_weight(weight: FontWeight) -> UIFontWeight {
+    // SAFETY: 这些都是 UIKit 导出的常量。
+    unsafe {
+        if weight.0 >= FontWeight::BOLD.0 {
+            UIFontWeightBold
+        } else if weight.0 >= FontWeight::SEMIBOLD.0 {
+            UIFontWeightSemibold
+        } else if weight.0 >= FontWeight::MEDIUM.0 {
+            UIFontWeightMedium
+        } else {
+            UIFontWeightRegular
+        }
+    }
+}
+
+/// 系统的衬线体（New York），Apple 图书的空状态标题和 Paper 主题名都用它。
+fn serif_font(size: CGFloat, weight: UIFontWeight) -> Retained<UIFont> {
+    let system = UIFont::systemFontOfSize_weight(size, weight);
+    let serif = unsafe { system.fontDescriptor() }
+        .fontDescriptorWithDesign(unsafe { UIFontDescriptorSystemDesignSerif });
+    match serif {
+        Some(serif) => UIFont::fontWithDescriptor_size(&serif, size),
+        None => system,
+    }
+}
+
+/// 整段同一种字体和颜色的文字。
+fn styled(text: &str, font: &UIFont, color: &UIColor) -> Retained<NSMutableAttributedString> {
+    let string = NSString::from_str(text);
+    let range = NSRange::new(0, string.length());
+    let styled =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &string);
+    // SAFETY: 字体、前景色属性的值分别是 UIFont、UIColor。
+    unsafe {
+        styled.addAttribute_value_range(NSFontAttributeName, font, range);
+        styled.addAttribute_value_range(NSForegroundColorAttributeName, color, range);
+    }
+    styled
 }
 
 /// 按当前页签刷新列表：行高、分隔线、空状态，再重新要一遍行。
@@ -930,14 +1468,9 @@ fn empty_state(
 ) -> Retained<UIContentUnavailableView> {
     let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
     configuration.setText(Some(&NSString::from_str(title)));
-    let system = UIFont::systemFontOfSize_weight(22.0, unsafe { UIFontWeightRegular });
-    let serif = unsafe { system.fontDescriptor() }
-        .fontDescriptorWithDesign(unsafe { UIFontDescriptorSystemDesignSerif });
-    if let Some(serif) = serif {
-        configuration
-            .textProperties()
-            .setFont(&UIFont::fontWithDescriptor_size(&serif, 22.0));
-    }
+    configuration
+        .textProperties()
+        .setFont(&serif_font(22.0, unsafe { UIFontWeightRegular }));
     configuration.setSecondaryText(Some(&NSString::from_str(detail)));
     configuration.setDirectionalLayoutMargins(NSDirectionalEdgeInsets {
         top: 0.0,

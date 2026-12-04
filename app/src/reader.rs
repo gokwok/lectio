@@ -20,7 +20,6 @@ use crate::theme::{THEMES, Theme};
 mod chrome;
 #[cfg(target_os = "ios")]
 mod probe;
-mod settings;
 
 pub const FONT_SIZES: [f32; 9] = [14.0, 15.5, 17.0, 18.5, 20.2, 22.0, 24.0, 26.5, 29.0];
 const DEFAULT_FONT_STEP: usize = 4;
@@ -105,8 +104,6 @@ pub struct Reader {
     toc: Vec<(SharedString, usize)>,
     epub: Arc<Mutex<Epub>>,
     serif_family: SharedString,
-    /// 西文衬线：Paper 主题名用它（Apple 用的是 New York）。
-    display_serif: SharedString,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     images: HashMap<String, Arc<Image>>,
     layout_key: Option<LayoutKey>,
@@ -152,11 +149,6 @@ impl Reader {
         } else {
             "PingFang SC"
         };
-        // New York 在 iOS 上是隐藏的系统字体，族名带点。
-        let display_serif = [".New York", "New York", "Georgia", "Times New Roman"]
-            .into_iter()
-            .find(|family| has(family))
-            .unwrap_or("PingFang SC");
         let now = Instant::now();
         Ok(Reader {
             library,
@@ -167,7 +159,6 @@ impl Reader {
             toc,
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
-            display_serif: display_serif.into(),
             images: HashMap::new(),
             layout_key: None,
             generation: 0,
@@ -404,12 +395,6 @@ impl Reader {
         self.overlay_from = self.overlay;
         self.overlay = overlay;
         self.overlay_changed = Instant::now();
-    }
-
-    /// 面板（目录、设置）滑动的这段时间里点背景不关面板：连点打开它的按钮时，
-    /// 后一下会落在刚出现的背景上，把面板又关掉。
-    fn sheet_sliding(&self) -> bool {
-        self.overlay_changed.elapsed() < SHEET
     }
 
     /// 某一层（界面栏、菜单、目录、设置）此刻显现了多少，0 到 1，过渡期间按 ease-out 走完 `duration`。
@@ -769,7 +754,6 @@ impl Render for Reader {
         }
 
         let chrome = self.presence(now, FADE, |o| o == Overlay::Chrome);
-        let settings = self.presence(now, SHEET, |o| o == Overlay::Settings);
 
         #[cfg(target_os = "ios")]
         {
@@ -789,6 +773,9 @@ impl Render for Reader {
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
             if self.overlay == Overlay::Contents {
                 crate::native::update_contents(&self.native_contents());
+            }
+            if self.overlay == Overlay::Settings {
+                crate::native::update_settings(self.native_settings(now));
             }
         }
 
@@ -821,9 +808,6 @@ impl Render for Reader {
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))
-            })
-            .when(settings > 0.0, |root| {
-                root.child(self.render_settings(settings, width, height, cx))
             })
     }
 }

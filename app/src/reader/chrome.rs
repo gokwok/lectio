@@ -1,9 +1,6 @@
 use std::time::Instant;
 
-use gpui::{
-    BoxShadow, Div, FontWeight, IntoElement, Rgba, SharedString, Stateful, div, prelude::*, px,
-    rgb, rgba, svg,
-};
+use gpui::{FontWeight, IntoElement, Rgba, SharedString, div, prelude::*, px, rgb};
 
 #[cfg(target_os = "ios")]
 use lectio_core::flow::Locator;
@@ -12,7 +9,9 @@ use lectio_core::library::bookmark_date;
 
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
-use super::{Overlay, Position};
+use super::{FONT_SIZES, Overlay, Position};
+#[cfg(target_os = "ios")]
+use crate::theme::THEMES;
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -111,7 +110,7 @@ impl Reader {
 
 #[cfg(target_os = "ios")]
 impl Reader {
-    /// 目录面板只经由这里开和关：打开它的菜单项、它自己的 ✕、点一行、拖下去，都是原生事件。
+    /// 目录和设置面板只经由这里开和关：打开它们的菜单项、面板上的 ✕、点一行、拖下去或点面板外面，都是原生事件。
     pub fn on_native(&mut self, event: crate::native::Event, cx: &mut gpui::Context<Self>) {
         use crate::native::Event;
         match event {
@@ -121,14 +120,30 @@ impl Reader {
                 crate::native::open_contents(self.native_contents());
                 self.set_overlay(Overlay::Contents);
             }
-            Event::OpenSettings => self.set_overlay(Overlay::Settings),
+            Event::OpenSettings => {
+                crate::native::open_settings(self.native_settings(Instant::now()), &THEMES);
+                self.set_overlay(Overlay::Settings);
+            }
+            Event::FontSmaller => {
+                if self.font_step > 0 {
+                    self.font_step -= 1;
+                    self.font_changed = Some(Instant::now());
+                }
+            }
+            Event::FontLarger => {
+                if self.font_step + 1 < FONT_SIZES.len() {
+                    self.font_step += 1;
+                    self.font_changed = Some(Instant::now());
+                }
+            }
+            Event::Theme(index) => self.theme = index,
             Event::Jump(target) => {
                 self.jump_to(target);
-                crate::native::close_contents();
+                crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
             }
             Event::CloseSheet | Event::SheetDismissed => {
-                crate::native::close_contents();
+                crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
             }
         }
@@ -189,6 +204,25 @@ impl Reader {
         }
     }
 
+    /// 设置面板要显示的状态。改了字号后刻度亮 NOTICE 这么久，再用 FADE 淡掉。
+    pub(super) fn native_settings(&self, now: Instant) -> crate::native::Settings {
+        let dots = self.font_changed.map_or(0.0, |since| {
+            let age = now.duration_since(since);
+            if age < NOTICE {
+                1.0
+            } else {
+                1.0 - ((age - NOTICE).as_secs_f32() / FADE.as_secs_f32()).min(1.0)
+            }
+        });
+        crate::native::Settings {
+            font_step: self.font_step,
+            font_steps: FONT_SIZES.len(),
+            dots,
+            theme: self.theme,
+            dark: self.theme().dark,
+        }
+    }
+
     /// 原生玻璃按钮的位置和样子。`controls` 是 ✕ 和“…”的显现程度，`bookmark` 是书签的。
     pub(super) fn native_chrome(
         &self,
@@ -230,43 +264,6 @@ fn local_utc_offset(now: i64) -> i64 {
         return 0;
     }
     local.tm_gmtoff
-}
-
-/// 界面栏上的圆形按钮。iOS 26 的 Liquid Glass 要原生视图，第一阶段用 GPUI 画：
-/// 录屏里玻璃比页面略亮，边上一圈细暗边，几乎没有投影。
-pub(super) fn glass_button(id: &'static str, size: f32, dark: bool) -> Stateful<Div> {
-    let (fill, rim) = if dark {
-        (rgba(0xFFFFFF24), rgba(0xFFFFFF1F))
-    } else {
-        (rgba(0xFFFFFFE6), rgba(0x00000017))
-    };
-    div()
-        .id(id)
-        .absolute()
-        .size(px(size))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(fill)
-        .border_1()
-        .border_color(rim)
-        .shadow(vec![BoxShadow {
-            color: gpui::hsla(0.0, 0.0, 0.0, if dark { 0.20 } else { 0.05 }),
-            offset: gpui::point(px(0.0), px(1.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
-        .occlude()
-}
-
-pub(super) fn icon(name: &'static str, size: f32, color: Rgba) -> impl IntoElement {
-    svg().path(name).size(px(size)).text_color(color)
-}
-
-pub(super) fn chrome_icon(dark: bool) -> Rgba {
-    if dark { rgb(0xEDEDEF) } else { rgb(0x1C1C1E) }
 }
 
 pub(super) fn with_alpha(color: u32, alpha: f32) -> Rgba {

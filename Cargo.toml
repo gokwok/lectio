@@ -30,9 +30,6 @@ objc2-core-foundation = "0.3.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSIndexPath", "NSLocale", "NSObject", "NSRange", "NSString"] }
 # 版本和 gpui-pre-ios 用的一致；它从 iOS 26 SDK 生成，玻璃按钮、浮动 sheet 都有类型化的绑定。
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "block2",
-    "objc2-core-foundation",
     "NSAttributedString",
     "NSIndexPath_UIKitAdditions",
     "NSText",
@@ -49,6 +46,8 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIContentUnavailableView",
     "UIContextMenuConfiguration",
     "UIControl",
+    "UICornerConfiguration",
+    "UICornerRadius",
     "UIFeedbackGenerator",
     "UIFont",
     "UIFontDescriptor",
@@ -56,6 +55,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIImage",
     "UIImageConfiguration",
     "UIImageSymbolConfiguration",
+    "UIImageView",
     "UIImpactFeedbackGenerator",
     "UIInterface",
     "UILabel",
@@ -63,15 +63,23 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIMenuElement",
     "UIPresentationController",
     "UIResponder",
+    "UIScene",
+    "UIScreen",
     "UIScrollView",
     "UISegmentedControl",
     "UISheetPresentationController",
+    "UISlider",
     "UITableView",
     "UITableViewCell",
     "UITraitCollection",
+    "UITraitListEnvironment",
     "UIView",
     "UIViewController",
     "UIWindow",
+    "UIWindowScene",
+    "block2",
+    "objc2-core-foundation",
+    "std",
 ] }
 raw-window-handle = "0.6.2"
 
