@@ -2,12 +2,12 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::flow::Locator;
 
-/// 本机书库：一个 SQLite 文件，记着每本书读到哪里和它的书签。
+/// 本机书库：一个 SQLite 文件，记着每本书读到哪里、它的书签，和阅读设置。
 /// `Locator` 的 (spine_index, char_offset) 原样存盘，所以 `flow` 的字符偏移算法从此是存盘格式。
 pub struct Library {
     db: Connection,
@@ -18,6 +18,45 @@ pub struct Library {
 pub struct Bookmark {
     pub locator: Locator,
     pub created_at: i64,
+}
+
+/// 翻页方式，设置面板里翻页按钮的菜单（录屏第 77.5 秒）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTurn {
+    Slide,
+    Curl,
+    FastFade,
+    Scroll,
+}
+
+impl PageTurn {
+    fn stored(self) -> &'static str {
+        match self {
+            PageTurn::Slide => "slide",
+            PageTurn::Curl => "curl",
+            PageTurn::FastFade => "fast_fade",
+            PageTurn::Scroll => "scroll",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<PageTurn> {
+        match text {
+            "slide" => Some(PageTurn::Slide),
+            "curl" => Some(PageTurn::Curl),
+            "fast_fade" => Some(PageTurn::FastFade),
+            "scroll" => Some(PageTurn::Scroll),
+            _ => None,
+        }
+    }
+}
+
+/// 阅读设置，所有书共用，和 Apple 图书一样换一本书不换主题。主题存名字、字号存点数：
+/// 主题表或字号档位以后变了，存着的值照样指得到。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReaderSettings {
+    pub theme: String,
+    pub font_size: f32,
+    pub page_turn: PageTurn,
 }
 
 /// 书的 id 是文件内容的 SHA-256：同一本书换了路径、改了文件名，仍是同一条记录。
@@ -38,7 +77,7 @@ impl Library {
         // 每次翻页都写一次进度，而写在主线程上：WAL 加 synchronous=NORMAL 时提交不等 fsync，
         // 只有检查点才落盘；断电最多丢最后几次翻页，库本身不会坏。
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        // 按 user_version 依次升级；以后加高亮表就是 `if version < 2`。
+        // 按 user_version 依次升级。
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version < 1 {
             db.execute_batch(
@@ -58,6 +97,20 @@ impl Library {
                      PRIMARY KEY (book_id, spine_index, char_offset)
                  );
                  PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
+        if version < 2 {
+            // 只有一行（id 恒为 0）。
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE settings (
+                     id INTEGER PRIMARY KEY CHECK (id = 0),
+                     theme TEXT NOT NULL,
+                     font_size REAL NOT NULL,
+                     page_turn TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 2;
                  COMMIT;",
             )?;
         }
@@ -86,6 +139,48 @@ impl Library {
         self.db.execute(
             "UPDATE books SET spine_index = ?2, char_offset = ?3 WHERE id = ?1",
             params![id, locator.spine_index, locator.char_offset],
+        )?;
+        Ok(())
+    }
+
+    /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式认不出来（比如来自更新的版本）时用 `defaults` 的。
+    pub fn reader_settings(&self, defaults: ReaderSettings) -> Result<ReaderSettings> {
+        let stored = self
+            .db
+            .query_row(
+                "SELECT theme, font_size, page_turn FROM settings WHERE id = 0",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, f32>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((theme, font_size, page_turn)) = stored else {
+            return Ok(defaults);
+        };
+        Ok(ReaderSettings {
+            theme,
+            font_size,
+            page_turn: PageTurn::from_stored(&page_turn).unwrap_or(defaults.page_turn),
+        })
+    }
+
+    pub fn save_reader_settings(&self, settings: &ReaderSettings) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO settings (id, theme, font_size, page_turn) VALUES (0, ?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET
+                 theme = excluded.theme,
+                 font_size = excluded.font_size,
+                 page_turn = excluded.page_turn",
+            params![
+                settings.theme,
+                settings.font_size,
+                settings.page_turn.stored()
+            ],
         )?;
         Ok(())
     }

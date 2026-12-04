@@ -13,7 +13,7 @@ use gpui::{
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
-use lectio_core::library::{Bookmark, Library, book_id};
+use lectio_core::library::{Bookmark, Library, PageTurn, ReaderSettings, book_id};
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
@@ -29,6 +29,7 @@ pub const FONT_SIZES: [f32; 9] = [14.0, 15.5, 17.0, 18.5, 20.2, 22.0, 24.0, 26.5
 const DEFAULT_FONT_STEP: usize = 4;
 /// Calm：录屏里阅读页用的就是它（第 52 秒的设置面板里它被选中），从它开始才能和参考帧逐像素对照。
 const DEFAULT_THEME: usize = 4;
+const DEFAULT_PAGE_TURN: PageTurn = PageTurn::Slide;
 
 // 版心按 Apple 图书在 440×956pt 的 Pro Max 上的排法量出（.design/reference/apple-books/t008、t004）：
 // 正文字号 20.2pt 时每行 19 个汉字，行距 32.67pt，段距 12.7pt，首行基线约在 y=138。
@@ -151,6 +152,7 @@ pub struct Reader {
     overlay_changed: Instant,
     theme: usize,
     font_step: usize,
+    page_turn: PageTurn,
     bookmarks: Vec<Bookmark>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
@@ -172,6 +174,22 @@ impl Reader {
         let library = Library::open(library_path)?;
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
         let bookmarks = library.bookmarks(&book_id)?;
+        let settings = library.reader_settings(ReaderSettings {
+            theme: THEMES[DEFAULT_THEME].name.to_string(),
+            font_size: FONT_SIZES[DEFAULT_FONT_STEP],
+            page_turn: DEFAULT_PAGE_TURN,
+        })?;
+        let theme = THEMES
+            .iter()
+            .position(|theme| theme.name == settings.theme)
+            .unwrap_or(DEFAULT_THEME);
+        let font_step = (0..FONT_SIZES.len())
+            .min_by(|&a, &b| {
+                (FONT_SIZES[a] - settings.font_size)
+                    .abs()
+                    .total_cmp(&(FONT_SIZES[b] - settings.font_size).abs())
+            })
+            .unwrap_or(DEFAULT_FONT_STEP);
         let toc = epub
             .toc
             .iter()
@@ -220,8 +238,9 @@ impl Reader {
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
-            theme: DEFAULT_THEME,
-            font_step: DEFAULT_FONT_STEP,
+            theme,
+            font_step,
+            page_turn: settings.page_turn,
             bookmarks,
             notice: None,
             font_changed: None,
@@ -330,6 +349,18 @@ impl Reader {
         match self.library.save_progress(&self.book_id, self.anchor) {
             Ok(()) => self.saved = self.anchor,
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
+        }
+    }
+
+    /// 主题、字号、翻页方式一改就存，下次打开任何一本书都照这样。
+    fn save_settings(&self) {
+        let settings = ReaderSettings {
+            theme: self.theme().name.to_string(),
+            font_size: FONT_SIZES[self.font_step],
+            page_turn: self.page_turn,
+        };
+        if let Err(error) = self.library.save_reader_settings(&settings) {
+            eprintln!("lectio: 阅读设置没有存上：{error:#}");
         }
     }
 

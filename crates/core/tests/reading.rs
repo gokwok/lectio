@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
 use lectio_core::epub::Epub;
 use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
-use lectio_core::library::{Bookmark, Library, book_id, bookmark_date};
+use lectio_core::library::{Bookmark, Library, PageTurn, ReaderSettings, book_id, bookmark_date};
 use lectio_core::search::search_chapter;
 use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
@@ -311,7 +311,8 @@ fn point_at_lines_and_phrases(book: &[Chapter]) {
     );
 }
 
-/// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着。
+/// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着，
+/// 换过的主题、字号和翻页方式也留着。
 fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
     let path = local_fixture("mowang-vol1.epub");
     let id = book_id(&path).unwrap();
@@ -345,6 +346,23 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         char_offset: 0,
     };
     assert_eq!(first_open, cover, "第一次打开从封面开始");
+    let defaults = ReaderSettings {
+        theme: "Calm".to_string(),
+        font_size: 20.2,
+        page_turn: PageTurn::Curl,
+    };
+    assert_eq!(
+        library.reader_settings(defaults.clone()).unwrap(),
+        defaults,
+        "没改过设置时用调用方给的默认值"
+    );
+    let chosen = ReaderSettings {
+        theme: "Quiet".to_string(),
+        font_size: 22.0,
+        page_turn: PageTurn::Scroll,
+    };
+    library.save_reader_settings(&defaults).unwrap();
+    library.save_reader_settings(&chosen).unwrap();
     library.save_progress(&id, saved).unwrap();
     let bookmarks = [
         // 12-03 23:30 UTC 是北京时间 12-04 07:30：按本地日历是今天。
@@ -367,6 +385,7 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
 
     let library = Library::open(&library_path).unwrap();
     let restored = library.open_book(&id, "魔王奶爸 第一卷", now).unwrap();
+    assert_eq!(library.reader_settings(defaults).unwrap(), chosen);
     let mut book = Epub::open(&path).unwrap();
     let blocks = load_chapter(&mut book, restored.spine_index).unwrap();
     let text = chapter_text(&blocks);

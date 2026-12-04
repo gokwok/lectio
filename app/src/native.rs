@@ -9,12 +9,14 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
+use lectio_core::library::PageTurn;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGLineCap, CGLineJoin};
 use objc2_foundation::{
     NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSRange, NSString,
 };
@@ -23,22 +25,23 @@ use objc2_ui_kit::{
     NSIndexPathUIKitAdditions, NSLayoutConstraint, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSTextAlignment, UIAction, UIActivityIndicatorView,
     UIActivityIndicatorViewStyle, UIActivityViewController,
-    UIAdaptivePresentationControllerDelegate, UIBackgroundConfiguration, UIButton,
+    UIAdaptivePresentationControllerDelegate, UIBackgroundConfiguration, UIBezierPath, UIButton,
     UIButtonConfiguration, UIButtonConfigurationCornerStyle, UIButtonConfigurationTitleAlignment,
     UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
     UIContextMenuConfigurationElementOrder, UIControlEvents, UICornerConfiguration, UIEdgeInsets,
     UIEvent, UIFont, UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightBold,
     UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGlassEffect,
-    UIGlassEffectStyle, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
-    UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel,
-    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
-    UIMenuOptions, UIMutableTraits, UIPresentationController, UIScreen,
-    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
-    UIScrollViewKeyboardDismissMode, UISegmentedControl, UISheetPresentationControllerDetent,
-    UISlider, UITableView, UITableViewCell, UITableViewCellSelectionStyle,
-    UITableViewCellSeparatorStyle, UITableViewCellStyle, UITableViewDataSource,
-    UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle, UITextField, UITextInput,
-    UIUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController, UIVisualEffectView,
+    UIGlassEffectStyle, UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage,
+    UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView,
+    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UIMenu, UIMenuElement,
+    UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits,
+    UIPresentationController, UIScreen, UIScrollViewContentInsetAdjustmentBehavior,
+    UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
+    UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
+    UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
+    UITableViewDataSource, UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle,
+    UITextField, UITextInput, UIUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController,
+    UIVisualEffectView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -61,6 +64,7 @@ pub enum Event {
     FontLarger,
     /// 点了设置面板里的一个主题色块，值是它在主题表里的序号。
     Theme(usize),
+    PageTurn(PageTurn),
     LineGuideOn,
     Dimming(Dimming),
     LineGuideOff,
@@ -107,6 +111,7 @@ pub struct Settings {
     /// 字号刻度的不透明度：改了字号亮一会儿，再淡掉。
     pub dots: f32,
     pub theme: usize,
+    pub page_turn: PageTurn,
     pub dark: bool,
 }
 
@@ -1679,6 +1684,7 @@ struct SettingsViews {
     larger: Retained<UIButton>,
     dots: Retained<UIView>,
     dot_views: Vec<Retained<UIView>>,
+    turn: Retained<UIButton>,
     tiles: Vec<Retained<UIButton>>,
     themes: &'static [Theme],
 }
@@ -1792,7 +1798,6 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         .collect();
     view.addSubview(&dots);
 
-    // 翻页方式和外观只做了 Slide 和 Light，菜单里其余几项灰着。
     let turn_pill = capsule(
         CGRect::new(
             CGPoint::new(TURN_PILL.0, PILL_TOP),
@@ -1800,30 +1805,30 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         ),
         mtm,
     );
-    for (center_x, name, choices) in [
-        (
-            TURN_ICONS[0],
-            "doc",
-            ["Slide", "Curl", "Fade", "Scroll"].as_slice(),
-        ),
-        (
-            TURN_ICONS[1],
-            "sun.horizon.fill",
-            ["Light", "Dark", "Match System"].as_slice(),
-        ),
-    ] {
-        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        configuration.setImage(symbol(name, 17.0).as_deref());
-        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
-        let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
+    let pill_button = |center_x: f64| {
+        let button = UIButton::buttonWithConfiguration_primaryAction(
+            &UIButtonConfiguration::plainButtonConfiguration(mtm),
+            None,
+        );
         button.setFrame(CGRect::new(
             CGPoint::new(center_x - 26.0, 0.0),
             CGSize::new(52.0, PILL_HEIGHT),
         ));
-        button.setMenu(Some(&choice_menu(choices, mtm)));
         button.setShowsMenuAsPrimaryAction(true);
+        // 菜单往上长，默认会把第一项翻到离按钮最近处；录屏里 Slide 在最上面。
+        button.setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
         turn_pill.addSubview(&button);
-    }
+        button
+    };
+    // 菜单和按钮上的图标跟着当前方式变，由 `apply_settings` 设。
+    let turn = pill_button(TURN_ICONS[0]);
+    // 外观只做了 Light，菜单里其余几项灰着。
+    let appearance = pill_button(TURN_ICONS[1]);
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    configuration.setImage(symbol("sun.horizon.fill", 17.0).as_deref());
+    configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    appearance.setConfiguration(Some(&configuration));
+    appearance.setMenu(Some(&choice_menu(&["Light", "Dark", "Match System"], mtm)));
     view.addSubview(&turn_pill);
 
     for (name, center_x) in [("sun.min.fill", SUN_X.0), ("sun.max.fill", SUN_X.1)] {
@@ -1912,6 +1917,7 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
         larger,
         dots,
         dot_views,
+        turn,
         tiles,
         themes,
     };
@@ -1974,6 +1980,15 @@ fn apply_settings(
     if previous.is_none_or(|previous| previous.dots != settings.dots) {
         views.dots.setAlpha(CGFloat::from(settings.dots));
         views.dots.setHidden(settings.dots == 0.0);
+    }
+    if previous.is_none_or(|previous| previous.page_turn != settings.page_turn) {
+        let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        configuration.setImage(Some(&turn_icon(settings.page_turn, PILL_ICON_SCALE)));
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        views.turn.setConfiguration(Some(&configuration));
+        views
+            .turn
+            .setMenu(Some(&turn_menu(settings.page_turn, mtm)));
     }
     if previous.is_none_or(|previous| previous.theme != settings.theme) {
         for (index, (tile, theme)) in views.tiles.iter().zip(views.themes).enumerate() {
@@ -2042,6 +2057,161 @@ fn tile_configuration(
     }
     configuration.setBackground(&background);
     configuration
+}
+
+/// 翻页方式菜单，照录屏第 77.5 秒：Slide、Curl、Fast Fade、Scroll 从上到下，当前那项打勾。还没做的方式灰着。
+fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let items: Vec<Retained<UIMenuElement>> = [
+        (PageTurn::Slide, "Slide"),
+        (PageTurn::Curl, "Curl"),
+        (PageTurn::FastFade, "Fast Fade"),
+        (PageTurn::Scroll, "Scroll"),
+    ]
+    .into_iter()
+    .map(|(turn, title)| {
+        let handler = RcBlock::new(move |_: NonNull<UIAction>| emit(Event::PageTurn(turn)));
+        let item = unsafe {
+            UIAction::actionWithTitle_image_identifier_handler(
+                &NSString::from_str(title),
+                Some(&turn_icon(turn, 1.0)),
+                None,
+                RcBlock::as_ptr(&handler),
+                mtm,
+            )
+        };
+        if turn == current {
+            item.setState(UIMenuElementState::On);
+        }
+        if turn != PageTurn::Slide {
+            item.setAttributes(UIMenuElementAttributes::Disabled);
+        }
+        Retained::into_super(item)
+    })
+    .collect();
+    UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
+}
+
+/// 胶囊里的翻页图标比菜单里的大：录屏第 72 秒 Curl 图标高约 21pt，菜单里约 17pt。
+const PILL_ICON_SCALE: f64 = 1.25;
+
+/// 翻页方式的图标。Apple 图书用的是自己的私有图标，系统符号里没有，所以照录屏第 77.5 秒的菜单
+/// （crops/turn_menu.png，3 像素一点）描出来：一张 14×17.3pt 的圆角页，线宽 1.33pt；
+/// Slide 页里一个左箭头、右边露出后一页的边，Curl 右下角折起，Fast Fade 页里一道闪电，
+/// Scroll 页里五行字、右边一条滚动条。画成模板图，颜色跟着按钮和菜单走。
+fn turn_icon(turn: PageTurn, scale: f64) -> Retained<UIImage> {
+    const PAGE: (f64, f64) = (14.0, 17.33);
+    const LINE: f64 = 1.33;
+    let width = match turn {
+        PageTurn::Slide => 18.0,
+        PageTurn::Scroll => 17.2,
+        PageTurn::Curl | PageTurn::FastFade => PAGE.0,
+    };
+    let at = move |x: f64, y: f64| CGPoint::new(x * scale, y * scale);
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        UIColor::blackColor().setStroke();
+        UIColor::blackColor().setFill();
+        let stroke = |path: &UIBezierPath, width: f64| {
+            path.setLineWidth(width * scale);
+            path.setLineCapStyle(CGLineCap::Round);
+            path.setLineJoinStyle(CGLineJoin::Round);
+            path.stroke();
+        };
+        let inset = LINE / 2.0;
+        let page = || {
+            UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+                CGRect::new(
+                    at(inset, inset),
+                    CGSize::new((PAGE.0 - LINE) * scale, (PAGE.1 - LINE) * scale),
+                ),
+                2.0 * scale,
+            )
+        };
+        let polyline = |points: &[(f64, f64)]| {
+            let path = UIBezierPath::bezierPath();
+            for (index, &(x, y)) in points.iter().enumerate() {
+                if index == 0 {
+                    path.moveToPoint(at(x, y));
+                } else {
+                    path.addLineToPoint(at(x, y));
+                }
+            }
+            path
+        };
+        match turn {
+            PageTurn::Slide => {
+                stroke(&page(), LINE);
+                stroke(&polyline(&[(2.9, 8.8), (11.3, 8.8)]), 1.1);
+                stroke(&polyline(&[(6.6, 5.3), (2.9, 8.8), (6.6, 12.3)]), 1.1);
+                // 后一页只露出右边的一条，上下两端圆角。
+                let behind = UIBezierPath::bezierPath();
+                behind.moveToPoint(at(15.6, inset));
+                behind.addArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    at(15.6, inset + 1.7),
+                    1.7 * scale,
+                    -std::f64::consts::FRAC_PI_2,
+                    0.0,
+                    true,
+                );
+                behind.addLineToPoint(at(17.3, PAGE.1 - inset - 1.7));
+                behind.addArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    at(15.6, PAGE.1 - inset - 1.7),
+                    1.7 * scale,
+                    0.0,
+                    std::f64::consts::FRAC_PI_2,
+                    true,
+                );
+                stroke(&behind, LINE);
+            }
+            PageTurn::Curl => {
+                let right = PAGE.0 - inset;
+                let bottom = PAGE.1 - inset;
+                let outline = UIBezierPath::bezierPath();
+                outline.moveToPoint(at(inset, inset + 2.0));
+                outline.addQuadCurveToPoint_controlPoint(at(inset + 2.0, inset), at(inset, inset));
+                outline.addLineToPoint(at(right - 2.0, inset));
+                outline.addQuadCurveToPoint_controlPoint(at(right, inset + 2.0), at(right, inset));
+                outline.addLineToPoint(at(right, 9.0));
+                outline.addLineToPoint(at(7.0, bottom));
+                outline.addLineToPoint(at(inset + 2.0, bottom));
+                outline
+                    .addQuadCurveToPoint_controlPoint(at(inset, bottom - 2.0), at(inset, bottom));
+                outline.closePath();
+                stroke(&outline, LINE);
+                stroke(&polyline(&[(12.6, 9.67), (6.3, 9.67), (6.3, 15.6)]), LINE);
+            }
+            PageTurn::FastFade => {
+                stroke(&page(), LINE);
+                let bolt = polyline(&[
+                    (6.0, 4.5),
+                    (8.83, 4.5),
+                    (7.17, 7.67),
+                    (10.0, 7.67),
+                    (5.0, 13.83),
+                    (6.5, 9.17),
+                    (4.17, 9.17),
+                ]);
+                bolt.closePath();
+                bolt.setLineJoinStyle(CGLineJoin::Round);
+                bolt.fill();
+            }
+            PageTurn::Scroll => {
+                stroke(&page(), LINE);
+                for row in 0..5 {
+                    let y = 3.67 + f64::from(row) * 2.3;
+                    stroke(&polyline(&[(3.5, y), (10.3, y)]), 0.7);
+                }
+                stroke(&polyline(&[(16.4, 2.9), (16.4, 5.0)]), 1.5);
+                stroke(&polyline(&[(16.4, 5.0), (16.4, 13.8)]), 1.0);
+            }
+        }
+    });
+    let renderer = UIGraphicsImageRenderer::initWithSize(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(width * scale, PAGE.1 * scale),
+    );
+    // SAFETY: 绘制块只在这次调用里同步执行。
+    let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+    image.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate)
 }
 
 /// 菜单里只有第一项做好了：打着勾，其余灰着。

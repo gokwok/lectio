@@ -128,15 +128,24 @@ impl Reader {
                 if self.font_step > 0 {
                     self.font_step -= 1;
                     self.font_changed = Some(Instant::now());
+                    self.save_settings();
                 }
             }
             Event::FontLarger => {
                 if self.font_step + 1 < FONT_SIZES.len() {
                     self.font_step += 1;
                     self.font_changed = Some(Instant::now());
+                    self.save_settings();
                 }
             }
-            Event::Theme(index) => self.theme = index,
+            Event::Theme(index) => {
+                self.theme = index;
+                self.save_settings();
+            }
+            Event::PageTurn(turn) => {
+                self.page_turn = turn;
+                self.save_settings();
+            }
             // 开启时引导条停在当前页第一行（录屏第 18 秒）。
             Event::LineGuideOn => {
                 if let Some(start) = self.page(self.at).map(|page| page.start) {
@@ -254,6 +263,7 @@ impl Reader {
         crate::native::Settings {
             font_step: self.font_step,
             font_steps: FONT_SIZES.len(),
+            page_turn: self.page_turn,
             dots,
             theme: self.theme,
             dark: self.theme().dark,
