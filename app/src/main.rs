@@ -9,6 +9,9 @@ mod collections;
 mod ios;
 #[cfg(target_os = "ios")]
 mod native;
+#[cfg(target_os = "ios")]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+mod store;
 // 阅读界面的按钮、菜单、面板都是 UIKit 视图（native.rs），Mac 上的调试窗口里没有它们，
 // 只有它们才调用的方法在 Mac 上没人用。真正的死代码检查看 iOS 目标的 clippy。
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -24,6 +27,7 @@ mod theme;
 use shell::Shell;
 
 fn open_main_window(
+    home: &Path,
     library: PathBuf,
     imports: Vec<PathBuf>,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -36,10 +40,24 @@ fn open_main_window(
         window_bounds: Some(bounds),
         ..WindowOptions::default()
     };
+    // 书店下载的书交给 Shell 导入，和文件选择器来的书走同一条路。
+    #[cfg(target_os = "ios")]
+    let store = store::Store::new(
+        "https://z-library.ec".to_owned(),
+        home,
+        library.clone(),
+        cx,
+        |event| {
+            let store::Event::Downloaded { path, .. } = event;
+            tabs::emit(shell::ShellEvent::Downloaded(path));
+        },
+    );
+    #[cfg(not(target_os = "ios"))]
+    let _ = home;
     cx.open_window(options, |_, cx| {
         cx.new(|cx| {
             #[cfg(target_os = "ios")]
-            tabs::listen(cx);
+            tabs::listen(store, cx);
             Shell::new(library, imports, text_system, probe_log, cx)
                 .unwrap_or_else(|error| panic!("书库打不开：{error:#}"))
         })
@@ -97,9 +115,16 @@ fn main() {
         tabs::emit(shell::ShellEvent::Import(paths));
     });
     application.run(move |cx| {
+        #[cfg(all(target_os = "ios", debug_assertions))]
+        if let Ok(screen) = std::env::var("LECTIO_SCREEN")
+            && screen.starts_with("store")
+        {
+            store::debug::open(&screen, &home, &library, cx);
+            return;
+        }
         #[cfg(target_os = "ios")]
         gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-        open_main_window(library, imports, text_system, probe_log, cx);
+        open_main_window(&home, library, imports, text_system, probe_log, cx);
         #[cfg(target_os = "ios")]
         ios::install();
     });

@@ -33,6 +33,7 @@ use crate::collections::CollectionsSheet;
 use crate::native::{serif_font, symbol};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
+use crate::store::Store;
 
 /// 标签栏的五项，按显示顺序：名字、SF Symbol、对应的 `Tab`（新录屏 `crops/tabbar.png`）。
 const TABS: [(&str, &str, Tab); 5] = [
@@ -51,6 +52,7 @@ const TITLE_INSET: f64 = 33.0;
 struct Sink {
     shell: WeakEntity<Shell>,
     cx: AsyncApp,
+    store: Rc<Store>,
 }
 
 struct Views {
@@ -76,10 +78,11 @@ thread_local! {
     static PICKER: RefCell<Option<Retained<PickerDelegate>>> = const { RefCell::new(None) };
 }
 
-pub fn listen(cx: &mut Context<Shell>) {
+pub fn listen(store: Rc<Store>, cx: &mut Context<Shell>) {
     let sink = Sink {
         shell: cx.entity().downgrade(),
         cx: cx.to_async(),
+        store,
     };
     SINK.with(|slot| *slot.borrow_mut() = Some(sink));
 }
@@ -113,7 +116,10 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
             window.request_animation_frame();
             return;
         };
-        let views = build(root, shelf, mtm);
+        let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) else {
+            return;
+        };
+        let views = build(root, shelf, &store, mtm);
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
     }
     // 只短暂借用 VIEWS：下面调 UIKit 时它可能回调进来。
@@ -159,13 +165,35 @@ fn root_controller(window: &Window) -> Option<Retained<UIViewController>> {
     metal.window()?.rootViewController()
 }
 
-fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMarker) -> Views {
+fn build(
+    root: Retained<UIViewController>,
+    shelf: &Rc<Shelf>,
+    store: &Rc<Store>,
+    mtm: MainThreadMarker,
+) -> Views {
     let library = LibraryList::new(None, mtm);
     library.show(shelf.clone());
     let mut library_navigation = None;
     let controllers: Vec<Retained<UIViewController>> = TABS
         .iter()
         .map(|&(title, image, tab)| {
+            // 书店和搜索自带导航控制器和大标题（store/catalog.rs、store/search.rs）。
+            let ready = match tab {
+                Tab::BookStore => Some(store.storefront(mtm)),
+                Tab::Search => Some(store.search_controller(mtm)),
+                _ => None,
+            };
+            if let Some(controller) = ready {
+                let item = UITabBarItem::initWithTitle_image_tag(
+                    UITabBarItem::alloc(mtm),
+                    Some(&NSString::from_str(title)),
+                    symbol(image, 0.0).as_deref(),
+                    0,
+                );
+                // SAFETY: 标签项是刚建的，交给控制器持有。
+                unsafe { controller.setTabBarItem(Some(&item)) };
+                return controller;
+            }
             let content = match tab {
                 Tab::Library => library.controller.clone(),
                 Tab::Audiobooks => unavailable(
@@ -174,7 +202,7 @@ fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMar
                     "Audiobooks are coming in a later version of Lectio.",
                     mtm,
                 ),
-                // 主页、书店、搜索在后面的轮次里做，这一轮只占位。
+                // 主页在 codex/home 分支上做。
                 Tab::Home | Tab::BookStore | Tab::Search => UIViewController::new(mtm),
             };
             content.setTitle(Some(&NSString::from_str(title)));

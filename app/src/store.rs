@@ -1,0 +1,853 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{BackgroundExecutor, ForegroundExecutor};
+use lectio_core::store::{self, BookSummary, Session};
+use objc2::rc::{Retained, Weak};
+use objc2::{MainThreadMarker, MainThreadOnly, Message};
+use objc2_foundation::{NSArray, NSCache, NSData, NSDictionary, NSString};
+use objc2_ui_kit::{
+    NSDirectionalEdgeInsets, NSFontAttributeName, NSLayoutConstraint, NSObjectUIAccessibility,
+    UIActivityIndicatorView, UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle,
+    UIAlertController, UIAlertControllerStyle, UIBarButtonItem, UIButton, UIButtonConfiguration,
+    UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont, UIFontWeightBold,
+    UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageView, UILabel,
+    UILayoutConstraintAxis, UINavigationController, UINavigationItemBackButtonDisplayMode,
+    UINavigationItemLargeTitleDisplayMode, UIScrollView, UIScrollViewKeyboardDismissMode,
+    UIStackView, UIStackViewAlignment, UIView, UIViewContentMode, UIViewController,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::native::{action, label, serif_font, styled, symbol};
+
+mod account;
+mod catalog;
+mod product;
+mod search;
+
+#[cfg(debug_assertions)]
+pub(crate) mod debug;
+
+pub(crate) enum Event {
+    Downloaded {
+        path: PathBuf,
+        filename: Option<String>,
+        book: BookSummary,
+    },
+}
+
+pub(crate) struct Store {
+    domain: String,
+    library: PathBuf,
+    cache_dir: PathBuf,
+    history_file: PathBuf,
+    history: RefCell<History>,
+    session: RefCell<anyhow::Result<Option<Session>>>,
+    signing_in: Cell<bool>,
+    account_observers: RefCell<Vec<AccountObserver>>,
+    catalog: catalog::Catalog,
+    downloads: RefCell<HashSet<(u64, String)>>,
+    covers: Retained<NSCache<NSString, UIImage>>,
+    cover_queue: RefCell<VecDeque<String>>,
+    cover_waiters: RefCell<HashMap<String, Vec<Weak<UIImageView>>>>,
+    covers_in_flight: Cell<usize>,
+    background: BackgroundExecutor,
+    foreground: ForegroundExecutor,
+    emit: Box<dyn Fn(Event)>,
+}
+
+struct AccountObserver {
+    owner: Weak<UIViewController>,
+    refresh: Rc<dyn Fn()>,
+}
+
+impl Store {
+    pub(crate) fn new(
+        domain: String,
+        home: &Path,
+        library: PathBuf,
+        cx: &gpui::App,
+        emit: impl Fn(Event) + 'static,
+    ) -> Rc<Self> {
+        let history_file = home.join("Library/Application Support/Lectio/store-history.json");
+        let history = std::fs::read(&history_file)
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_else(|| History {
+                queries: Vec::new(),
+                viewed: Vec::new(),
+            });
+        let cache = unsafe {
+            let cache = NSCache::new();
+            cache.setCountLimit(128);
+            cache
+        };
+        Rc::new(Self {
+            session: RefCell::new(account::read_session(&domain)),
+            domain,
+            library,
+            cache_dir: home.join("Library/Caches/Lectio/StoreCovers"),
+            history_file,
+            history: RefCell::new(history),
+            signing_in: Cell::new(false),
+            account_observers: RefCell::new(Vec::new()),
+            catalog: catalog::Catalog::new(),
+            downloads: RefCell::new(HashSet::new()),
+            covers: cache,
+            cover_queue: RefCell::new(VecDeque::new()),
+            cover_waiters: RefCell::new(HashMap::new()),
+            covers_in_flight: Cell::new(0),
+            background: cx.background_executor().clone(),
+            foreground: cx.foreground_executor().clone(),
+            emit: Box::new(emit),
+        })
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(T) + 'static,
+    ) {
+        let task = self.background.spawn(async move { work() });
+        self.foreground
+            .spawn(async move { done(task.await) })
+            .detach();
+    }
+
+    fn session(&self) -> Option<Session> {
+        self.session.borrow().as_ref().ok()?.clone()
+    }
+
+    fn update_session(&self, result: anyhow::Result<Option<Session>>) {
+        let changed = self.session.borrow().as_ref().ok().and_then(Option::as_ref)
+            != result.as_ref().ok().and_then(Option::as_ref);
+        *self.session.borrow_mut() = result;
+        if changed {
+            self.catalog.forget_recommendations();
+        }
+        self.account_changed();
+    }
+
+    fn observe_account(&self, owner: &UIViewController, refresh: impl Fn() + 'static) {
+        let mut observers = self.account_observers.borrow_mut();
+        observers.retain(|observer| observer.owner.load().is_some());
+        observers.push(AccountObserver {
+            owner: Weak::from(owner),
+            refresh: Rc::new(refresh),
+        });
+    }
+
+    fn account_changed(&self) {
+        let refresh: Vec<_> = self
+            .account_observers
+            .borrow()
+            .iter()
+            .filter(|observer| observer.owner.load().is_some())
+            .map(|observer| observer.refresh.clone())
+            .collect();
+        for refresh in refresh {
+            refresh();
+        }
+    }
+
+    fn cover(self: &Rc<Self>, book: &BookSummary, view: &UIImageView) {
+        let Some(url) = book.cover_url.as_ref() else {
+            return;
+        };
+        if let Some(image) = unsafe { self.covers.objectForKey(&NSString::from_str(url)) } {
+            view.setImage(Some(&image));
+            view.setBackgroundColor(None);
+            return;
+        }
+        let mut waiters = self.cover_waiters.borrow_mut();
+        let is_queued = waiters.contains_key(url);
+        waiters
+            .entry(url.clone())
+            .or_default()
+            .push(Weak::from(view));
+        drop(waiters);
+        if !is_queued {
+            self.cover_queue.borrow_mut().push_back(url.clone());
+            self.load_covers();
+        }
+    }
+
+    fn load_covers(self: &Rc<Self>) {
+        while self.covers_in_flight.get() < 5 {
+            let Some(url) = self.cover_queue.borrow_mut().pop_front() else {
+                return;
+            };
+            let mut pending = self.cover_waiters.borrow_mut();
+            let Some(waiters) = pending.get_mut(&url) else {
+                continue;
+            };
+            waiters.retain(|view| view.load().is_some());
+            if waiters.is_empty() {
+                pending.remove(&url);
+                continue;
+            }
+            drop(pending);
+            self.covers_in_flight.set(self.covers_in_flight.get() + 1);
+            let remote = url.clone();
+            let dir = self.cache_dir.clone();
+            let store = Rc::downgrade(self);
+            self.run(
+                move || cover_bytes(&dir, &remote),
+                move |bytes| {
+                    let Some(store) = store.upgrade() else {
+                        return;
+                    };
+                    store.covers_in_flight.set(store.covers_in_flight.get() - 1);
+                    let waiters = store.cover_waiters.borrow_mut().remove(&url);
+                    if let (Ok(bytes), Some(waiters)) = (bytes, waiters)
+                        && let Some(image) = UIImage::imageWithData(&NSData::with_bytes(&bytes))
+                    {
+                        unsafe {
+                            store
+                                .covers
+                                .setObject_forKey(&image, &NSString::from_str(&url))
+                        };
+                        for view in waiters.into_iter().filter_map(|view| view.load()) {
+                            view.setImage(Some(&image));
+                            view.setBackgroundColor(None);
+                        }
+                    }
+                    store.load_covers();
+                },
+            );
+        }
+    }
+
+    fn update_history(&self, change: impl FnOnce(&mut History)) -> anyhow::Result<()> {
+        let mut history = self.history.borrow_mut();
+        let mut changed = history.clone();
+        change(&mut changed);
+        let dir = self.history_file.parent().expect("store history directory");
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &changed)?;
+        file.persist(&self.history_file)?;
+        *history = changed;
+        Ok(())
+    }
+}
+
+fn cover_bytes(dir: &Path, url: &str) -> anyhow::Result<Vec<u8>> {
+    const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
+    let url = url::Url::parse(url)?;
+    anyhow::ensure!(url.scheme() == "https");
+    let cache_file = dir.join(format!("{:x}", Sha256::digest(url.as_str())));
+    if let Ok(mut file) = std::fs::File::open(&cache_file)
+        && file.metadata()?.len() <= MAX_COVER_BYTES as u64
+    {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .max_redirects(0)
+        .build()
+        .new_agent();
+    let mut response = agent.get(url.as_str()).call()?;
+    anyhow::ensure!(
+        response
+            .headers()
+            .get("content-type")
+            .is_some_and(|value| value.as_bytes().starts_with(b"image/"))
+    );
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_COVER_BYTES as u64)
+        .read_to_vec()?;
+    if std::fs::create_dir_all(dir).is_ok()
+        && let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir)
+        && temp.write_all(&bytes).is_ok()
+    {
+        let _ = temp.persist(cache_file);
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct History {
+    queries: Vec<String>,
+    viewed: Vec<RecentBook>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RecentBook {
+    id: u64,
+    hash: String,
+    title: String,
+    author: Option<String>,
+    cover_url: Option<String>,
+}
+
+impl RecentBook {
+    fn summary(&self) -> BookSummary {
+        BookSummary {
+            id: self.id,
+            hash: self.hash.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            cover_url: self.cover_url.clone(),
+            year: None,
+            language: None,
+            extension: None,
+            file_size: None,
+            publisher: None,
+            series: None,
+            rating: None,
+        }
+    }
+}
+
+fn vertical(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
+    let stack = UIStackView::new(mtm);
+    stack.setAxis(UILayoutConstraintAxis::Vertical);
+    stack.setSpacing(spacing);
+    stack
+}
+
+fn horizontal(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
+    let stack = UIStackView::new(mtm);
+    stack.setAlignment(UIStackViewAlignment::Center);
+    stack.setSpacing(spacing);
+    stack
+}
+
+fn insets(top: f64, left: f64, bottom: f64, right: f64) -> NSDirectionalEdgeInsets {
+    NSDirectionalEdgeInsets {
+        top,
+        leading: left,
+        bottom,
+        trailing: right,
+    }
+}
+
+fn activate(constraints: &[Retained<NSLayoutConstraint>], mtm: MainThreadMarker) {
+    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(constraints), mtm);
+}
+
+fn page(
+    controller: &UIViewController,
+    title: &str,
+    spacing: f64,
+    padding: NSDirectionalEdgeInsets,
+) -> (Retained<UIScrollView>, Retained<UIStackView>) {
+    let mtm = controller.mtm();
+    let root = controller.view().expect("UIKit controller view");
+    root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+    controller.setTitle(Some(&NSString::from_str(title)));
+    let item = controller.navigationItem();
+    item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
+    item.setBackButtonDisplayMode(UINavigationItemBackButtonDisplayMode::Minimal);
+    let scroll = UIScrollView::new(mtm);
+    scroll.setAlwaysBounceVertical(true);
+    scroll.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::OnDrag);
+    scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+    root.addSubview(&scroll);
+
+    let stack = vertical(spacing, mtm);
+    stack.setDirectionalLayoutMargins(padding);
+    stack.setLayoutMarginsRelativeArrangement(true);
+    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    scroll.addSubview(&stack);
+    let layout = scroll.contentLayoutGuide();
+    activate(
+        &[
+            scroll
+                .topAnchor()
+                .constraintEqualToAnchor(&root.topAnchor()),
+            scroll
+                .bottomAnchor()
+                .constraintEqualToAnchor(&root.keyboardLayoutGuide().topAnchor()),
+            scroll
+                .leadingAnchor()
+                .constraintEqualToAnchor(&root.leadingAnchor()),
+            scroll
+                .trailingAnchor()
+                .constraintEqualToAnchor(&root.trailingAnchor()),
+            stack
+                .topAnchor()
+                .constraintEqualToAnchor(&layout.topAnchor()),
+            stack
+                .bottomAnchor()
+                .constraintEqualToAnchor(&layout.bottomAnchor()),
+            stack
+                .leadingAnchor()
+                .constraintEqualToAnchor(&layout.leadingAnchor()),
+            stack
+                .trailingAnchor()
+                .constraintEqualToAnchor(&layout.trailingAnchor()),
+            stack
+                .widthAnchor()
+                .constraintEqualToAnchor(&scroll.frameLayoutGuide().widthAnchor()),
+        ],
+        mtm,
+    );
+    (scroll, stack)
+}
+
+fn navigation(
+    controller: &UIViewController,
+    large_titles: bool,
+) -> Retained<UINavigationController> {
+    let mtm = controller.mtm();
+    let nav = UINavigationController::initWithRootViewController(
+        UINavigationController::alloc(mtm),
+        controller,
+    );
+    let bar = nav.navigationBar();
+    bar.setPrefersLargeTitles(large_titles);
+    unsafe {
+        bar.setTintColor(Some(&UIColor::labelColor()));
+        let title = serif_font(18.0, UIFontWeightBold);
+        bar.setTitleTextAttributes(Some(&NSDictionary::from_slices(
+            &[NSFontAttributeName],
+            &[title.as_ref()],
+        )));
+    }
+    nav
+}
+
+fn tab_title(controller: &UIViewController, title: &str) {
+    let mtm = controller.mtm();
+    let title = padded(&heading(title, 38.0, mtm), insets(0.0, 10.0, 0.0, 0.0));
+    title.setUserInteractionEnabled(false);
+    let bar_title = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &title);
+    bar_title.setHidesSharedBackground(true);
+    controller.setTitle(None);
+    let item = controller.navigationItem();
+    item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
+    item.setLeftBarButtonItem(Some(&bar_title));
+}
+
+fn remove_content(stack: &UIStackView) {
+    for view in stack.arrangedSubviews().iter() {
+        stack.removeArrangedSubview(&view);
+        view.removeFromSuperview();
+    }
+}
+
+fn text(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<UILabel> {
+    let text = label(
+        text,
+        size,
+        unsafe { UIFontWeightRegular },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    text.setNumberOfLines(0);
+    text
+}
+
+fn secondary(text: &str, size: f64, mtm: MainThreadMarker) -> Retained<UILabel> {
+    let text = label(
+        text,
+        size,
+        unsafe { UIFontWeightRegular },
+        &UIColor::secondaryLabelColor(),
+        mtm,
+    );
+    text.setNumberOfLines(0);
+    text
+}
+
+fn heading(title: &str, size: f64, mtm: MainThreadMarker) -> Retained<UILabel> {
+    let title = text(title, size, mtm);
+    unsafe { title.setFont(Some(&serif_font(size, UIFontWeightBold))) };
+    title
+}
+
+fn padded(view: &UIView, padding: NSDirectionalEdgeInsets) -> Retained<UIStackView> {
+    let wrapper = vertical(0.0, view.mtm());
+    wrapper.setDirectionalLayoutMargins(padding);
+    wrapper.setLayoutMarginsRelativeArrangement(true);
+    wrapper.addArrangedSubview(view);
+    wrapper
+}
+
+fn button(
+    title: &str,
+    prominent: bool,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIButton> {
+    let configuration = if prominent {
+        UIButtonConfiguration::filledButtonConfiguration(mtm)
+    } else {
+        UIButtonConfiguration::plainButtonConfiguration(mtm)
+    };
+    configuration.setTitle(Some(&NSString::from_str(title)));
+    configuration.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
+    if prominent {
+        configuration.setBaseBackgroundColor(Some(&UIColor::labelColor()));
+        configuration.setBaseForegroundColor(Some(&UIColor::systemBackgroundColor()));
+    } else {
+        configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    }
+    UIButton::buttonWithConfiguration_primaryAction(&configuration, Some(&action(handler, mtm)))
+}
+
+fn bar_item(
+    title: &str,
+    icon: &str,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIBarButtonItem> {
+    let action = action(handler, mtm);
+    action.setImage(symbol(icon, 18.0).as_deref());
+    let item = UIBarButtonItem::initWithPrimaryAction(UIBarButtonItem::alloc(mtm), Some(&action));
+    item.setAccessibilityLabel(Some(&NSString::from_str(title)), mtm);
+    item
+}
+
+fn close_item(controller: &UIViewController) -> Retained<UIBarButtonItem> {
+    let weak = Weak::from(controller);
+    bar_item(
+        "Close",
+        "xmark",
+        move || {
+            if let Some(controller) = weak.load() {
+                controller.dismissViewControllerAnimated_completion(true, None);
+            }
+        },
+        controller.mtm(),
+    )
+}
+
+fn modal(
+    presenter: &UIViewController,
+    sheet: &UIViewController,
+    completion: Option<&block2::DynBlock<dyn Fn()>>,
+) -> bool {
+    let mut presenter = presenter.retain();
+    while let Some(presented) = presenter.presentedViewController() {
+        if presented.isBeingDismissed() || presented.isBeingPresented() {
+            return false;
+        }
+        presenter = presented;
+    }
+    if presenter.view().and_then(|view| view.window()).is_none() {
+        return false;
+    }
+    presenter.presentViewController_animated_completion(sheet, true, completion);
+    true
+}
+
+fn alert(controller: &UIViewController, title: &str, message: &str) {
+    let mtm = controller.mtm();
+    let dialog = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str(title)),
+        Some(&NSString::from_str(message)),
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    let ok = UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str("OK")),
+        UIAlertActionStyle::Default,
+        None,
+        mtm,
+    );
+    dialog.addAction(&ok);
+    modal(controller, &dialog, None);
+}
+
+fn loading(mtm: MainThreadMarker) -> Retained<UIStackView> {
+    let view = vertical(6.0, mtm);
+    view.setAlignment(UIStackViewAlignment::Center);
+    let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
+        UIActivityIndicatorView::alloc(mtm),
+        UIActivityIndicatorViewStyle::Medium,
+    );
+    spinner.startAnimating();
+    view.addArrangedSubview(&spinner);
+    view.addArrangedSubview(&secondary("Loading…", 15.0, mtm));
+    view
+}
+
+fn page_loading(scroll: &UIScrollView, content: &UIStackView) -> Retained<UIView> {
+    let mtm = scroll.mtm();
+    let holder = UIView::new(mtm);
+    let indicator = loading(mtm);
+    indicator.setTranslatesAutoresizingMaskIntoConstraints(false);
+    holder.addSubview(&indicator);
+    content.addArrangedSubview(&holder);
+    activate(
+        &[
+            holder.heightAnchor().constraintEqualToAnchor_multiplier(
+                &scroll.frameLayoutGuide().heightAnchor(),
+                0.76,
+            ),
+            indicator
+                .centerXAnchor()
+                .constraintEqualToAnchor(&holder.centerXAnchor()),
+            indicator
+                .centerYAnchor()
+                .constraintEqualToAnchor(&holder.centerYAnchor()),
+        ],
+        mtm,
+    );
+    holder
+}
+
+#[derive(Clone, Copy)]
+enum CoverStyle {
+    Fit,
+    Fill,
+}
+
+fn cover_view(
+    store: &Rc<Store>,
+    book: &BookSummary,
+    width: f64,
+    height: f64,
+    style: CoverStyle,
+    mtm: MainThreadMarker,
+) -> Retained<UIImageView> {
+    let (placeholder, mode) = match style {
+        CoverStyle::Fit => (
+            symbol("book.closed.fill", width.min(28.0) * 0.7),
+            UIViewContentMode::ScaleAspectFit,
+        ),
+        CoverStyle::Fill => (None, UIViewContentMode::ScaleAspectFill),
+    };
+    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), placeholder.as_deref());
+    unsafe { view.setTintColor(Some(&UIColor::tertiaryLabelColor())) };
+    view.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
+    view.setContentMode(mode);
+    view.setClipsToBounds(true);
+    view.layer().setCornerRadius(3.0);
+    activate(
+        &[
+            view.widthAnchor().constraintEqualToConstant(width),
+            view.heightAnchor().constraintEqualToConstant(height),
+        ],
+        mtm,
+    );
+    store.cover(book, &view);
+    view
+}
+
+fn book_button(
+    book: &BookSummary,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIButton> {
+    let button = UIButton::new(mtm);
+    let title = match &book.author {
+        Some(author) => format!("{} by {author}", book.title),
+        None => book.title.clone(),
+    };
+    button.setAccessibilityLabel(Some(&NSString::from_str(&title)), mtm);
+    button.addAction_forControlEvents(
+        &action(handler, mtm),
+        UIControlEvents::PrimaryActionTriggered,
+    );
+    button
+}
+
+fn book_get(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    book: &BookSummary,
+    cover: &UIImageView,
+) -> Retained<UIButton> {
+    let mtm = controller.mtm();
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    configuration.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
+    configuration.setContentInsets(insets(0.0, 8.0, 0.0, 8.0));
+    let color = UIColor::labelColor();
+    configuration.setBaseForegroundColor(Some(&color));
+    let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
+    configuration.setAttributedTitle(Some(&styled("GET", &font, &color)));
+    let background = configuration.background();
+    background.setStrokeWidth(1.0);
+    background.setStrokeColor(Some(&color));
+    configuration.setBackground(&background);
+
+    let from = Weak::from(controller);
+    let source = Weak::from(cover);
+    let store = store.clone();
+    let book = book.clone();
+    let get = UIButton::buttonWithConfiguration_primaryAction(
+        &configuration,
+        Some(&action(
+            move || {
+                if let Some(from) = from.load() {
+                    product::open(&store, &from, book.clone(), source.load().as_deref(), true);
+                }
+            },
+            mtm,
+        )),
+    );
+    get.setAccessibilityLabel(Some(&NSString::from_str("Get")), mtm);
+    get.heightAnchor()
+        .constraintEqualToConstant(22.0)
+        .setActive(true);
+    get
+}
+
+fn book_row(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    book: &BookSummary,
+) -> Retained<UIStackView> {
+    let mtm = controller.mtm();
+    let cover = cover_view(store, book, 52.0, 76.0, CoverStyle::Fit, mtm);
+    let text_block = vertical(2.0, mtm);
+    let title = label(
+        &book.title,
+        14.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setNumberOfLines(2);
+    text_block.addArrangedSubview(&title);
+    if let Some(author) = &book.author {
+        let author = secondary(author, 13.0, mtm);
+        author.setNumberOfLines(1);
+        text_block.addArrangedSubview(&author);
+    }
+    let caption = match (book.extension.as_deref(), book.rating) {
+        (Some(extension), Some(rating)) => {
+            format!("{} · ★ {rating:.1}", extension.to_ascii_uppercase())
+        }
+        (Some(extension), None) => extension.to_ascii_uppercase(),
+        (None, Some(rating)) => format!("★ {rating:.1}"),
+        (None, None) => "Book".to_owned(),
+    };
+    text_block.addArrangedSubview(&secondary(&caption, 11.0, mtm));
+    let info = horizontal(16.0, mtm);
+    info.addArrangedSubview(&cover);
+    info.addArrangedSubview(&text_block);
+    book_hit_area(store, controller, book, &cover, &info);
+
+    let row = horizontal(16.0, mtm);
+    row.addArrangedSubview(&info);
+    let get = book_get(store, controller, book, &cover);
+    get.widthAnchor()
+        .constraintEqualToConstant(58.0)
+        .setActive(true);
+    row.addArrangedSubview(&get);
+    row
+}
+
+fn book_hit_area(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    book: &BookSummary,
+    cover: &UIImageView,
+    tile: &UIStackView,
+) {
+    let mtm = controller.mtm();
+    let from = Weak::from(controller);
+    let source = Weak::from(cover);
+    let store = store.clone();
+    let selected = book.clone();
+    let tap = book_button(
+        book,
+        move || {
+            if let Some(from) = from.load() {
+                product::open(
+                    &store,
+                    &from,
+                    selected.clone(),
+                    source.load().as_deref(),
+                    false,
+                );
+            }
+        },
+        mtm,
+    );
+    tap.setTranslatesAutoresizingMaskIntoConstraints(false);
+    tile.addSubview(&tap);
+    activate(
+        &[
+            tap.topAnchor().constraintEqualToAnchor(&tile.topAnchor()),
+            tap.bottomAnchor()
+                .constraintEqualToAnchor(&tile.bottomAnchor()),
+            tap.leadingAnchor()
+                .constraintEqualToAnchor(&tile.leadingAnchor()),
+            tap.trailingAnchor()
+                .constraintEqualToAnchor(&tile.trailingAnchor()),
+        ],
+        mtm,
+    );
+}
+
+fn shelf(
+    store: &Rc<Store>,
+    controller: &UIViewController,
+    books: &[BookSummary],
+    width: f64,
+) -> Retained<UIScrollView> {
+    let mtm = controller.mtm();
+    let height = (width * 1.5).round();
+    let (scroll, row) = cover_rail(height + 85.0, 16.0, mtm);
+    for book in books {
+        let tile = vertical(5.0, mtm);
+        tile.setAlignment(UIStackViewAlignment::Leading);
+        let cover = cover_view(store, book, width, height, CoverStyle::Fit, mtm);
+        let info = vertical(6.0, mtm);
+        info.addArrangedSubview(&cover);
+        let labels = vertical(2.0, mtm);
+        let title = text(&book.title, 14.0, mtm);
+        title.setNumberOfLines(1);
+        labels.addArrangedSubview(&title);
+        if let Some(author) = &book.author {
+            let author = secondary(author, 13.0, mtm);
+            author.setNumberOfLines(1);
+            labels.addArrangedSubview(&author);
+        }
+        info.addArrangedSubview(&labels);
+        book_hit_area(store, controller, book, &cover, &info);
+        tile.addArrangedSubview(&info);
+        tile.addArrangedSubview(&book_get(store, controller, book, &cover));
+        row.addArrangedSubview(&tile);
+    }
+    scroll
+}
+
+fn cover_rail(
+    height: f64,
+    spacing: f64,
+    mtm: MainThreadMarker,
+) -> (Retained<UIScrollView>, Retained<UIStackView>) {
+    let scroll = UIScrollView::new(mtm);
+    scroll.setShowsHorizontalScrollIndicator(false);
+    scroll.setDirectionalLockEnabled(true);
+    let row = horizontal(spacing, mtm);
+    row.setAlignment(UIStackViewAlignment::Top);
+    row.setDirectionalLayoutMargins(insets(0.0, 32.0, 0.0, 32.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    row.setTranslatesAutoresizingMaskIntoConstraints(false);
+    scroll.addSubview(&row);
+    let content = scroll.contentLayoutGuide();
+    activate(
+        &[
+            scroll.heightAnchor().constraintEqualToConstant(height),
+            row.topAnchor()
+                .constraintEqualToAnchor(&content.topAnchor()),
+            row.bottomAnchor()
+                .constraintEqualToAnchor(&content.bottomAnchor()),
+            row.leadingAnchor()
+                .constraintEqualToAnchor(&content.leadingAnchor()),
+            row.trailingAnchor()
+                .constraintEqualToAnchor(&content.trailingAnchor()),
+            row.heightAnchor()
+                .constraintEqualToAnchor(&scroll.frameLayoutGuide().heightAnchor()),
+        ],
+        mtm,
+    );
+    (scroll, row)
+}

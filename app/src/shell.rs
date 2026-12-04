@@ -46,6 +46,8 @@ pub enum ShellEvent {
     OpenBook(String),
     /// 从文件选择器或"用 Lectio 打开"来的 EPUB。
     Import(Vec<PathBuf>),
+    /// 书店下载到临时文件的书：导入后删掉临时文件。
+    Downloaded(PathBuf),
     SetView(LibraryView),
     SetSort(Sort),
     RemoveBooks(Vec<String>),
@@ -138,6 +140,11 @@ impl Shell {
             }
             ShellEvent::Import(paths) => {
                 self.import(paths);
+                Ok(())
+            }
+            ShellEvent::Downloaded(path) => {
+                self.import(vec![path.clone()]);
+                let _ = std::fs::remove_file(&path);
                 Ok(())
             }
             ShellEvent::SetView(view) => {

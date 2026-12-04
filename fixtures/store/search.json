@@ -1,0 +1,56 @@
+{
+  "success": 1,
+  "books": [
+    {
+      "id": 4128,
+      "content_type": "book",
+      "title": "Tides &amp; Turning Points",
+      "author": "Mina Hale",
+      "volume": "",
+      "year": 2021,
+      "edition": null,
+      "publisher": "Lantern Quay Press",
+      "identifier": "",
+      "language": "English",
+      "pages": 0,
+      "series": "Harbor Notes",
+      "cover": "https://example.org/covers299/tides.jpg",
+      "active": 1,
+      "deleted": 0,
+      "filesize": 128512,
+      "filesizeString": "125 KB",
+      "extension": "epub",
+      "hash": "4abc91",
+      "interestScore": "4.5",
+      "qualityScore": "5.0",
+      "description": "<p>A field journal about harbor tides.</p>",
+      "categories": {"208": "Nature"},
+      "_isUserSavedBook": false
+    },
+    {
+      "id": 4129,
+      "content_type": "book",
+      "title": "Quay Almanac",
+      "author": "",
+      "year": 2020,
+      "publisher": null,
+      "language": "English",
+      "series": "",
+      "cover": "",
+      "filesize": 73960,
+      "filesizeString": "72 KB",
+      "extension": "epub",
+      "hash": "9c412d",
+      "description": ""
+    }
+  ],
+  "exactBooksCount": 2,
+  "pagination": {
+    "limit": 2,
+    "current": 1,
+    "before": false,
+    "next": false,
+    "total_items": 2,
+    "total_pages": 1
+  }
+}
