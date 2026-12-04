@@ -273,7 +273,7 @@ fn read_entry(archive: &mut ZipArchive<File>, path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn attr(element: &BytesStart, name: &[u8]) -> Result<Option<String>> {
+pub(crate) fn attr(element: &BytesStart, name: &[u8]) -> Result<Option<String>> {
     for attribute in element.attributes() {
         let attribute = attribute?;
         if attribute.key.local_name().as_ref() == name {
@@ -287,7 +287,7 @@ fn has_property(list: &str, wanted: &str) -> bool {
     list.split_ascii_whitespace().any(|p| p == wanted)
 }
 
-fn parent_dir(path: &str) -> String {
+pub(crate) fn parent_dir(path: &str) -> String {
     match path.rfind('/') {
         Some(i) => path[..i].to_string(),
         None => String::new(),
@@ -302,7 +302,7 @@ fn split_fragment(href: &str) -> (&str, Option<String>) {
 }
 
 /// 把相对于 `base_dir` 的 href 变成 zip 内的完整路径。href 在 OPF 里是 URL，要先做百分号解码。
-fn resolve(base_dir: &str, href: &str) -> String {
+pub(crate) fn resolve(base_dir: &str, href: &str) -> String {
     let href = percent_decode(href);
     let mut parts: Vec<&str> = if href.starts_with('/') {
         Vec::new()

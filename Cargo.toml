@@ -13,6 +13,7 @@ lectio_core = { path = "crates/core" }
 anyhow = "1.0.104"
 quick-xml = "0.37"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+imagesize = "0.14"
 # gpui-pre 的 iOS 支持依赖内部类名（120Hz、上屏监听），版本必须钉死。
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders"] }

@@ -2530,6 +2530,7 @@ name = "lectio_core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "imagesize",
  "quick-xml 0.37.5",
  "zip",
 ]
