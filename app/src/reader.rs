@@ -1,19 +1,22 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui::{
-    App, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
-    IntoElement, Render, SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem,
+    App, BoxShadow, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
+    IntoElement, Render, Rgba, SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem,
     TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img, point,
     prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
 use lectio_core::library::{Bookmark, Library, book_id};
-use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
+use lectio_core::typeset::{
+    Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
+};
 
 use crate::theme::{THEMES, Theme};
 
@@ -41,9 +44,12 @@ const FOLIO_Y: f32 = 906.0;
 const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
 /// 界面栏、书签提示和字号刻度的淡入淡出。
 const FADE: Duration = Duration::from_millis(220);
-const NOTICE: Duration = Duration::from_millis(1600);
+/// 状态提示（Bookmark: Added、Line Guide: On）显现多久才开始淡出，量自录屏第 17.6–20.7 秒。
+const NOTICE: Duration = Duration::from_millis(3000);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
+/// 按住引导条这么久再拖，拖的是引导条而不是翻页。
+const LONG_PRESS: Duration = Duration::from_millis(500);
 
 /// 页面上面盖着什么。“…”菜单开着时还是 Chrome：菜单是 UIKit 的，开合由它自己管。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +58,28 @@ pub enum Overlay {
     Chrome,
     Contents,
     Settings,
+}
+
+/// Line Guide 把其余各行压暗的档位（"…"菜单里的 Background Dimming）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dimming {
+    High,
+    Medium,
+    Low,
+    None,
+}
+
+impl Dimming {
+    /// 其余各行朝底色褪去多少。High 量自录屏第 18–22 秒：底色不变，字的墨色只剩一成；
+    /// 其余三档录屏里没出现，依次减弱。
+    fn fade(self) -> f32 {
+        match self {
+            Dimming::High => 0.9,
+            Dimming::Medium => 0.7,
+            Dimming::Low => 0.45,
+            Dimming::None => 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,7 +111,10 @@ struct Turn {
 struct Drag {
     start_x: f32,
     start_y: f32,
+    started: Instant,
     moved: bool,
+    /// 按住引导条后拖动：引导条跟着手指换行，页面不动。
+    guide: bool,
     samples: Vec<(Instant, f32)>,
 }
 
@@ -122,6 +153,11 @@ pub struct Reader {
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
     font_changed: Option<Instant>,
+    /// Line Guide 开着时，引导条所在那一行的首字偏移；不在当前页上时引导条停在本页第一行。
+    guide: Option<usize>,
+    /// 上一次开或关 Line Guide 的时刻和那时引导条所在的行：压暗照着它淡入淡出。
+    guide_toggled: (Instant, usize),
+    dimming: Dimming,
 }
 
 impl Reader {
@@ -184,6 +220,9 @@ impl Reader {
             bookmarks,
             notice: None,
             font_changed: None,
+            guide: None,
+            guide_toggled: (now - FADE, 0),
+            dimming: Dimming::High,
         })
     }
 
@@ -241,11 +280,16 @@ impl Reader {
 
     fn go_to(&mut self, at: Position) {
         self.at = at;
-        if let Some(page) = self.page(at) {
-            self.anchor = Locator {
-                spine_index: at.spine,
-                char_offset: page.start,
-            };
+        let Some(start) = self.page(at).map(|page| page.start) else {
+            return;
+        };
+        self.anchor = Locator {
+            spine_index: at.spine,
+            char_offset: start,
+        };
+        // 翻到新的一页，引导条从第一行开始。
+        if self.guide.is_some() {
+            self.guide = Some(start);
         }
     }
 
@@ -414,14 +458,67 @@ impl Reader {
             return;
         };
         self.go_to(next);
+        // 往回翻时引导条接着读的顺序停在上一页的末行。
+        if !forward
+            && self.guide.is_some()
+            && let Some(last) = self
+                .page(self.at)
+                .and_then(|page| page.lines.iter().rfind(|line| line.start < line.end))
+        {
+            self.guide = Some(last.start);
+        }
         self.turn.offset += if forward {
             self.page_width
         } else {
             -self.page_width
         };
+    }
+
+    /// 点按或拖动翻页时界面栏随之收起；引导条走到页头页尾带出来的翻页不收。
+    fn turn_page_by_hand(&mut self, forward: bool, velocity: f32) {
+        self.turn_page(forward, velocity);
         if self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
         }
+    }
+
+    /// 当前页上引导条所在的行。Line Guide 关着或这一页没有文字时是 None。
+    fn guided_line(&self) -> Option<&PageLine> {
+        guided_line(self.page(self.at)?, self.guide?)
+    }
+
+    /// 引导条往下或往上移一行，走出这一页就翻页。
+    fn move_guide(&mut self, down: bool) {
+        let Some(page) = self.page(self.at) else {
+            return;
+        };
+        let lines: Vec<&PageLine> = page
+            .lines
+            .iter()
+            .filter(|line| line.start < line.end)
+            .collect();
+        let Some(current) = self
+            .guided_line()
+            .and_then(|guided| lines.iter().position(|line| line.start == guided.start))
+        else {
+            return;
+        };
+        let target = if down {
+            lines.get(current + 1)
+        } else {
+            current.checked_sub(1).and_then(|index| lines.get(index))
+        };
+        if let Some(line) = target {
+            self.guide = Some(line.start);
+            return;
+        }
+        self.turn.offset = 0.0;
+        self.turn_page(down, 0.0);
+    }
+
+    /// 引导条的上下边：比行框高出 1pt，量自录屏第 18 秒（第一行的行框是 114–146.7，引导条 113–145.7）。
+    fn guide_band(line: &PageLine) -> (f32, f32) {
+        (line.top - 1.0, line.bottom - 1.0)
     }
 
     fn touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) {
@@ -438,18 +535,43 @@ impl Reader {
                 self.turn.drag = Some(Drag {
                     start_x: f32::from(event.start_position.x),
                     start_y: f32::from(event.start_position.y),
+                    started: now,
                     moved: false,
+                    guide: false,
                     samples: vec![(now, x)],
                 });
             }
             TouchPhase::Moved => {
+                let y = f32::from(event.position.y);
+                let on_band = self.guided_line().is_some_and(|line| {
+                    let (top, bottom) = Self::guide_band(line);
+                    let start_y = self.turn.drag.as_ref().map_or(y, |drag| drag.start_y);
+                    (top..bottom).contains(&start_y)
+                });
                 let Some(drag) = self.turn.drag.as_mut() else {
                     return;
                 };
                 let dx = x - drag.start_x;
-                let dy = f32::from(event.position.y) - drag.start_y;
+                let dy = y - drag.start_y;
+                if drag.guide {
+                    let distance = |line: &&PageLine| (line.top - y).max(y - line.bottom).max(0.0);
+                    if let Some(line) = self.page(self.at).and_then(|page| {
+                        page.lines
+                            .iter()
+                            .filter(|line| line.start < line.end)
+                            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                    }) {
+                        self.guide = Some(line.start);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if !drag.moved {
                     if dx.hypot(dy) <= TOUCH_SLOP {
+                        return;
+                    }
+                    if on_band && now.duration_since(drag.started) >= LONG_PRESS {
+                        drag.guide = true;
                         return;
                     }
                     // 和 Apple 图书一样，翻页途中开始的拖动先让上一页落定，再从这里拖：
@@ -480,8 +602,10 @@ impl Reader {
                 let Some(drag) = self.turn.drag.take() else {
                     return;
                 };
-                if !drag.moved {
-                    self.tap(drag.start_x);
+                if drag.guide {
+                    // 松手时引导条已经停在手指下的那一行。
+                } else if !drag.moved {
+                    self.tap(drag.start_x, drag.start_y);
                 } else {
                     let velocity = match (drag.samples.first(), drag.samples.last()) {
                         (Some((t0, x0)), Some((t1, x1))) if t1 > t0 => {
@@ -492,9 +616,9 @@ impl Reader {
                     let offset = self.turn.offset;
                     let width = self.page_width;
                     if offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0) {
-                        self.turn_page(true, velocity);
+                        self.turn_page_by_hand(true, velocity);
                     } else if offset > 0.0 && (offset > width * 0.25 || velocity > 300.0) {
-                        self.turn_page(false, velocity);
+                        self.turn_page_by_hand(false, velocity);
                     } else {
                         self.turn.velocity = velocity;
                         self.turn.settling = true;
@@ -512,7 +636,29 @@ impl Reader {
     }
 
     /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏。
-    fn tap(&mut self, x: f32) {
+    /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；
+    /// 点下面或右页边，下移一行；点在引导条上，显示或收起界面栏。界面栏不因此收起（录屏第 19.7–21.7 秒）。
+    fn tap(&mut self, x: f32, y: f32) {
+        if let Some(line) = self.guided_line() {
+            let (top, bottom) = Self::guide_band(line);
+            if x < MARGIN_X {
+                self.move_guide(false);
+            } else if x > self.page_width - MARGIN_X {
+                self.move_guide(true);
+            } else if y < top {
+                self.move_guide(false);
+            } else if y >= bottom {
+                self.move_guide(true);
+            } else {
+                let next = if self.overlay == Overlay::None {
+                    Overlay::Chrome
+                } else {
+                    Overlay::None
+                };
+                self.set_overlay(next);
+            }
+            return;
+        }
         let third = self.page_width / 3.0;
         let forward = if x < third {
             false
@@ -529,7 +675,7 @@ impl Reader {
         };
         // 上一次翻页还在走就又点了一下：让它落定，新的一页从屏幕边上进来，每一下都翻一页。
         self.turn.offset = 0.0;
-        self.turn_page(forward, 0.0);
+        self.turn_page_by_hand(forward, 0.0);
     }
 
     /// 推进一帧回弹，返回是否还要继续出帧。手指按着但还没拖动时，回弹照走。
@@ -618,6 +764,7 @@ impl Reader {
         dx: f32,
         folio_opacity: f32,
         height: f32,
+        band: Option<Band>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme();
         let pages = self.pages(at.spine).cloned();
@@ -632,7 +779,7 @@ impl Reader {
                     .collect()
             })
             .unwrap_or_default();
-        let (text, muted) = (theme.text(), theme.muted());
+        let (text, muted, background) = (theme.text(), theme.muted(), theme.background());
         div()
             .absolute()
             .top_0()
@@ -654,25 +801,89 @@ impl Reader {
                         let Some(page) = pages.as_ref().and_then(|pages| pages.get(at.page)) else {
                             return;
                         };
-                        for run in &page.runs {
-                            let color = match run.ink {
-                                Ink::Text => text,
-                                Ink::Grey(level) => theme.grey(level),
-                                Ink::Muted => muted,
-                            };
-                            for glyph in &run.glyphs {
-                                let origin = bounds.origin + point(px(glyph.x), px(glyph.y));
-                                window
-                                    .paint_glyph(
-                                        origin,
-                                        FontId(run.font),
-                                        GlyphId(glyph.id),
-                                        px(run.size),
-                                        color.into(),
-                                    )
-                                    .ok();
+                        let paint_glyphs = |window: &mut Window, lines: Range<usize>| {
+                            for run in &page.runs {
+                                let color = match run.ink {
+                                    Ink::Text => text,
+                                    Ink::Grey(level) => theme.grey(level),
+                                    Ink::Muted => muted,
+                                };
+                                for glyph in &run.glyphs {
+                                    if !lines.contains(&glyph.offset) {
+                                        continue;
+                                    }
+                                    let origin = bounds.origin + point(px(glyph.x), px(glyph.y));
+                                    window
+                                        .paint_glyph(
+                                            origin,
+                                            FontId(run.font),
+                                            GlyphId(glyph.id),
+                                            px(run.size),
+                                            color.into(),
+                                        )
+                                        .ok();
+                                }
                             }
+                        };
+                        paint_glyphs(window, 0..usize::MAX);
+                        let Some(band) = band else {
+                            return;
+                        };
+                        // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
+                        let width = bounds.size.width;
+                        for (from, to) in [
+                            (CONTENT_TOP - 8.0, band.top),
+                            (band.bottom, height - CONTENT_BOTTOM + 8.0),
+                        ] {
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    bounds.origin + point(px(0.0), px(from)),
+                                    gpui::size(width, px(to - from)),
+                                ),
+                                band.veil,
+                            ));
                         }
+                        // 引导条照录屏第 18 秒的亮度剖面：x 4–436 的胶囊，四周一圈软投影（下方最深、延到 9pt），
+                        // 条内顶上 9pt 渐暗，约 1pt 的亮边，条里是不透明的页面底色。GPUI 的投影不挖空元素本身，
+                        // 所以先铺底色再把这一行的字重画一遍。
+                        let rect = gpui::Bounds::new(
+                            bounds.origin + point(px(4.0), px(band.top)),
+                            gpui::size(width - px(8.0), px(band.bottom - band.top)),
+                        );
+                        let radius = gpui::Corners::all(px((band.bottom - band.top) / 2.0));
+                        let black = |alpha: f32| gpui::hsla(0.0, 0.0, 0.0, alpha * band.strength);
+                        window.paint_drop_shadows(
+                            rect,
+                            radius,
+                            &[BoxShadow {
+                                color: black(0.065),
+                                offset: point(px(0.0), px(3.0)),
+                                blur_radius: px(5.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }],
+                        );
+                        window.paint_quad(gpui::fill(rect, background).corner_radii(radius));
+                        paint_glyphs(window, band.line);
+                        window.paint_quad(
+                            gpui::fill(
+                                rect,
+                                gpui::linear_gradient(
+                                    180.0,
+                                    gpui::linear_color_stop(black(0.035), 0.0),
+                                    gpui::linear_color_stop(black(0.0), 0.28),
+                                ),
+                            )
+                            .corner_radii(radius),
+                        );
+                        window.paint_quad(
+                            gpui::outline(
+                                rect,
+                                gpui::hsla(0.0, 0.0, 1.0, 0.6 * band.strength),
+                                gpui::BorderStyle::Solid,
+                            )
+                            .corner_radii(radius),
+                        );
                     },
                 )
                 .absolute()
@@ -741,7 +952,8 @@ impl Render for Reader {
 
         let now = Instant::now();
         let turning = self.advance_turn(now);
-        let fading = now.duration_since(self.overlay_changed) < FADE;
+        let fading = now.duration_since(self.overlay_changed) < FADE
+            || now.duration_since(self.guide_toggled.0) < FADE;
         let noticing = self
             .notice
             .as_ref()
@@ -790,16 +1002,49 @@ impl Render for Reader {
         // 整设备像素对齐：页面停在小数位置时，所有字形都会按新的亚像素位置重新光栅化。
         let scale = window.scale_factor();
         let offset = (self.turn.offset * scale).round() / scale;
-        let mut pages = vec![(self.at, offset)];
+        // Line Guide 开关时压暗淡入淡出；关掉后照着关的那一刻引导条的位置淡掉。
+        let toggled =
+            (now.duration_since(self.guide_toggled.0).as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+        let eased = 1.0 - (1.0 - toggled).powi(3);
+        let (strength, guide) = match self.guide {
+            Some(offset) => (eased, offset),
+            None => (1.0 - eased, self.guide_toggled.1),
+        };
+        let veil = Rgba {
+            a: strength * self.dimming.fade(),
+            ..theme.background()
+        };
+        let band = |line: Option<&PageLine>| {
+            let line = line?;
+            let (top, bottom) = Self::guide_band(line);
+            (strength > 0.0).then_some(Band {
+                top,
+                bottom,
+                line: line.start..line.end,
+                veil,
+                strength,
+            })
+        };
+        // 翻页时滑进滑出的那一页，引导条停在翻过去后它会在的地方：上一页的末行，下一页的首行。
+        let text_lines = |at: Position| {
+            self.page(at)
+                .into_iter()
+                .flat_map(|page| page.lines.iter().filter(|line| line.start < line.end))
+        };
+        let mut pages = vec![(
+            self.at,
+            offset,
+            band(self.page(self.at).and_then(|page| guided_line(page, guide))),
+        )];
         if offset > 0.0
             && let Some(previous) = self.step(self.at, false)
         {
-            pages.push((previous, offset - width));
+            pages.push((previous, offset - width, band(text_lines(previous).last())));
         }
         if offset < 0.0
             && let Some(next) = self.step(self.at, true)
         {
-            pages.push((next, offset + width));
+            pages.push((next, offset + width, band(text_lines(next).next())));
         }
         let folio = 1.0 - chrome;
 
@@ -811,7 +1056,7 @@ impl Render for Reader {
             .children(
                 pages
                     .into_iter()
-                    .map(|(at, dx)| self.page_view(at, dx, folio, height)),
+                    .map(|(at, dx, band)| self.page_view(at, dx, folio, height, band)),
             )
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
@@ -844,6 +1089,24 @@ fn page_for(pages: &[Page], offset: usize) -> usize {
     pages
         .partition_point(|page| page.start <= offset)
         .saturating_sub(1)
+}
+
+/// Line Guide 在一页上的样子：引导条框住的那一行，盖在其余正文上的颜色，和开关过渡中的显现程度。
+struct Band {
+    top: f32,
+    bottom: f32,
+    line: Range<usize>,
+    veil: Rgba,
+    strength: f32,
+}
+
+/// 引导条在这一页上停的那一行：含 `offset` 的那一行，`offset` 不在这一页上时是第一行。没有字的行不算。
+fn guided_line(page: &Page, offset: usize) -> Option<&PageLine> {
+    let mut lines = page.lines.iter().filter(|line| line.start < line.end);
+    let first = lines.clone().next();
+    lines
+        .find(|line| (line.start..line.end).contains(&offset))
+        .or(first)
 }
 
 /// 在后台线程读出一章、排版。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。

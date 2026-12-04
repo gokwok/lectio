@@ -37,7 +37,7 @@ use objc2_ui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::reader::Reader;
+use crate::reader::{Dimming, Reader};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +56,9 @@ pub enum Event {
     FontLarger,
     /// 点了设置面板里的一个主题色块，值是它在主题表里的序号。
     Theme(usize),
+    LineGuideOn,
+    Dimming(Dimming),
+    LineGuideOff,
 }
 
 /// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -69,6 +72,8 @@ pub struct Chrome {
     pub bookmark_opacity: f32,
     pub bookmarked: bool,
     pub dark: bool,
+    /// Line Guide 开着时的压暗档位，决定“…”菜单里 Line Guide 那一项的样子。
+    pub line_guide: Option<Dimming>,
 }
 
 /// 目录面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新视图。
@@ -205,6 +210,9 @@ pub fn chrome(window: &Window, chrome: Chrome) {
                 .overlay
                 .setOverrideUserInterfaceStyle(interface_style(chrome.dark));
         }
+        if previous.is_none_or(|previous| previous.line_guide != chrome.line_guide) {
+            views.more.setMenu(Some(&more_menu(chrome.line_guide, mtm)));
+        }
     });
 }
 
@@ -276,7 +284,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         UIControlEvents::PrimaryActionTriggered,
     );
     let more = glass_button("ellipsis");
-    more.setMenu(Some(&more_menu(mtm)));
+    more.setMenu(Some(&more_menu(None, mtm)));
     more.setShowsMenuAsPrimaryAction(true);
     // 菜单从底部的按钮往上长。默认顺序会把第一项翻到离按钮最近处，Apple 图书是 Line Guide 一排在最上面。
     more.setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
@@ -296,16 +304,68 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
 }
 
 /// “…”菜单，照录屏第 16 秒：上面一排 Line Guide、Share，下面 Contents、Search Book、Themes & Settings。
-/// Line Guide 和搜索还没做，先灰着。
-fn more_menu(mtm: MainThreadMarker) -> Retained<UIMenu> {
+/// 搜索还没做，先灰着。Line Guide 开着时那一项展开成子菜单（录屏第 24 秒）：压暗档位和 Turn Off Line Guide。
+fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let line_guide = match line_guide {
+        None => Retained::into_super(menu_item(
+            "Line Guide",
+            LINE_GUIDE_SYMBOL,
+            Some(Event::LineGuideOn),
+            mtm,
+        )),
+        Some(current) => {
+            let levels: Vec<Retained<UIMenuElement>> = [
+                (Dimming::High, "High"),
+                (Dimming::Medium, "Medium"),
+                (Dimming::Low, "Low"),
+                (Dimming::None, "None"),
+            ]
+            .into_iter()
+            .map(|(dimming, title)| {
+                let item = menu_item(title, "", Some(Event::Dimming(dimming)), mtm);
+                if dimming == current {
+                    item.setState(UIMenuElementState::On);
+                }
+                Retained::into_super(item)
+            })
+            .collect();
+            let section = |title: &str, children: &[Retained<UIMenuElement>]| {
+                Retained::into_super(UIMenu::menuWithTitle_image_identifier_options_children(
+                    &NSString::from_str(title),
+                    None,
+                    None,
+                    UIMenuOptions::DisplayInline,
+                    &NSArray::from_retained_slice(children),
+                    mtm,
+                ))
+            };
+            let turn_off = menu_item("Turn Off Line Guide", "", Some(Event::LineGuideOff), mtm);
+            Retained::into_super(UIMenu::menuWithTitle_image_identifier_options_children(
+                &NSString::from_str("Line Guide"),
+                symbol(LINE_GUIDE_SYMBOL, MENU_SYMBOL).as_deref(),
+                None,
+                UIMenuOptions::empty(),
+                &NSArray::from_retained_slice(&[
+                    section("Background Dimming", &levels),
+                    section("", &[Retained::into_super(turn_off)]),
+                ]),
+                mtm,
+            ))
+        }
+    };
     let row = UIMenu::menuWithTitle_image_identifier_options_children(
         &NSString::new(),
         None,
         None,
         UIMenuOptions::DisplayInline,
         &NSArray::from_retained_slice(&[
-            menu_item("Line Guide", "text.line.magnify", None, mtm),
-            menu_item("Share", "square.and.arrow.up", Some(Event::Share), mtm),
+            line_guide,
+            Retained::into_super(menu_item(
+                "Share",
+                "square.and.arrow.up",
+                Some(Event::Share),
+                mtm,
+            )),
         ]),
         mtm,
     );
@@ -313,37 +373,43 @@ fn more_menu(mtm: MainThreadMarker) -> Retained<UIMenu> {
     UIMenu::menuWithChildren(
         &NSArray::from_retained_slice(&[
             Retained::into_super(row),
-            menu_item(
+            Retained::into_super(menu_item(
                 "Contents",
                 "list.bullet.rectangle.portrait",
                 Some(Event::OpenContents),
                 mtm,
-            ),
-            menu_item("Search Book", "magnifyingglass", None, mtm),
-            menu_item(
+            )),
+            Retained::into_super(menu_item("Search Book", "magnifyingglass", None, mtm)),
+            Retained::into_super(menu_item(
                 "Themes & Settings",
                 "textformat.size",
                 Some(Event::OpenSettings),
                 mtm,
-            ),
+            )),
         ]),
         mtm,
     )
 }
 
-/// `event` 为 None 的项是还没做的功能，显示成禁用。
+const LINE_GUIDE_SYMBOL: &str = "text.line.magnify";
+
+/// `event` 为 None 的项是还没做的功能，显示成禁用。`symbol` 为空时不带图标。
 fn menu_item(
     title: &str,
     symbol: &str,
     event: Option<Event>,
     mtm: MainThreadMarker,
-) -> Retained<UIMenuElement> {
+) -> Retained<UIAction> {
     let handler = RcBlock::new(move |_: NonNull<UIAction>| {
         if let Some(event) = event {
             emit(event);
         }
     });
-    let image = self::symbol(symbol, MENU_SYMBOL);
+    let image = if symbol.is_empty() {
+        None
+    } else {
+        self::symbol(symbol, MENU_SYMBOL)
+    };
     let item = unsafe {
         UIAction::actionWithTitle_image_identifier_handler(
             &NSString::from_str(title),
@@ -356,7 +422,7 @@ fn menu_item(
     if event.is_none() {
         item.setAttributes(UIMenuElementAttributes::Disabled);
     }
-    Retained::into_super(item)
+    item
 }
 
 fn action(handler: impl Fn() + 'static, mtm: MainThreadMarker) -> Retained<UIAction> {

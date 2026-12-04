@@ -137,6 +137,21 @@ impl Reader {
                 }
             }
             Event::Theme(index) => self.theme = index,
+            // 开启时引导条停在当前页第一行（录屏第 18 秒）。
+            Event::LineGuideOn => {
+                if let Some(start) = self.page(self.at).map(|page| page.start) {
+                    self.guide = Some(start);
+                    self.guide_toggled = (Instant::now(), start);
+                    self.notice = Some(("Line Guide: On".into(), Instant::now()));
+                }
+            }
+            Event::Dimming(dimming) => self.dimming = dimming,
+            Event::LineGuideOff => {
+                if let Some(guide) = self.guide.take() {
+                    self.guide_toggled = (Instant::now(), guide);
+                    self.notice = Some(("Line Guide: Off".into(), Instant::now()));
+                }
+            }
             Event::Jump(target) => {
                 self.jump_to(target);
                 crate::native::close_sheet();
@@ -250,6 +265,7 @@ impl Reader {
             bookmark_opacity: bookmark,
             bookmarked: self.is_bookmarked(),
             dark: self.theme().dark,
+            line_guide: self.guide.map(|_| self.dimming),
         }
     }
 }
