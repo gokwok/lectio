@@ -28,7 +28,12 @@ impl Render for Message {
     }
 }
 
-fn open_main_window(book: Option<PathBuf>, library: &Path, cx: &mut App) {
+fn open_main_window(
+    book: Option<PathBuf>,
+    library: &Path,
+    probe_log: Option<PathBuf>,
+    cx: &mut App,
+) {
     // 在 Mac 上调试时按 iPhone 17 Pro Max 的逻辑尺寸开窗；iOS 上窗口总是全屏，这个尺寸不起作用。
     let bounds = WindowBounds::centered(size(px(440.), px(956.)), cx);
     let options = WindowOptions {
@@ -42,7 +47,17 @@ fn open_main_window(book: Option<PathBuf>, library: &Path, cx: &mut App) {
     };
     let opened = match reader {
         Ok(reader) => cx
-            .open_window(options, |_, cx| cx.new(|_| reader))
+            .open_window(options, |_, cx| {
+                cx.new(|cx| {
+                    #[cfg(target_os = "ios")]
+                    if let Some(log) = probe_log {
+                        Reader::start_probe(log, cx);
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    let _ = (probe_log, cx);
+                    reader
+                })
+            })
             .map(drop),
         Err(error) => cx
             .open_window(options, |_, cx| {
@@ -65,14 +80,18 @@ fn main() {
         .or(bundled_book);
     // 书库放在 Library/Application Support：iOS 上 HOME 就是 App 的容器，这里不会出现在“文件”App 里被误删；
     // 在 Mac 上调试时落在用户自己的 ~/Library/Application Support。
-    let library = PathBuf::from(std::env::var_os("HOME").expect("没有 HOME 环境变量"))
-        .join("Library/Application Support/Lectio/library.sqlite");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("没有 HOME 环境变量"));
+    let library = home.join("Library/Application Support/Lectio/library.sqlite");
+    // run-device.sh --probe 带着 LECTIO_PROBE=1 启动：自己翻页，把帧间隔和字体写进 Documents/probe.log。
+    let probe_log = std::env::var_os("LECTIO_PROBE")
+        .filter(|value| value == "1")
+        .map(|_| home.join("Documents/probe.log"));
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx| {
             #[cfg(target_os = "ios")]
             gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-            open_main_window(book, &library, cx);
+            open_main_window(book, &library, probe_log, cx);
             #[cfg(target_os = "ios")]
             ios::install();
         });

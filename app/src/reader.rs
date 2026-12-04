@@ -19,6 +19,8 @@ use crate::theme::{THEMES, Theme};
 
 mod chrome;
 mod contents;
+#[cfg(target_os = "ios")]
+mod probe;
 mod settings;
 
 pub const FONT_SIZES: [f32; 9] = [14.0, 15.5, 17.0, 18.5, 20.2, 22.0, 24.0, 26.5, 29.0];

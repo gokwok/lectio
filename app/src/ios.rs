@@ -3,9 +3,10 @@
 //! - `GPUIIosSceneDelegate` 建的 `CADisplayLink` 没有声明帧率范围，系统只给 60Hz。换掉它的 `renderFrame:`，
 //!   动画进行时向 link 要 80–120Hz，停下后还给系统默认值。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gpui_ios::StatusBarContentStyle;
 use objc2::encode::{Encode, Encoding};
@@ -22,6 +23,24 @@ static RENDER_FRAME: OnceLock<Imp> = OnceLock::new();
 thread_local! {
     // 上一次给哪个 link 设过、设的是不是高帧率：没变就不再设。
     static APPLIED: Cell<(*const AnyObject, bool)> = const { Cell::new((std::ptr::null(), false)) };
+    // 探针（reader/probe.rs）打开时收集动画帧；平时是 None，什么都不记。
+    static FRAME_LOG: RefCell<Option<Vec<FrameSample>>> = const { RefCell::new(None) };
+}
+
+/// 动画中的一帧，单位秒。`timestamp` 是 link 上一帧上屏的时刻，`period` 是系统这一帧给的间隔
+/// （`targetTimestamp - timestamp`，看得出被限到 60Hz 还是在 120Hz 上掉帧），`work` 是 GPUI 画这一帧花的时间。
+pub struct FrameSample {
+    pub timestamp: f64,
+    pub period: f64,
+    pub work: f64,
+}
+
+pub fn start_frame_log() {
+    FRAME_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+}
+
+pub fn take_frame_log() -> Vec<FrameSample> {
+    FRAME_LOG.with(|log| log.borrow_mut().take().unwrap_or_default())
 }
 
 /// 要在主窗口建好之后调用：`GPUIViewController` 在第一次建窗口时才注册。
@@ -139,6 +158,7 @@ extern "C-unwind" fn render_frame(this: &AnyObject, cmd: Sel, link: &AnyObject) 
             let _: () = msg_send![link, setPreferredFrameRateRange: range];
         }
     }
+    let started = Instant::now();
     if let Some(original) = RENDER_FRAME.get() {
         unsafe {
             let original = std::mem::transmute::<
@@ -147,5 +167,19 @@ extern "C-unwind" fn render_frame(this: &AnyObject, cmd: Sel, link: &AnyObject) 
             >(*original);
             original(this, cmd, link);
         }
+    }
+    // 动画停下的那一帧画完 ANIMATING 已经是 false，翻页落定时写进度也在这一帧里，所以画前画后有一个在动就记。
+    if fast || ANIMATING.load(Ordering::Relaxed) {
+        FRAME_LOG.with(|log| {
+            if let Some(log) = log.borrow_mut().as_mut() {
+                let (timestamp, target): (f64, f64) =
+                    unsafe { (msg_send![link, timestamp], msg_send![link, targetTimestamp]) };
+                log.push(FrameSample {
+                    timestamp,
+                    period: target - timestamp,
+                    work: started.elapsed().as_secs_f64(),
+                });
+            }
+        });
     }
 }
