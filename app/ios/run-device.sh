@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# 编译 Lectio 的真机版，签名后装到连着的 iPhone 上并启动。
+# 用法：app/ios/run-device.sh [--debug] <要打开的 EPUB 路径>
+# 需要钥匙串里有 Apple Development 证书，Xcode 的描述文件目录里有覆盖 com.gokwok.lectio 和这台手机的开发描述文件。
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+profile=release
+cargo_flags=(--release)
+if [[ "${1:-}" == "--debug" ]]; then
+    profile=debug
+    cargo_flags=()
+    shift
+fi
+book="${1:?需要 EPUB 路径}"
+
+bundle_id="com.gokwok.lectio"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+app="$target_dir/ios-device/Lectio.app"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+cd "$root"
+IPHONEOS_DEPLOYMENT_TARGET=26.0 \
+    cargo build -p lectio --target aarch64-apple-ios ${cargo_flags[@]+"${cargo_flags[@]}"}
+
+# 第一台连着的、已配对的真机 iPhone。
+device="$(xcrun devicectl list devices --json-output "$scratch/devices.json" >/dev/null && python3 -c '
+import json, sys
+for d in json.load(open(sys.argv[1]))["result"]["devices"]:
+    hw = d["hardwareProperties"]
+    if hw.get("reality") == "physical" and hw.get("deviceType") == "iPhone" and d["connectionProperties"].get("pairingState") == "paired":
+        print(hw["udid"]); sys.exit()
+' "$scratch/devices.json")"
+if [[ -z "$device" ]]; then
+    echo "没有找到连着的 iPhone" >&2
+    exit 1
+fi
+
+# 找一个没过期、证书在钥匙串里有效、包含这台手机、应用 ID 能匹配 bundle id 的开发描述文件，精确匹配优先于通配符。
+identities="$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2}')"
+pick="$(python3 - "$device" "$bundle_id" "$scratch" $identities <<'PY'
+import glob, hashlib, os, plistlib, subprocess, sys, datetime
+device, bundle_id, scratch, *identities = sys.argv[1:]
+best = None
+for path in glob.glob(os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles/*.mobileprovision")):
+    plist = plistlib.loads(subprocess.run(["security", "cms", "-D", "-i", path], capture_output=True).stdout)
+    if plist["ExpirationDate"] < datetime.datetime.now() or device not in plist.get("ProvisionedDevices", []):
+        continue
+    app_id = plist["Entitlements"]["application-identifier"].split(".", 1)[1]
+    if app_id not in (bundle_id, "*"):
+        continue
+    certs = {hashlib.sha1(der).hexdigest().upper() for der in plist["DeveloperCertificates"]}
+    identity = next((i for i in identities if i in certs), None)
+    if identity is None:
+        continue
+    rank = 0 if app_id == bundle_id else 1
+    if best is None or rank < best[0]:
+        best = (rank, path, identity, plist["Entitlements"])
+if best is None:
+    sys.exit("没有可用的开发描述文件")
+_, path, identity, entitlements = best
+team = entitlements["com.apple.developer.team-identifier"]
+entitlements["application-identifier"] = f"{team}.{bundle_id}"
+entitlements["keychain-access-groups"] = [f"{team}.{bundle_id}"]
+with open(os.path.join(scratch, "entitlements.plist"), "wb") as f:
+    plistlib.dump(entitlements, f)
+print(path)
+print(identity)
+PY
+)"
+provision="$(sed -n 1p <<<"$pick")"
+identity="$(sed -n 2p <<<"$pick")"
+
+rm -rf "$app"
+mkdir -p "$app"
+cp "$target_dir/aarch64-apple-ios/$profile/lectio" "$app/lectio"
+cp "$root/app/ios/Info.plist" "$app/Info.plist"
+cp "$provision" "$app/embedded.mobileprovision"
+cp "$book" "$app/book.epub"
+codesign --force --sign "$identity" --entitlements "$scratch/entitlements.plist" "$app"
+
+xcrun devicectl device install app --device "$device" "$app"
+xcrun devicectl device process launch --device "$device" --terminate-existing "$bundle_id"
+printf '已在 %s 上启动 Lectio\n' "$device"

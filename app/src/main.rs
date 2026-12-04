@@ -55,7 +55,14 @@ fn open_main_window(book: Option<PathBuf>, cx: &mut App) {
 }
 
 fn main() {
-    let book = std::env::var_os("LECTIO_BOOK").map(PathBuf::from);
+    // 真机上拿不到 Mac 的路径，也不能每次从主屏幕启动都带环境变量，所以 run-device.sh 把书拷进包里，叫 book.epub。
+    let bundled_book = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("book.epub")))
+        .filter(|path| path.exists());
+    let book = std::env::var_os("LECTIO_BOOK")
+        .map(PathBuf::from)
+        .or(bundled_book);
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(move |cx| {
