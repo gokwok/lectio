@@ -32,17 +32,16 @@ use objc2_ui_kit::{
     UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
     UIContextMenuConfigurationElementOrder, UIControlEvents, UICornerConfiguration, UIEdgeInsets,
     UIEvent, UIFont, UIFontDescriptorSystemDesignSerif, UIFontWeight, UIFontWeightBold,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIGlassEffect, UIGlassEffectStyle,
-    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage, UIImageOrientation,
-    UIImageRenderingMode, UIImageSymbolConfiguration, UIImageSymbolWeight, UIImageView,
-    UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel, UILongPressGestureRecognizer,
-    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
-    UIMenuOptions, UIMutableTraits, UIPageViewController, UIPageViewControllerDataSource,
-    UIPageViewControllerDelegate, UIPageViewControllerNavigationDirection,
-    UIPageViewControllerNavigationOrientation, UIPageViewControllerTransitionStyle,
-    UIPanGestureRecognizer, UIPresentationController, UIScreen,
-    UIScreenBrightnessDidChangeNotification, UIScrollViewContentInsetAdjustmentBehavior,
+    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizerState,
+    UIGlassEffect, UIGlassEffectStyle, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
+    UIImage, UIImageOrientation, UIImageRenderingMode, UIImageSymbolConfiguration,
+    UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel,
+    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementAttributes,
+    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits, UIPageViewController,
+    UIPageViewControllerDataSource, UIPageViewControllerDelegate,
+    UIPageViewControllerNavigationDirection, UIPageViewControllerNavigationOrientation,
+    UIPageViewControllerTransitionStyle, UIPanGestureRecognizer, UIPresentationController,
+    UIScreen, UIScreenBrightnessDidChangeNotification, UIScrollViewContentInsetAdjustmentBehavior,
     UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
     UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
     UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
@@ -53,7 +52,7 @@ use objc2_ui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::reader::{Dimming, Reader};
+use crate::reader::{Dimming, Press, Reader};
 use crate::theme::Theme;
 
 mod customize;
@@ -110,15 +109,8 @@ pub enum Event {
     },
     /// 卷页接管触摸时页面上的一次点按，逻辑点。
     PageTap(f32, f32),
-    /// 卷页接管触摸时按住引导条再拖，`f32` 是手指的 y。
-    PagePress(Press, f32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Press {
-    Began,
-    Moved,
-    Ended,
+    /// 卷页接管触摸时页面上的长按和按住后的拖动，逻辑点。
+    PagePress(Press, f32, f32),
 }
 
 /// 卷页要的三张整页图：当前页和前后各一页。书的两头没有的那一页是 None。
@@ -448,7 +440,6 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         slots: RefCell::new(None),
         busy: Cell::new(false),
         forward: Cell::new(true),
-        band: Cell::new(None),
     });
     let curl: Retained<CurlSource> = unsafe { msg_send![super(curl), init] };
     pages.setDoubleSided(false);
@@ -475,7 +466,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         )
     };
     pages_view.addGestureRecognizer(&tap);
-    // 引导条上的长按：开始时其余手势（翻页控制器的拖动）都让位，之后跟着手指换行。只在按在引导条上时开始。
+    // 页面上的长按交给 Reader（拖引导条、选字）：开始时翻页控制器的拖动让位。
     let press = unsafe {
         UILongPressGestureRecognizer::initWithTarget_action(
             UILongPressGestureRecognizer::alloc(mtm),
@@ -484,7 +475,6 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         )
     };
     press.setMinimumPressDuration(LONG_PRESS);
-    press.setDelegate(Some(ProtocolObject::from_ref(&*curl)));
     pages_view.addGestureRecognizer(&press);
 
     let glass_button = |name: &str| {
@@ -568,8 +558,6 @@ struct CurlState {
     /// 一次卷页开始到 `hide_curl` 之间。这时不换页，也不开始新的卷页。
     busy: Cell<bool>,
     forward: Cell<bool>,
-    /// Line Guide 引导条的上下边，逻辑点。
-    band: Cell<Option<(f64, f64)>>,
 }
 
 define_class!(
@@ -638,17 +626,6 @@ define_class!(
         }
     }
 
-    unsafe impl UIGestureRecognizerDelegate for CurlSource {
-        #[unsafe(method(gestureRecognizerShouldBegin:))]
-        fn should_begin(&self, recognizer: &UIGestureRecognizer) -> bool {
-            let y = recognizer.locationInView(recognizer.view().as_deref()).y;
-            self.ivars()
-                .band
-                .get()
-                .is_some_and(|(top, bottom)| (top..bottom).contains(&y))
-        }
-    }
-
     impl CurlSource {
         #[unsafe(method(tapped:))]
         fn tapped(&self, recognizer: &UITapGestureRecognizer) {
@@ -658,13 +635,13 @@ define_class!(
 
         #[unsafe(method(pressed:))]
         fn pressed(&self, recognizer: &UILongPressGestureRecognizer) {
-            let y = recognizer.locationInView(recognizer.view().as_deref()).y as f32;
+            let point = recognizer.locationInView(recognizer.view().as_deref());
             let press = match recognizer.state() {
                 UIGestureRecognizerState::Began => Press::Began,
                 UIGestureRecognizerState::Changed => Press::Moved,
                 _ => Press::Ended,
             };
-            emit(Event::PagePress(press, y));
+            emit(Event::PagePress(press, point.x as f32, point.y as f32));
         }
     }
 );
@@ -740,14 +717,24 @@ pub fn set_curl_pages(curl_pages: CurlPages) -> bool {
     true
 }
 
-/// 点按翻页：代码驱动的卷页。那边没有页或正在卷页时返回 false。
-pub fn curl_turn(forward: bool) -> bool {
+/// 一次点按翻页的结果。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CurlTurn {
+    Started,
+    /// 还在卷上一页：手指拖起的卷页已经开始，`CurlBegan` 还没到 Reader。
+    Busy,
+    /// 那边没有页。
+    NoPage,
+}
+
+/// 点按翻页：代码驱动的卷页。
+pub fn curl_turn(forward: bool) -> CurlTurn {
     let Some((pages, curl)) = curl_views() else {
-        return false;
+        return CurlTurn::NoPage;
     };
     let state = curl.ivars();
     if state.busy.get() {
-        return false;
+        return CurlTurn::Busy;
     }
     let target = state.slots.borrow().as_ref().and_then(|slots| {
         if forward {
@@ -757,7 +744,7 @@ pub fn curl_turn(forward: bool) -> bool {
         }
     });
     let (Some(target), Some(view)) = (target, pages.viewIfLoaded()) else {
-        return false;
+        return CurlTurn::NoPage;
     };
     state.busy.set(true);
     state.forward.set(forward);
@@ -785,7 +772,7 @@ pub fn curl_turn(forward: bool) -> bool {
         true,
         Some(&done),
     );
-    true
+    CurlTurn::Started
 }
 
 /// 卷页落定、GPUI 已经画出同样的页面之后，藏起翻页控制器。
@@ -806,16 +793,6 @@ pub fn set_curl_capture(capture: bool) {
             views.overlay.ivars().capture.set(capture);
         }
     });
-}
-
-/// Line Guide 引导条此刻的上下边（逻辑点）：卷页接管触摸时，长按落在这里才拖引导条。
-pub fn set_guide_band(band: Option<(f32, f32)>) {
-    let Some((_, curl)) = curl_views() else {
-        return;
-    };
-    curl.ivars()
-        .band
-        .set(band.map(|(top, bottom)| (f64::from(top), f64::from(bottom))));
 }
 
 fn soften_edge_shadow() {

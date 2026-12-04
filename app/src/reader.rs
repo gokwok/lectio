@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Result, anyhow};
 use gpui::{
     App, BoxShadow, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
-    IntoElement, Pixels, PlatformTextSystem, Render, RenderImage, Rgba, SharedString, SpringConfig,
-    SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem,
-    canvas, div, font, point, prelude::*, px,
+    IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba, SharedString,
+    SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
+    WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
@@ -73,7 +73,7 @@ const RESTYLE_GAP: Duration = Duration::from_millis(150);
 const RESTYLE_IN: Duration = Duration::from_millis(150);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
-/// 按住引导条这么久再拖，拖的是引导条而不是翻页。
+/// 按住不动这么久算长按（`long_press`）：之后的拖动不再翻页。
 const LONG_PRESS: Duration = Duration::from_millis(500);
 
 /// 页面上面盖着什么。“…”菜单开着时还是 Chrome：菜单是 UIKit 的，开合由它自己管。
@@ -106,6 +106,22 @@ impl Dimming {
             Dimming::None => 0.0,
         }
     }
+}
+
+/// 长按的三个阶段：按住够久、按住后移动、抬起或被打断。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    Began,
+    Moved,
+    Ended,
+}
+
+/// 这次长按按住的是什么。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// Line Guide 的引导条：跟着手指换行。
+    Guide,
+    Text,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,11 +161,10 @@ struct Turn {
 struct Drag {
     start_x: f32,
     start_y: f32,
-    started: Instant,
     moved: bool,
-    /// 按住引导条后拖动：引导条跟着手指换行，页面不动。
-    guide: bool,
     samples: Vec<(Instant, f32)>,
+    /// 按住不动 `LONG_PRESS` 后开始长按的计时；这次触摸结束就丢掉，计时随之取消。
+    _hold: Task<()>,
 }
 
 struct ChapterLayout {
@@ -213,6 +228,8 @@ pub struct Reader {
     /// 上一次开或关 Line Guide 的时刻和那时引导条所在的行：压暗照着它淡入淡出。
     guide_toggled: (Instant, usize),
     dimming: Dimming,
+    /// 正在进行的长按，从 `Press::Began` 到 `Press::Ended`。
+    held: Option<Held>,
     search: search::Search,
     /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
     mark: Option<(usize, Range<usize>)>,
@@ -336,6 +353,7 @@ impl Reader {
             guide: None,
             guide_toggled: (now - FADE, 0),
             dimming: Dimming::High,
+            held: None,
             search: search::Search {
                 query: SharedString::default(),
                 found: Vec::new(),
@@ -841,39 +859,41 @@ impl Reader {
                     return;
                 }
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
+                let hold = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(LONG_PRESS).await;
+                    let _ = this.update(cx, |reader, cx| {
+                        let Some(drag) = reader.turn.drag.as_ref().filter(|drag| !drag.moved)
+                        else {
+                            return;
+                        };
+                        let start = point(px(drag.start_x), px(drag.start_y));
+                        reader.long_press(Press::Began, start);
+                        cx.notify();
+                    });
+                });
                 self.turn.drag = Some(Drag {
                     start_x: f32::from(event.start_position.x),
                     start_y: f32::from(event.start_position.y),
-                    started: now,
                     moved: false,
-                    guide: false,
                     samples: vec![(now, x)],
+                    _hold: hold,
                 });
             }
             TouchPhase::Moved => {
+                if self.held.is_some() {
+                    self.long_press(Press::Moved, event.position);
+                    cx.notify();
+                    return;
+                }
                 let y = f32::from(event.position.y);
-                let on_band = self.guided_line().is_some_and(|line| {
-                    let (top, bottom) = Self::guide_band(line);
-                    let start_y = self.turn.drag.as_ref().map_or(y, |drag| drag.start_y);
-                    (top..bottom).contains(&start_y)
-                });
                 let drags_pages = self.drags_pages();
                 let Some(drag) = self.turn.drag.as_mut() else {
                     return;
                 };
                 let dx = x - drag.start_x;
                 let dy = y - drag.start_y;
-                if drag.guide {
-                    self.guide_to(y);
-                    cx.notify();
-                    return;
-                }
                 if !drag.moved {
                     if dx.hypot(dy) <= TOUCH_SLOP {
-                        return;
-                    }
-                    if on_band && now.duration_since(drag.started) >= LONG_PRESS {
-                        drag.guide = true;
                         return;
                     }
                     drag.moved = true;
@@ -909,8 +929,8 @@ impl Reader {
                 let Some(drag) = self.turn.drag.take() else {
                     return;
                 };
-                if drag.guide {
-                    // 松手时引导条已经停在手指下的那一行。
+                if self.held.is_some() {
+                    self.long_press(Press::Ended, event.position);
                 } else if !drag.moved {
                     self.tap(drag.start_x, drag.start_y);
                 } else {
@@ -943,6 +963,9 @@ impl Reader {
                 }
             }
             TouchPhase::Cancelled => {
+                if self.held.is_some() {
+                    self.long_press(Press::Ended, event.position);
+                }
                 self.turn.drag = None;
                 self.turn.settling = true;
                 self.turn.last_frame = now;
@@ -950,6 +973,30 @@ impl Reader {
         }
         cx.notify();
     }
+
+    /// 页面上的长按，`position` 是窗口里的 GPUI 逻辑点。GPUI 拿到的触摸（`touch`）和卷页接管触摸时
+    /// UIKit 的长按（`native.rs` 的 `PagePress`）都从这里进来。按在引导条上拖引导条，其余的交给 `press_text`。
+    pub(super) fn long_press(&mut self, press: Press, position: Point<Pixels>) {
+        let y = f32::from(position.y);
+        if press == Press::Began {
+            let on_band = self.guided_line().is_some_and(|line| {
+                let (top, bottom) = Self::guide_band(line);
+                (top..bottom).contains(&y)
+            });
+            self.held = Some(if on_band { Held::Guide } else { Held::Text });
+        }
+        match self.held {
+            Some(Held::Guide) if press != Press::Ended => self.guide_to(y),
+            Some(Held::Text) => self.press_text(press, position),
+            _ => {}
+        }
+        if press == Press::Ended {
+            self.held = None;
+        }
+    }
+
+    /// 长按正文。文本选择接在这里：每种翻页方式下，长按、按住后的拖动和抬起都会带着窗口逻辑点来到这里。
+    fn press_text(&mut self, _press: Press, _position: Point<Pixels>) {}
 
     /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏。
     /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；

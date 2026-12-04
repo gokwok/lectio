@@ -20,7 +20,7 @@ use objc2_core_graphics::{
 };
 
 use super::{FADE, Fill, Overlay, Paint, Position, Reader, round_half_toward_zero};
-use crate::native::{self, CurlPages, Press};
+use crate::native::{self, CurlPages, CurlTurn};
 
 /// 留着的整页图：当前页、前后各一页、往后预画的一页，再多一张给刚翻过去的那页。一张 1320×2868 约 15MB。
 const CACHED: usize = 5;
@@ -73,7 +73,6 @@ impl Reader {
 
     /// 每帧调用：卷页落定后撤下浮层；备好当前页和前后两页的整页图交给翻页控制器；排着的点按翻页挨个开始。
     pub(super) fn drive_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        native::set_guide_band(self.guided_line().map(Self::guide_band));
         if let Some(frames) = self.curl.hide_in {
             window.request_animation_frame();
             if frames > 0 {
@@ -200,12 +199,19 @@ impl Reader {
         if !in_place {
             return;
         }
-        // 书的两头那边没有页，这一下就不翻了。
-        while let Some(forward) = self.curl.queue.pop_front() {
-            if native::curl_turn(forward) {
-                self.curl.busy = true;
-                self.curl.changed = Instant::now();
-                break;
+        // 书的两头那边没有页，这一下就不翻了；手指拖起的卷页正在走，这一下等它落定。
+        while let Some(&forward) = self.curl.queue.front() {
+            match native::curl_turn(forward) {
+                CurlTurn::Started => {
+                    self.curl.queue.pop_front();
+                    self.curl.busy = true;
+                    self.curl.changed = Instant::now();
+                    break;
+                }
+                CurlTurn::Busy => break,
+                CurlTurn::NoPage => {
+                    self.curl.queue.pop_front();
+                }
             }
         }
     }
@@ -254,13 +260,6 @@ impl Reader {
         }
         self.curl.hide_in = Some(HIDE_AFTER_FRAMES);
         self.curl.changed = Instant::now();
-    }
-
-    /// 卷页接管触摸时长按引导条再拖：引导条跟着手指换行，和 GPUI 那边按住后拖动一样。
-    pub(super) fn press_guide(&mut self, press: Press, y: f32) {
-        if press != Press::Ended {
-            self.guide_to(y);
-        }
     }
 
     /// 右上角的书签按钮跟着卷页：卷起时随离开的那页淡出，落定后在新的一页上淡入。

@@ -225,7 +225,7 @@ impl Reader {
             Event::CurlBegan => self.curl_began(),
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
             Event::PageTap(x, y) => self.tap(x, y),
-            Event::PagePress(press, y) => self.press_guide(press, y),
+            Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
         }
         cx.notify();
     }
