@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
 use lectio_core::epub::Epub;
-use lectio_core::flow::{BlockKind, load_chapter};
+use lectio_core::flow::{BlockKind, load_chapter, read_chapter, resolve_link};
 use lectio_core::typeset::{PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 fn main() {
@@ -70,7 +70,29 @@ fn main() {
         heading_font: 1,
     };
 
-    let contents = load_chapter(&mut book, 2).unwrap();
+    let contents = read_chapter(&mut book, 2).unwrap();
+    let chapter_one = contents
+        .links
+        .iter()
+        .find(|link| {
+            contents.blocks.iter().any(|block| {
+                matches!(&block.kind,
+                BlockKind::Paragraph { text, .. } if text == "Chapter I"
+                    && link.range == (block.offset..block.offset + block.char_len()))
+            })
+        })
+        .expect("the contents entry for Chapter I should be a link");
+    let target = resolve_link(&mut book, chapter_one).unwrap().unwrap();
+    assert_eq!(target.spine_index, 13);
+    let heading = load_chapter(&mut book, 13)
+        .unwrap()
+        .into_iter()
+        .find(|block| block.offset + block.char_len() > target.char_offset)
+        .unwrap();
+    assert!(
+        matches!(&heading.kind, BlockKind::Heading { title, .. } | BlockKind::Paragraph { text: title, .. } if title == "Chapter I")
+    );
+    let contents = contents.blocks;
     let pages = layout_chapter(&contents, &spec, &mut shape);
     assert!(
         contents.iter().any(|block| matches!(&block.kind,

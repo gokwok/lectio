@@ -12,7 +12,7 @@ use gpui::{
     WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
-use lectio_core::flow::{BlockKind, Locator, load_chapter_with_fonts};
+use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
 use lectio_core::library::{
     Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
 };
@@ -213,6 +213,7 @@ struct ChapterLayout {
     images: Vec<(String, Arc<Image>)>,
     /// 照翻页排法的各页起始偏移。
     folios: Vec<usize>,
+    links: Vec<Link>,
 }
 
 /// 点了界面栏上的 ✕：外壳收起阅读器，回到书库。
@@ -237,6 +238,8 @@ pub struct Reader {
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     /// 每章照翻页排法的各页起始偏移，页码都照它数：Scroll 时同一处的页码和翻页时一样。
     folios: Vec<Option<Vec<usize>>>,
+    /// 每章的书内链接。不随排版变，重排时不清掉。
+    links: Vec<Vec<Link>>,
     images: HashMap<String, Arc<Image>>,
     layout_key: Option<LayoutKey>,
     generation: usize,
@@ -369,6 +372,7 @@ impl Reader {
             title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
             folios: vec![None; epub.spine.len()],
+            links: epub.spine.iter().map(|_| Vec::new()).collect(),
             toc,
             latin_layout: epub.latin_language().is_some(),
             epub: Arc::new(Mutex::new(epub)),
@@ -839,6 +843,7 @@ impl Reader {
                 pages: Vec::new(),
                 images: Vec::new(),
                 folios: Vec::new(),
+                links: Vec::new(),
             }
         });
         // 新一轮的第一章（读者所在的那章）到了才换掉旧结果，重排期间屏幕上不会空白。
@@ -849,6 +854,7 @@ impl Reader {
             self.folios.iter_mut().for_each(|folios| *folios = None);
         }
         self.images.extend(layout.images);
+        self.links[spine] = layout.links;
         let mut pages = layout.pages;
         if pages.is_empty() {
             pages.push(Page {
@@ -1498,6 +1504,12 @@ impl Reader {
         if self.open_highlight_actions(x, y) {
             return;
         }
+        // 书内链接（目录页的章名、注释号）点了就跳过去，各种翻页方式都一样（Apple 图书也是）。
+        if let Some(locator) = self.link_at(x, y) {
+            self.mark = None;
+            self.jump_to(locator);
+            return;
+        }
         if let Some((top, bottom)) = self.guided_band() {
             if x < MARGIN_X {
                 self.move_guide(false);
@@ -1533,6 +1545,37 @@ impl Reader {
             self.set_overlay(Overlay::Chrome);
         } else {
             self.set_overlay(Overlay::None);
+        }
+    }
+
+    /// 手指下面那个书内链接指向的位置。点在链接文字所在行的行框里、左右在链接文字之间才算。
+    fn link_at(&self, x: f32, y: f32) -> Option<Locator> {
+        let shown = if self.scrolling {
+            self.scroll_pages()
+        } else {
+            vec![(self.at, 0.0)]
+        };
+        let link = shown.into_iter().find_map(|(at, dy)| {
+            let page = self.page(at)?;
+            self.links.get(at.spine)?.iter().find(|link| {
+                page.lines.iter().any(|line| {
+                    let from = link.range.start.max(line.start);
+                    let to = link.range.end.min(line.end);
+                    from < to
+                        && (!self.scrolling || self.in_view(dy, line))
+                        && (line.top + dy..line.bottom + dy).contains(&y)
+                        && (line.carets[from - line.start]..line.carets[to - line.start])
+                            .contains(&x)
+                })
+            })
+        })?;
+        let mut epub = self.epub.lock().ok()?;
+        match resolve_link(&mut epub, link) {
+            Ok(locator) => locator,
+            Err(error) => {
+                eprintln!("lectio: 链接 {} 解析失败：{error:#}", link.href);
+                None
+            }
         }
     }
 
@@ -2436,9 +2479,10 @@ fn lay_out(
         ChapterFonts::Theme(fonts) => (fonts, false),
         ChapterFonts::PublisherElse(fonts) => (fonts, true),
     };
-    let (blocks, images, families) = {
+    let (blocks, images, families, links) = {
         let mut epub = epub.lock().map_err(|_| anyhow!("EPUB 锁已损坏"))?;
-        let (blocks, families) = load_chapter_with_fonts(&mut epub, spine)?;
+        let chapter = read_chapter(&mut epub, spine)?;
+        let (blocks, families, links) = (chapter.blocks, chapter.families, chapter.links);
         let mut images = Vec::new();
         for block in &blocks {
             let BlockKind::Image { href, .. } = &block.kind else {
@@ -2462,7 +2506,7 @@ fn lay_out(
             };
             images.push((href.clone(), Arc::new(Image::from_bytes(format, bytes))));
         }
-        (blocks, images, families)
+        (blocks, images, families, links)
     };
     let publisher_fonts = if use_publisher_font && !families.is_empty() {
         let installed = text_system.all_font_names();
@@ -2528,5 +2572,6 @@ fn lay_out(
         pages,
         images,
         folios,
+        links,
     })
 }

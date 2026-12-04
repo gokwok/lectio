@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -100,15 +101,48 @@ impl Block {
     }
 }
 
-/// 读出一个 spine 项的块流，图片尺寸从图片文件头读出。
-pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
-    Ok(load_chapter_with_fonts(book, spine_index)?.0)
+/// 一个 spine 项读出来的全部东西。`links` 和 `anchors` 的偏移同块流。
+pub struct Chapter {
+    pub blocks: Vec<Block>,
+    /// 出版方给正文指定的字体族，按 CSS 的先后。
+    pub families: Vec<String>,
+    pub links: Vec<Link>,
+    /// 元素的 id 和它在本章的字符偏移：元素在块里时是它前面的字数，在块外时是它后面第一块的开头。
+    pub anchors: Vec<(String, usize)>,
 }
 
-pub fn load_chapter_with_fonts(
-    book: &mut Epub,
-    spine_index: usize,
-) -> Result<(Vec<Block>, Vec<String>)> {
+/// 书内链接：`range` 是链接文字在本章的字符范围，`href` 是目标的 zip 内路径。
+pub struct Link {
+    pub range: Range<usize>,
+    pub href: String,
+    pub fragment: Option<String>,
+}
+
+/// 读出一个 spine 项的块流，图片尺寸从图片文件头读出。
+pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
+    Ok(read_chapter(book, spine_index)?.blocks)
+}
+
+/// 书内链接指向的位置。目标文件不在 spine 里时返回 None；找不到片段 id 时停在那一章开头。
+pub fn resolve_link(book: &mut Epub, link: &Link) -> Result<Option<Locator>> {
+    let Some(spine_index) = book.spine.iter().position(|item| item.href == link.href) else {
+        return Ok(None);
+    };
+    let char_offset = match &link.fragment {
+        Some(fragment) => read_chapter(book, spine_index)?
+            .anchors
+            .into_iter()
+            .find(|(id, _)| id == fragment)
+            .map_or(0, |(_, offset)| offset),
+        None => 0,
+    };
+    Ok(Some(Locator {
+        spine_index,
+        char_offset,
+    }))
+}
+
+pub fn read_chapter(book: &mut Epub, spine_index: usize) -> Result<Chapter> {
     let language = book.latin_language().map(Arc::<str>::from);
     let href = book.spine[spine_index].href.clone();
     let dir = parent_dir(&href);
@@ -125,6 +159,10 @@ pub fn load_chapter_with_fonts(
     let mut figure_depth: Option<usize> = None;
     // 容器的上边距等着挂到它里面出现的第一块上。
     let mut container_margin_top: Option<f32> = None;
+    // 链接和锚点先记成 (第几块, 块内字数)，块的偏移要等最后才知道。
+    let mut open_link: Option<(String, Option<String>, usize)> = None;
+    let mut raw_links: Vec<(usize, Range<usize>, String, Option<String>)> = Vec::new();
+    let mut raw_anchors: Vec<(String, usize, usize)> = Vec::new();
 
     let mut reader = quick_xml::Reader::from_reader(xhtml.as_slice());
     loop {
@@ -133,6 +171,37 @@ pub fn load_chapter_with_fonts(
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 let mut element = Element::parse(&e)?;
+                if let Some(id) = attr(&e, b"id")? {
+                    raw_anchors.push((
+                        id,
+                        blocks.len(),
+                        building.as_ref().map_or(0, Building::len),
+                    ));
+                }
+                // 图注不单成一块，挂在图片上，链接的偏移对不上，就不收。`http:`、`mailto:` 这类书外链接也不收。
+                if element.name == "a"
+                    && !is_empty
+                    && !matches!(building, Some(Building::Caption { .. }))
+                    && let Some(target) = attr(&e, b"href")?
+                    && !target.split_once(':').is_some_and(|(scheme, _)| {
+                        !scheme.is_empty()
+                            && scheme
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                    })
+                {
+                    let (path, fragment) = match target.split_once('#') {
+                        Some((path, fragment)) => (path, Some(fragment.to_string())),
+                        None => (target.as_str(), None),
+                    };
+                    let path = if path.is_empty() {
+                        href.clone()
+                    } else {
+                        resolve(&dir, path)
+                    };
+                    let start = building.as_ref().map_or(0, Building::len);
+                    open_link = Some((path, fragment, start));
+                }
                 let mut style = Style::of(&rules, &stack, &element);
                 if language.is_some() {
                     let inherited = stack
@@ -322,6 +391,13 @@ pub fn load_chapter_with_fonts(
             Event::End(e) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 stack.pop();
+                if name == "a"
+                    && let Some((path, fragment, start)) = open_link.take()
+                    && let Some(end) = building.as_ref().map(Building::len)
+                    && end > start
+                {
+                    raw_links.push((blocks.len(), start..end, path, fragment));
+                }
                 if figure_depth.is_some_and(|depth| stack.len() < depth) {
                     figure_depth = None;
                 }
@@ -428,6 +504,25 @@ pub fn load_chapter_with_fonts(
         block.offset = offset;
         offset += block.char_len();
     }
+    let chapter_end = offset;
+    let at = |block: usize, within: usize| {
+        blocks.get(block).map_or(chapter_end, |block: &Block| {
+            block.offset + within.min(block.char_len())
+        })
+    };
+    let links = raw_links
+        .into_iter()
+        .map(|(block, range, href, fragment)| Link {
+            range: at(block, range.start)..at(block, range.end),
+            href,
+            fragment,
+        })
+        .filter(|link| !link.range.is_empty())
+        .collect();
+    let anchors = raw_anchors
+        .into_iter()
+        .map(|(id, block, within)| (id, at(block, within)))
+        .collect();
     let families = body_font
         .iter()
         .flat_map(|value| value.split(','))
@@ -435,7 +530,12 @@ pub fn load_chapter_with_fonts(
         .filter(|name| !matches!(*name, "" | "inherit" | "initial" | "unset"))
         .map(str::to_string)
         .collect();
-    Ok((blocks, families))
+    Ok(Chapter {
+        blocks,
+        families,
+        links,
+        anchors,
+    })
 }
 
 enum Building {
@@ -459,6 +559,18 @@ enum Building {
 }
 
 impl Building {
+    /// 已经收进这一块的字数，同 `Block::char_len`。
+    fn len(&self) -> usize {
+        match self {
+            Building::Heading { number, title, .. } => {
+                number.as_deref().map_or(0, |n| n.chars().count()) + title.chars().count()
+            }
+            Building::Paragraph { text, .. } | Building::Caption { text, .. } => {
+                text.chars().count()
+            }
+        }
+    }
+
     fn text(&mut self) -> &mut String {
         match self {
             Building::Heading { title, .. } => title,
