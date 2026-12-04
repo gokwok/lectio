@@ -340,7 +340,7 @@ impl HomeController {
                 let x = INSET + index as f64 * (card_width + RAIL_GAP);
                 let card = book_card(
                     book,
-                    Some(&shelf),
+                    Some((&shelf, heading == "Continue")),
                     rect(x, 0.0, card_width, RAIL_HEIGHT),
                     open_action(book),
                     mtm,
@@ -841,7 +841,7 @@ fn center_cover(cover: &UIView, width: f64) {
 
 fn book_card(
     book: &Book,
-    shelf: Option<&Shelf>,
+    menu_source: Option<(&Shelf, bool)>,
     frame: CGRect,
     handler: impl Fn() + 'static,
     mtm: MainThreadMarker,
@@ -873,7 +873,7 @@ fn book_card(
         }
     }
     let width = frame.size.width;
-    let reserved = if shelf.is_some() { 43.0 } else { 0.0 };
+    let reserved = if menu_source.is_some() { 43.0 } else { 0.0 };
     let open = button(rect(0.0, 0.0, width - reserved, RAIL_HEIGHT), handler, mtm);
     let cover = cover_view(book, rect(11.0, 11.0, 47.0, 70.0), mtm);
     center_cover(&cover, 47.0);
@@ -919,8 +919,10 @@ fn book_card(
     accessible(&open, &format!("{}, {byline}, {progress}", book.title));
     card.addSubview(&open);
 
-    let Some(shelf) = shelf else { return card };
-    let menu = book_menu(book, shelf, None, true, mtm);
+    let Some((shelf, in_continue)) = menu_source else {
+        return card;
+    };
+    let menu = book_menu(book, shelf, None, in_continue, mtm);
     open.setContextMenuInteractionEnabled(true);
     open.setMenu(Some(&menu));
     open.setShowsMenuAsPrimaryAction(false);

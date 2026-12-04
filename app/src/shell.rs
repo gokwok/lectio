@@ -46,7 +46,7 @@ impl Shelf {
     pub fn want_to_read_id(&self) -> Option<i64> {
         self.collections
             .iter()
-            .find(|collection| collection.kind == CollectionKind::WantToRead && !collection.hidden)
+            .find(|collection| collection.kind == CollectionKind::WantToRead)
             .map(|collection| collection.id)
     }
 }
