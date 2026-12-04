@@ -539,6 +539,7 @@ fn set_segment(
     } else {
         Vec::new()
     };
+    // 空白超过每个词间 0.25em 时先试着断字，断不了照样两端对齐（Apple 图书不留参差的行）。
     let max_word_stretch = 0.25 * style.size;
     let mut hyphen = None;
 
@@ -626,9 +627,6 @@ fn set_segment(
         let natural = natural_width(end) + mark.map_or(0.0, |mark| mark.width);
         let gaps = gaps(end) + indent_slots;
         let (shift, extra) = match style.align {
-            Align::Justify if style.word_based && available - natural > gaps * max_word_stretch => {
-                (0.0, 0.0)
-            }
             Align::Justify if !last && gaps > 0.0 => (0.0, (available - natural) / gaps),
             Align::Center => ((available - natural) / 2.0, 0.0),
             Align::Justify | Align::Start => (0.0, 0.0),
