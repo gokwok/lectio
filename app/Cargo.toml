@@ -1,0 +1,17 @@
+[package]
+name = "lectio"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lectio_core.workspace = true
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_ios.workspace = true
+
+[lints]
+workspace = true

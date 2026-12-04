@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "app"]
+default-members = ["crates/core", "app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+lectio_core = { path = "crates/core" }
+anyhow = "1.0.104"
+quick-xml = "0.37"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+# gpui-pre 的 iOS 支持依赖内部类名（120Hz、上屏监听），版本必须钉死。
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders"] }
+gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "warn"
+# 约定 5：调用方写出全部输入，不靠 Default 填坑。
+default_trait_access = "warn"
+# 约定 1：线性优于嵌套。
+collapsible_if = "warn"
+collapsible_else_if = "warn"
+needless_continue = "warn"
+manual_let_else = "warn"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = "line-tables-only"

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# 编译 Lectio 的 iOS 模拟器版，打包成 .app，装进 iPhone 17 Pro Max 模拟器并启动。
+# 用法：app/ios/run-simulator.sh [--release] [要打开的 EPUB 路径]
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+profile=debug
+cargo_flags=()
+if [[ "${1:-}" == "--release" ]]; then
+    profile=release
+    cargo_flags+=(--release)
+    shift
+fi
+book="${1:-}"
+
+device_name="Lectio iPhone 17 Pro Max"
+device_type="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max"
+runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-0"
+bundle_id="com.gokwok.lectio"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+app="$target_dir/ios-sim/Lectio.app"
+
+cd "$root"
+IPHONEOS_DEPLOYMENT_TARGET=26.0 \
+    cargo build -p lectio --target aarch64-apple-ios-sim ${cargo_flags[@]+"${cargo_flags[@]}"}
+
+rm -rf "$app"
+mkdir -p "$app"
+cp "$target_dir/aarch64-apple-ios-sim/$profile/lectio" "$app/lectio"
+cp "$root/app/ios/Info.plist" "$app/Info.plist"
+codesign --force --sign - "$app"
+
+udid="$(xcrun simctl list devices -j | python3 -c '
+import json, sys
+name = sys.argv[1]
+for devices in json.load(sys.stdin)["devices"].values():
+    for d in devices:
+        if d["name"] == name and d["isAvailable"]:
+            print(d["udid"]); sys.exit()
+' "$device_name")"
+if [[ -z "$udid" ]]; then
+    udid="$(xcrun simctl create "$device_name" "$device_type" "$runtime")"
+fi
+
+# 只启动模拟器，不打开 Simulator.app：本机的 Xcode 里不一定带它，画面可以用其他方式查看。
+xcrun simctl boot "$udid" 2>/dev/null || true
+# 刚开机时 SpringBoard 还没就绪，这时启动的应用会被直接收走。
+xcrun simctl bootstatus "$udid" -b >/dev/null
+xcrun simctl install "$udid" "$app"
+xcrun simctl terminate "$udid" "$bundle_id" 2>/dev/null || true
+# simctl 会把 SIMCTL_CHILD_ 前缀的环境变量去掉前缀后传给应用。
+SIMCTL_CHILD_LECTIO_BOOK="$book" xcrun simctl launch "$udid" "$bundle_id"
+printf '已在 %s (%s) 上启动 Lectio\n' "$device_name" "$udid"
