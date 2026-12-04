@@ -63,6 +63,7 @@ pub struct Glyph {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Text,
+    Secondary,
     Muted,
 }
 
@@ -133,11 +134,12 @@ pub fn layout_chapter(
                 let mut lines = Vec::new();
                 let mut offset = block.offset;
                 if let Some(number) = number {
+                    // 编号在 h1 里，继承粗体；CSS 给它 #555，比页眉页码深得多。
                     let style = TextStyle {
-                        font: spec.body_font,
+                        font: spec.heading_font,
                         size: em,
                         line_height: em * spec.line_height,
-                        ink: Ink::Muted,
+                        ink: Ink::Secondary,
                         align,
                         indent: false,
                     };

@@ -609,7 +609,7 @@ impl Reader {
                     .collect()
             })
             .unwrap_or_default();
-        let (text, muted) = (theme.text(), theme.muted());
+        let (text, secondary, muted) = (theme.text(), theme.secondary(), theme.muted());
         div()
             .absolute()
             .top_0()
@@ -634,6 +634,7 @@ impl Reader {
                         for run in &page.runs {
                             let color = match run.ink {
                                 Ink::Text => text,
+                                Ink::Secondary => secondary,
                                 Ink::Muted => muted,
                             };
                             for glyph in &run.glyphs {

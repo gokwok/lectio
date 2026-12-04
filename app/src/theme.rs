@@ -5,7 +5,7 @@ pub struct Theme {
     pub name: &'static str,
     pub background: u32,
     pub text: u32,
-    /// 页眉、页码、图注、章节编号。
+    /// 页眉、页码、图注。
     pub muted: u32,
     pub serif: bool,
     pub weight: FontWeight,
@@ -24,6 +24,18 @@ impl Theme {
 
     pub fn muted(&self) -> Rgba {
         rgb(self.muted)
+    }
+
+    /// 章节编号。录屏第 4 秒的编号落在正文色到底色之间约 27% 处（页眉约 54%）。
+    pub fn secondary(&self) -> Rgba {
+        let (text, background) = (self.text(), self.background());
+        let toward = |from: f32, to: f32| from + (to - from) * 0.27;
+        Rgba {
+            r: toward(text.r, background.r),
+            g: toward(text.g, background.g),
+            b: toward(text.b, background.b),
+            a: 1.0,
+        }
     }
 }
 
