@@ -13,7 +13,9 @@ use gpui::{
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
-use lectio_core::library::{Appearance, Bookmark, Library, PageTurn, ReaderSettings, book_id};
+use lectio_core::library::{
+    Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
+};
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
@@ -46,6 +48,15 @@ const LINE_HEIGHT: f32 = 1.617;
 const PARAGRAPH_SPACING: f32 = 0.63;
 /// 页眉（书名）和页码的垂直中心，与界面栏按钮同一行。
 const HEADER_Y: f32 = 84.0;
+/// Customize Theme 的字体列表只列这台设备上装着的：宋体、楷体、圆体在 iOS 上要另行下载，没下载时不出现。
+const FONT_CHOICES: [(&str, &str); 6] = [
+    ("苹方", "PingFang SC"),
+    ("宋体", "Songti SC"),
+    ("楷体", "Kaiti SC"),
+    ("圆体", "Yuanti SC"),
+    ("冬青黑体", "Hiragino Sans GB"),
+    ("黑体", "Heiti SC"),
+];
 const FOLIO_Y: f32 = 906.0;
 
 /// Fast Fade 一次翻页的淡变时长。录屏没有演示 Fast Fade，按 Apple 图书的实际手感取 100–150ms 的中间。
@@ -108,6 +119,11 @@ struct LayoutKey {
     family: SharedString,
     weight: FontWeight,
     heading_weight: FontWeight,
+    margin: f32,
+    line_height: f32,
+    letter_spacing: f32,
+    word_spacing: f32,
+    justify: bool,
 }
 
 /// 当前页的水平位移和拖动、回弹状态。`offset` 为负时右边的下一页露出来。
@@ -146,6 +162,8 @@ pub struct Reader {
     toc: Vec<(SharedString, usize)>,
     epub: Arc<Mutex<Epub>>,
     serif_family: SharedString,
+    /// 设备上有的字体：(名字, 字体族)。
+    fonts: Vec<(SharedString, SharedString)>,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     images: HashMap<String, Arc<Image>>,
     layout_key: Option<LayoutKey>,
@@ -165,6 +183,10 @@ pub struct Reader {
     font_step: usize,
     page_turn: PageTurn,
     appearance: Appearance,
+    /// 每个主题在 Customize Theme 里改成的样子，下标同 `THEMES`。
+    customizations: [ThemeCustomization; 6],
+    /// Customize Theme 开着时，打开那一刻当前主题的样子：点 ✕ 回到它。
+    customizing: Option<ThemeCustomization>,
     /// 系统是深色外观（Match Device 跟着它），由原生层在启动和系统切换时告诉 Reader。
     system_dark: bool,
     /// 周围暗（Match Surroundings 跟着它）。iOS 没有公开的环境光接口，用屏幕亮度代替：
@@ -211,6 +233,15 @@ impl Reader {
             .iter()
             .position(|theme| theme.name == settings.theme)
             .unwrap_or(DEFAULT_THEME);
+        let stored = library.theme_customizations()?;
+        let customizations = std::array::from_fn(|index| {
+            stored
+                .iter()
+                .find(|(name, _)| name == THEMES[index].name)
+                .map_or_else(plain_customization, |(_, customization)| {
+                    customization.clone()
+                })
+        });
         let font_step = (0..FONT_SIZES.len())
             .min_by(|&a, &b| {
                 (FONT_SIZES[a] - settings.font_size)
@@ -234,6 +265,11 @@ impl Reader {
         } else {
             "PingFang SC"
         };
+        let fonts = FONT_CHOICES
+            .iter()
+            .filter(|(_, family)| has(family))
+            .map(|&(name, family)| (name.into(), family.into()))
+            .collect();
         let now = Instant::now();
         Ok(Reader {
             library,
@@ -244,6 +280,7 @@ impl Reader {
             toc,
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
+            fonts,
             images: HashMap::new(),
             layout_key: None,
             generation: 0,
@@ -272,6 +309,8 @@ impl Reader {
             font_step,
             page_turn: settings.page_turn,
             appearance: settings.appearance,
+            customizations,
+            customizing: None,
             system_dark: false,
             surroundings_dark: false,
             bookmarks,
@@ -298,6 +337,65 @@ impl Reader {
             &DARK_THEMES[self.theme]
         } else {
             &THEMES[self.theme]
+        }
+    }
+
+    /// 主题自己的字体：衬线主题用宋体（没装时退回苹方），其余用苹方。
+    fn theme_family(&self) -> SharedString {
+        if self.theme().serif {
+            self.serif_family.clone()
+        } else {
+            "PingFang SC".into()
+        }
+    }
+
+    fn customization(&self) -> &ThemeCustomization {
+        &self.customizations[self.theme]
+    }
+
+    /// 存下当前主题的改动；改回了原样就删掉那一行，星号随之消失。
+    fn save_customization(&self) {
+        let name = self.theme().name;
+        let customization = self.customization();
+        let saved = if *customization == plain_customization() {
+            self.library.remove_theme_customization(name)
+        } else {
+            self.library.save_theme_customization(name, customization)
+        };
+        if let Err(error) = saved {
+            eprintln!("lectio: 主题的自定义没有存上：{error:#}");
+        }
+    }
+
+    /// 这一版式下分页要的全部设置。“Customize”开关只管行距、字距、词距和页边距；
+    /// 字体、粗体、分栏、两端对齐总是生效。
+    fn layout_for(&self, width: f32, height: f32) -> LayoutKey {
+        let theme = self.theme();
+        let custom = self.customization();
+        let spacing = custom.layout.then_some(custom);
+        LayoutKey {
+            width,
+            height,
+            font_size: FONT_SIZES[self.font_step],
+            family: custom
+                .font
+                .clone()
+                .map_or_else(|| self.theme_family(), SharedString::from),
+            weight: if custom.bold {
+                FontWeight::BOLD
+            } else {
+                theme.weight
+            },
+            heading_weight: if custom.bold {
+                FontWeight::BOLD
+            } else {
+                theme.heading_weight
+            },
+            margin: MARGIN_X + spacing.map_or(0.0, |custom| width * custom.margins / 100.0),
+            line_height: spacing.map_or(LINE_HEIGHT, |custom| custom.line_spacing),
+            letter_spacing: spacing.map_or(0.0, |custom| custom.character_spacing / 100.0),
+            word_spacing: spacing.map_or(0.0, |custom| custom.word_spacing / 100.0),
+            justify: custom.justify,
         }
     }
 
@@ -433,17 +531,17 @@ impl Reader {
             .collect();
         let spec = PageSpec {
             content: Rect {
-                x: MARGIN_X,
+                x: key.margin,
                 y: CONTENT_TOP,
-                width: key.width - 2.0 * MARGIN_X,
+                width: key.width - 2.0 * key.margin,
                 height: key.height - CONTENT_TOP - CONTENT_BOTTOM,
             },
             font_size: key.font_size,
-            line_height: LINE_HEIGHT,
+            line_height: key.line_height,
             paragraph_spacing: PARAGRAPH_SPACING,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            justify: true,
+            letter_spacing: key.letter_spacing,
+            word_spacing: key.word_spacing,
+            justify: key.justify,
             body_font: 0,
             heading_font: 1,
         };
@@ -1141,18 +1239,7 @@ impl Render for Reader {
         self.page_width = width;
         self.page_height = height;
         let theme = self.theme();
-        let key = LayoutKey {
-            width,
-            height,
-            font_size: FONT_SIZES[self.font_step],
-            family: if theme.serif {
-                self.serif_family.clone()
-            } else {
-                "PingFang SC".into()
-            },
-            weight: theme.weight,
-            heading_weight: theme.heading_weight,
-        };
+        let key = self.layout_for(width, height);
         if self.layout_key.as_ref() != Some(&key) {
             self.relayout(key, cx);
         }
@@ -1217,6 +1304,9 @@ impl Render for Reader {
             }
             if self.overlay == Overlay::Settings {
                 crate::native::update_settings(self.native_settings(now));
+                if self.customizing.is_some() {
+                    crate::native::update_customize(&self.native_customize(width, height));
+                }
             }
             if self.overlay == Overlay::Search {
                 crate::native::update_search(&self.native_search());
@@ -1300,6 +1390,21 @@ impl Render for Reader {
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))
             })
+    }
+}
+
+/// 没改过的主题：主题自己的字体和版式。
+fn plain_customization() -> ThemeCustomization {
+    ThemeCustomization {
+        font: None,
+        bold: false,
+        layout: false,
+        line_spacing: LINE_HEIGHT,
+        character_spacing: 0.0,
+        word_spacing: 0.0,
+        margins: 0.0,
+        columns: Columns::Auto,
+        justify: true,
     }
 }
 

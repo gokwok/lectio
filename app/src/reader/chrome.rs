@@ -150,6 +150,31 @@ impl Reader {
                 self.appearance = appearance;
                 self.save_settings();
             }
+            Event::OpenCustomize => {
+                self.customizing = Some(self.customization().clone());
+                crate::native::open_customize(
+                    self.native_customize(self.page_width, self.page_height),
+                );
+            }
+            Event::Customize(mut values) => {
+                // 选回主题自己的字体等于没改字体。
+                if values.font.as_deref() == Some(self.theme_family().as_ref()) {
+                    values.font = None;
+                }
+                self.customizations[self.theme] = values;
+            }
+            Event::ResetTheme => self.customizations[self.theme] = super::plain_customization(),
+            // ✓ 存下这次的改动，✕ 回到打开时的样子。
+            Event::CloseCustomize { keep } => {
+                if let Some(before) = self.customizing.take() {
+                    if keep {
+                        self.save_customization();
+                    } else {
+                        self.customizations[self.theme] = before;
+                    }
+                }
+                crate::native::close_customize();
+            }
             Event::SystemDark(dark) => self.system_dark = dark,
             // 低于这个亮度算周围暗。自动亮度在室内灯光下通常停在四成以上，关灯后落到两成以下。
             Event::Brightness(brightness) => self.surroundings_dark = brightness < 0.3,
@@ -278,8 +303,32 @@ impl Reader {
             dots,
             theme: self.theme,
             themes: if self.night() { &DARK_THEMES } else { &THEMES },
+            starred: std::array::from_fn(|index| {
+                self.customizations[index] != super::plain_customization()
+            }),
             appearance: self.appearance,
             dark: self.theme().dark,
+        }
+    }
+
+    /// Customize Theme 要显示的全部内容。预览照阅读页的版式排，所以从同一份 `LayoutKey` 取值。
+    pub(super) fn native_customize(&self, width: f32, height: f32) -> crate::native::Customize {
+        let theme = self.theme();
+        let layout = self.layout_for(width, height);
+        crate::native::Customize {
+            values: self.customization().clone(),
+            fonts: self.fonts.clone(),
+            preview: crate::native::Preview {
+                family: layout.family,
+                weight: layout.weight,
+                text: theme.text,
+                background: theme.background,
+                line_height: layout.line_height,
+                letter_spacing: layout.letter_spacing,
+                margin: layout.margin,
+                justify: layout.justify,
+            },
+            dark: theme.dark,
         }
     }
 

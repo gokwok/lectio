@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
-use lectio_core::library::{Appearance, PageTurn};
+use lectio_core::library::{Appearance, PageTurn, ThemeCustomization};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
@@ -56,6 +56,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::reader::{Dimming, Reader};
 use crate::theme::Theme;
 
+mod customize;
+pub use customize::{Customize, Preview, close_customize, open_customize, update_customize};
+
 #[derive(Clone, Debug)]
 pub enum Event {
     ToggleBookmark,
@@ -74,6 +77,15 @@ pub enum Event {
     Theme(usize),
     PageTurn(PageTurn),
     Appearance(Appearance),
+    /// 点了设置面板底部的 Customize。
+    OpenCustomize,
+    /// Customize Theme 里改了一项，值是当前主题改好后的整份样子。
+    Customize(ThemeCustomization),
+    ResetTheme,
+    /// Customize Theme 上的 ✓（`keep`）或 ✕。
+    CloseCustomize {
+        keep: bool,
+    },
     /// 系统外观是不是深色。启动时报一次，之后系统切换时再报。
     SystemDark(bool),
     /// 屏幕亮度（0–1）。启动时报一次，之后变了再报。
@@ -153,6 +165,8 @@ pub struct Settings {
     pub theme: usize,
     /// 色块用的那套主题：外观深色时是深色版。
     pub themes: &'static [Theme; 6],
+    /// 在 Customize Theme 里改过的主题，色块右上角带星号。
+    pub starred: [bool; 6],
     pub page_turn: PageTurn,
     pub appearance: Appearance,
     pub dark: bool,
@@ -2194,6 +2208,7 @@ const SUN_X: (f64, f64) = (39.5, 399.5);
 const TILE: (f64, f64) = (117.5, 90.5);
 const TILE_X: [f64; 3] = [31.0, 161.0, 291.5];
 const TILE_Y: [f64; 2] = [193.0, 301.0];
+const STAR_INSET: f64 = 14.5;
 const CUSTOMIZE_TOP: f64 = 408.0;
 const CUSTOMIZE_HEIGHT: f64 = 46.5;
 
@@ -2207,6 +2222,7 @@ struct SettingsViews {
     turn: Retained<UIButton>,
     appearance: Retained<UIButton>,
     tiles: Vec<Retained<UIButton>>,
+    stars: Vec<Retained<UILabel>>,
 }
 
 /// 从底部弹出设置面板：字号、翻页和外观、亮度、主题、自定义。
@@ -2393,8 +2409,28 @@ pub fn open_settings(settings: Settings) {
             tile
         })
         .collect();
+    // 改过的主题右上角的星号：中心离色块的上边和右边各约 14.5（录屏第 82.5 秒，crops/tiles_star）。
+    let stars: Vec<Retained<UILabel>> = tiles
+        .iter()
+        .map(|tile| {
+            let star = label(
+                "*",
+                21.0,
+                unsafe { UIFontWeightRegular },
+                &UIColor::labelColor(),
+                mtm,
+            );
+            star.setTextAlignment(NSTextAlignment::Center);
+            star.setFrame(CGRect::new(
+                CGPoint::new(TILE.0 - STAR_INSET - 10.0, STAR_INSET - 7.0),
+                CGSize::new(20.0, 20.0),
+            ));
+            star.setUserInteractionEnabled(false);
+            tile.addSubview(&star);
+            star
+        })
+        .collect();
 
-    // 自定义主题还没做：按钮在，点了没反应。
     let customize = UIButtonConfiguration::grayButtonConfiguration(mtm);
     customize.setImage(symbol("gear", 14.0).as_deref());
     customize.setImagePadding(8.0);
@@ -2405,7 +2441,10 @@ pub fn open_settings(settings: Settings) {
     )));
     customize.setBaseForegroundColor(Some(&UIColor::labelColor()));
     customize.setCornerStyle(UIButtonConfigurationCornerStyle::Capsule);
-    let customize = UIButton::buttonWithConfiguration_primaryAction(&customize, None);
+    let customize = UIButton::buttonWithConfiguration_primaryAction(
+        &customize,
+        Some(&action(|| emit(Event::OpenCustomize), mtm)),
+    );
     customize.setFrame(CGRect::new(
         CGPoint::new(FONT_PILL.0, CUSTOMIZE_TOP),
         CGSize::new(TURN_PILL.0 + TURN_PILL.1 - FONT_PILL.0, CUSTOMIZE_HEIGHT),
@@ -2429,6 +2468,7 @@ pub fn open_settings(settings: Settings) {
         turn,
         appearance,
         tiles,
+        stars,
     };
     apply_settings(&controller, &views, settings, None, mtm);
     present(
@@ -2509,7 +2549,9 @@ fn apply_settings(
             .setMenu(Some(&appearance_menu(settings.appearance, mtm)));
     }
     if previous.is_none_or(|previous| {
-        previous.theme != settings.theme || previous.themes != settings.themes
+        previous.theme != settings.theme
+            || previous.themes != settings.themes
+            || previous.starred != settings.starred
     }) {
         for (index, (tile, theme)) in views.tiles.iter().zip(settings.themes).enumerate() {
             tile.setConfiguration(Some(&tile_configuration(
@@ -2517,6 +2559,10 @@ fn apply_settings(
                 index == settings.theme,
                 mtm,
             )));
+            let star = &views.stars[index];
+            star.setHidden(!settings.starred[index]);
+            // SAFETY: 颜色是刚建好的 UIColor。
+            unsafe { star.setTextColor(Some(&rgb(theme.muted))) };
         }
     }
     if previous.is_none_or(|previous| previous.dark != settings.dark) {
