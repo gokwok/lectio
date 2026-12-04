@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::epub::Epub;
 use crate::flow::Locator;
+use crate::selection::Selection;
 
 /// 本机书库：一个目录，里面是 SQLite 文件 `library.sqlite`、导入的书 `Books/<id>.epub` 和抽出来的封面
 /// `Covers/<id>.<扩展名>`。SQLite 记着书的元数据、读到哪里、书签、分类和设置。
@@ -120,6 +121,49 @@ pub enum CollectionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub locator: Locator,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightStyle {
+    Yellow,
+    Green,
+    Blue,
+    Pink,
+    Purple,
+    Underline,
+}
+
+impl HighlightStyle {
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Pink => "pink",
+            Self::Purple => "purple",
+            Self::Underline => "underline",
+        }
+    }
+
+    fn from_stored(style: &str) -> Option<Self> {
+        match style {
+            "yellow" => Some(Self::Yellow),
+            "green" => Some(Self::Green),
+            "blue" => Some(Self::Blue),
+            "pink" => Some(Self::Pink),
+            "purple" => Some(Self::Purple),
+            "underline" => Some(Self::Underline),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    pub selection: Selection,
+    pub style: HighlightStyle,
+    pub note: Option<String>,
     pub created_at: i64,
 }
 
@@ -477,6 +521,18 @@ impl Library {
                  margins REAL NOT NULL,
                  columns TEXT NOT NULL,
                  justify INTEGER NOT NULL
+             );",
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS highlights (
+                 book_id TEXT NOT NULL REFERENCES books(id),
+                 spine_index INTEGER NOT NULL,
+                 start_offset INTEGER NOT NULL,
+                 end_offset INTEGER NOT NULL CHECK (end_offset > start_offset),
+                 style TEXT NOT NULL,
+                 note TEXT,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (book_id, spine_index, start_offset, end_offset)
              );",
         )?;
         Ok(Library { db, root })
@@ -850,22 +906,22 @@ impl Library {
         Ok(books)
     }
 
-    /// 把书从书库删掉：记录、书签、分类成员、文件和封面一起删。先删记录再删文件，
+    /// 把书从书库删掉：记录、书签、高亮、分类成员、文件和封面一起删。先删记录再删文件，
     /// 删到一半中断时留下的只是没人指着的文件，同一本书再导入时照常复用。
     pub fn remove_books(&self, books: &[String]) -> Result<()> {
         for book in books {
-            let files: Option<(Option<String>, Option<String>)> = self
-                .db
+            let transaction = self.db.unchecked_transaction()?;
+            let files: Option<(Option<String>, Option<String>)> = transaction
                 .query_row(
                     "SELECT file, cover FROM books WHERE id = ?1",
                     params![book],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            self.db
-                .execute("DELETE FROM bookmarks WHERE book_id = ?1", params![book])?;
-            self.db
-                .execute("DELETE FROM books WHERE id = ?1", params![book])?;
+            transaction.execute("DELETE FROM bookmarks WHERE book_id = ?1", params![book])?;
+            transaction.execute("DELETE FROM highlights WHERE book_id = ?1", params![book])?;
+            transaction.execute("DELETE FROM books WHERE id = ?1", params![book])?;
+            transaction.commit()?;
             let Some((file, cover)) = files else {
                 continue;
             };
@@ -1120,6 +1176,107 @@ impl Library {
             params![id, locator.spine_index, locator.char_offset],
         )?;
         Ok(())
+    }
+
+    pub fn remove_bookmarks(&mut self, id: &str, locators: &[Locator]) -> Result<()> {
+        let transaction = self.db.transaction()?;
+        {
+            let mut delete = transaction.prepare(
+                "DELETE FROM bookmarks WHERE book_id = ?1 AND spine_index = ?2 AND char_offset = ?3",
+            )?;
+            for locator in locators {
+                delete.execute(params![id, locator.spine_index, locator.char_offset])?;
+            }
+        }
+        Ok(transaction.commit()?)
+    }
+
+    pub fn highlights(&self, id: &str) -> Result<Vec<Highlight>> {
+        let mut statement = self.db.prepare(
+            "SELECT spine_index, start_offset, end_offset, style, note, created_at FROM highlights
+             WHERE book_id = ?1 ORDER BY spine_index, start_offset, end_offset",
+        )?;
+        let mut rows = statement.query([id])?;
+        let mut highlights = Vec::new();
+        while let Some(row) = rows.next()? {
+            let selection = Selection::new(row.get(0)?, row.get::<_, usize>(1)?..row.get(2)?)
+                .context("高亮区间无效")?;
+            let style: String = row.get(3)?;
+            highlights.push(Highlight {
+                selection,
+                style: HighlightStyle::from_stored(&style)
+                    .with_context(|| format!("未知的高亮样式 {style}"))?,
+                note: row.get(4)?,
+                created_at: row.get(5)?,
+            });
+        }
+        Ok(highlights)
+    }
+
+    pub fn add_highlight(&self, id: &str, highlight: &Highlight) -> Result<()> {
+        let selection = highlight.selection;
+        let range = selection.range();
+        self.db.execute(
+            "INSERT INTO highlights (book_id, spine_index, start_offset, end_offset, style, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (book_id, spine_index, start_offset, end_offset) DO NOTHING",
+            params![
+                id, selection.spine_index(), range.start, range.end, highlight.style.stored(),
+                highlight.note, highlight.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_highlight_style(
+        &self,
+        id: &str,
+        selection: Selection,
+        style: HighlightStyle,
+    ) -> Result<()> {
+        let range = selection.range();
+        self.db.execute(
+            "UPDATE highlights SET style = ?5
+             WHERE book_id = ?1 AND spine_index = ?2 AND start_offset = ?3 AND end_offset = ?4",
+            params![
+                id,
+                selection.spine_index(),
+                range.start,
+                range.end,
+                style.stored()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_highlight_note(
+        &self,
+        id: &str,
+        selection: Selection,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let range = selection.range();
+        self.db.execute(
+            "UPDATE highlights SET note = ?5
+             WHERE book_id = ?1 AND spine_index = ?2 AND start_offset = ?3 AND end_offset = ?4",
+            params![id, selection.spine_index(), range.start, range.end, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_highlights(&mut self, id: &str, selections: &[Selection]) -> Result<()> {
+        let transaction = self.db.transaction()?;
+        {
+            let mut delete = transaction.prepare(
+                "DELETE FROM highlights
+                 WHERE book_id = ?1 AND spine_index = ?2 AND start_offset = ?3 AND end_offset = ?4",
+            )?;
+            for selection in selections {
+                let range = selection.range();
+                delete.execute(params![id, selection.spine_index(), range.start, range.end])?;
+            }
+        }
+        Ok(transaction.commit()?)
     }
 }
 
