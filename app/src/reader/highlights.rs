@@ -203,7 +203,6 @@ mod actions {
     use crate::reader::{CONTENT_BOTTOM, CONTENT_TOP, Overlay, SCROLL_FADE, extent, unix_now};
 
     #[derive(Clone, Copy, Debug)]
-    #[cfg_attr(not(debug_assertions), allow(dead_code, reason = "选区菜单接入后调用"))]
     pub enum SelectionAction {
         Highlight,
         AddNote,
@@ -252,7 +251,6 @@ mod actions {
             })
         }
 
-        #[cfg_attr(not(debug_assertions), allow(dead_code, reason = "选区交互接入后调用"))]
         pub fn open_highlight_actions(&self, x: f32, y: f32) -> bool {
             let Some(selection) = self.highlight_at(x, y) else {
                 return false;
@@ -370,109 +368,3 @@ mod actions {
 
 #[cfg(target_os = "ios")]
 pub use actions::SelectionAction;
-
-#[cfg(all(target_os = "ios", debug_assertions))]
-mod debug {
-    use std::time::Duration;
-
-    use gpui::Context;
-    use lectio_core::selection::Selection;
-
-    use super::{Reader, SelectionAction, highlight_rects};
-
-    pub(in crate::reader) struct DebugSelection {
-        pub selection: Selection,
-        action: DebugAction,
-    }
-
-    enum DebugAction {
-        Selection(SelectionAction),
-        Palette,
-        SpeakToggle,
-    }
-
-    impl DebugSelection {
-        pub fn from_env() -> Option<Self> {
-            let value = std::env::var("LECTIO_DEBUG_SELECT").ok()?;
-            let [spine, start, end] = value.split(':').collect::<Vec<_>>().try_into().ok()?;
-            let selection =
-                Selection::new(spine.parse().ok()?, start.parse().ok()?..end.parse().ok()?)?;
-            let action = match std::env::var("LECTIO_DEBUG_ACTION").as_deref() {
-                Ok("highlight") | Err(_) => DebugAction::Selection(SelectionAction::Highlight),
-                Ok("note") => DebugAction::Selection(SelectionAction::AddNote),
-                Ok("lookup") => DebugAction::Selection(SelectionAction::LookUp),
-                Ok("search") => DebugAction::Selection(SelectionAction::Search),
-                Ok("copy") => DebugAction::Selection(SelectionAction::Copy),
-                Ok("share") => DebugAction::Selection(SelectionAction::Share),
-                Ok("speak") => DebugAction::Selection(SelectionAction::Speak),
-                Ok("speak-toggle") => DebugAction::SpeakToggle,
-                Ok("palette") => DebugAction::Palette,
-                Ok(action) => {
-                    eprintln!("lectio: 未知的 LECTIO_DEBUG_ACTION：{action}");
-                    return None;
-                }
-            };
-            Some(Self { selection, action })
-        }
-    }
-
-    impl Reader {
-        pub(in crate::reader) fn drive_debug_selection(&mut self, cx: &mut Context<Self>) {
-            if self.page(self.at).is_none() {
-                return;
-            }
-            let Some(debug) = self.debug_selection.take() else {
-                return;
-            };
-            let selection = debug.selection;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                let _ = this.update(cx, |reader, cx| {
-                    let action = match debug.action {
-                        DebugAction::Selection(action) => action,
-                        DebugAction::SpeakToggle => SelectionAction::Speak,
-                        DebugAction::Palette => {
-                            if let Some(rect) = reader
-                                .page(reader.at)
-                                .and_then(|page| highlight_rects(page, selection.range()).next())
-                            {
-                                let origin = if reader.scrolling {
-                                    crate::reader::CONTENT_TOP - reader.scroll.y
-                                } else {
-                                    0.0
-                                };
-                                let opened = reader.open_highlight_actions(
-                                    rect.x + rect.width * 0.5,
-                                    origin + rect.y + rect.height * 0.5,
-                                );
-                                eprintln!("lectio: debug highlight hit = {opened}");
-                            }
-                            return;
-                        }
-                    };
-                    if let Err(error) = reader.selection_action(action, selection, cx) {
-                        eprintln!("lectio: debug selection failed: {error:#}");
-                    }
-                });
-                if matches!(debug.action, DebugAction::SpeakToggle) {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(650))
-                        .await;
-                    let _ = this.update(cx, |reader, cx| {
-                        if let Err(error) =
-                            reader.selection_action(SelectionAction::Speak, selection, cx)
-                        {
-                            eprintln!("lectio: debug speak toggle failed: {error:#}");
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
-    }
-}
-
-#[cfg(all(target_os = "ios", debug_assertions))]
-pub(super) use debug::DebugSelection;

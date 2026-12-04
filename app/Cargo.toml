@@ -22,6 +22,8 @@ objc2-ui-kit = { workspace = true, features = [
     "UIAccessibility", "objc2-quartz-core",
     "UIBarButtonItem",
     "UIBarItem",
+    "UIEditMenuInteraction",
+    "UIInteraction",
     "UIBarCommon",
     "UIAlertController",
     "UINavigationBar",
@@ -31,6 +33,7 @@ objc2-ui-kit = { workspace = true, features = [
     "UISearchController",
     "UISearchTextField",
     "UIStackView",
+    "UITextLoupeSession",
     "UIViewControllerTransition",
     "UIZoomTransitionOptions",
 ] }
