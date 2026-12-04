@@ -75,7 +75,7 @@ impl Reader {
                 cx.background_executor().timer(TURN_GAP).await;
                 let frames = ios::take_frame_log();
                 let page = this
-                    .update(cx, |reader, _| reader.page_number(reader.at))
+                    .update(cx, |reader, _| reader.page_number(reader.anchor))
                     .ok()
                     .flatten();
                 let _ = writeln!(log, "{}", describe_turn(turn, forward, page, &frames));

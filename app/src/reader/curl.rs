@@ -83,7 +83,8 @@ impl Reader {
             self.curl.busy = false;
             native::hide_curl();
         }
-        if self.page_turn != PageTurn::Curl {
+        // 换到 Curl 后 Scroll 的排版还在屏幕上时，一整章排成的一页不画成整页图。
+        if self.page_turn != PageTurn::Curl || self.scrolling {
             native::set_curl_capture(false);
             self.curl.queue.clear();
             self.curl.images.clear();
@@ -240,7 +241,7 @@ impl Reader {
             .as_ref()
             .filter(|(spine, _)| slot == 0 && *spine == at.spine)
             .map(|(_, range)| range.clone());
-        self.page_paint(at, 1.0, band, mark, window, cx)
+        self.page_paint(at, 1.0, band, mark, 0..usize::MAX, window, cx)
     }
 
     /// 手指拖起了一页：和拖动翻页一样收起界面栏。

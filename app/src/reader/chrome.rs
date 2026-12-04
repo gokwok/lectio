@@ -9,7 +9,7 @@ use lectio_core::library::bookmark_date;
 
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
-use super::{FONT_SIZES, Overlay, Position};
+use super::{FONT_SIZES, Overlay};
 #[cfg(target_os = "ios")]
 use crate::theme::{DARK_THEMES, THEMES};
 
@@ -36,9 +36,11 @@ impl Reader {
         height: f32,
     ) -> impl IntoElement + use<> {
         let theme = self.theme();
+        let reading = self.reading_at();
         let left = self
-            .pages(self.at.spine)
-            .map_or(0, |pages| pages.len().saturating_sub(self.at.page + 1));
+            .chapter_pages(reading.spine_index)
+            .zip(self.page_in_chapter(reading))
+            .map_or(0, |(pages, page)| pages.saturating_sub(page + 1));
         let status: SharedString = match left {
             0 => self.title.clone(),
             1 => "1 page left in chapter".into(),
@@ -55,7 +57,7 @@ impl Reader {
             None => (SharedString::default(), 0.0),
         };
         let position = self
-            .page_number(self.at)
+            .page_number(reading)
             .zip(self.total_pages())
             .map(|(number, total)| (number, total, format!("{number} of {total}")));
         let progress = position.as_ref().map_or(0.0, |(number, total, _)| {
@@ -240,9 +242,9 @@ impl Reader {
             .iter()
             .map(|(title, spine)| Chapter {
                 title: title.clone(),
-                page: self.page_number(Position {
-                    spine: *spine,
-                    page: 0,
+                page: self.page_number(Locator {
+                    spine_index: *spine,
+                    char_offset: 0,
                 }),
                 target: Locator {
                     spine_index: *spine,
@@ -260,12 +262,7 @@ impl Reader {
                     .iter()
                     .rfind(|(_, spine)| *spine <= target.spine_index)
                     .map_or_else(|| self.title.clone(), |(title, _)| title.clone());
-                let page = self.pages(target.spine_index).and_then(|pages| {
-                    self.page_number(Position {
-                        spine: target.spine_index,
-                        page: super::page_for(pages, target.char_offset),
-                    })
-                });
+                let page = self.page_number(target);
                 BookmarkCard {
                     title,
                     date: bookmark_date(bookmark.created_at, now, utc_offset),
@@ -276,7 +273,7 @@ impl Reader {
             .collect();
         Contents {
             title: self.title.clone(),
-            position: self.page_number(self.at).zip(self.total_pages()),
+            position: self.page_number(self.reading_at()).zip(self.total_pages()),
             chapters,
             current_chapter: self.current_toc(),
             bookmarks,

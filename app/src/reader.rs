@@ -73,6 +73,14 @@ const RESTYLE_GAP: Duration = Duration::from_millis(150);
 const RESTYLE_IN: Duration = Duration::from_millis(150);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
 const TOUCH_SLOP: f32 = 8.0;
+/// Scroll 时一章排成一页，页高取这么大：放得下一整章，章太长时多出来的接成下一页。
+const SCROLL_PAGE: f32 = 1.0e6;
+/// Scroll 时上一章末尾和下一章开头之间多留的空白。录屏没有演示 Scroll，取两行左右。
+const CHAPTER_GAP: f32 = 64.0;
+/// Scroll 时正文露出的范围比版心上下各多这么多，正文在这一截里朝底色淡出，不压到页眉、页码。
+const SCROLL_FADE: f32 = 14.0;
+/// UIScrollView 的正常减速：每过一毫秒，速度剩下这么多。
+const DECELERATION: f32 = 0.998;
 /// 按住不动这么久算长按（`long_press`）：之后的拖动不再翻页。
 const LONG_PRESS: Duration = Duration::from_millis(500);
 
@@ -145,6 +153,8 @@ struct LayoutKey {
     word_spacing: f32,
     justify: bool,
     columns: usize,
+    /// Scroll：一章排成一整页，不分页。
+    scroll: bool,
 }
 
 /// 当前页的水平位移和拖动、回弹状态。`offset` 为负时右边的下一页露出来。
@@ -162,14 +172,28 @@ struct Drag {
     start_x: f32,
     start_y: f32,
     moved: bool,
-    samples: Vec<(Instant, f32)>,
+    /// 这次按下停住了 Scroll 的惯性滚动：抬起时不算点按。
+    stopped: bool,
+    /// 最近 100ms 里手指的时刻和位置 (x, y)。
+    samples: Vec<(Instant, f32, f32)>,
     /// 按住不动 `LONG_PRESS` 后开始长按的计时；这次触摸结束就丢掉，计时随之取消。
     _hold: Task<()>,
+}
+
+/// Scroll 时正文的位置和惯性。
+struct Scroll {
+    /// 版心顶边对着 `at` 那一页的哪个 y（页内坐标）。越过书的两头时正在回弹。
+    y: f32,
+    /// 每秒多少点，正数朝书的后面走。
+    velocity: f32,
+    last_frame: Instant,
 }
 
 struct ChapterLayout {
     pages: Vec<Page>,
     images: Vec<(String, Arc<Image>)>,
+    /// 照翻页排法的各页起始偏移。
+    folios: Vec<usize>,
 }
 
 /// 点了界面栏上的 ✕：外壳收起阅读器，回到书库。
@@ -190,15 +214,20 @@ pub struct Reader {
     /// 设备上有的字体：(名字, 字体族)。
     fonts: Vec<(SharedString, SharedString)>,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
+    /// 每章照翻页排法的各页起始偏移，页码都照它数：Scroll 时同一处的页码和翻页时一样。
+    folios: Vec<Option<Vec<usize>>>,
     images: HashMap<String, Arc<Image>>,
     layout_key: Option<LayoutKey>,
     generation: usize,
     shown_generation: usize,
+    /// 屏幕上这套排版是 Scroll 的（一章一整页）。切换翻页方式后，新排版到之前还是旧的那套。
+    scrolling: bool,
     _layout: Task<()>,
     at: Position,
     /// 用户最后停留处的位置。重排按它找页，连续改几次字号也不会一点点往前漂。
     anchor: Locator,
     turn: Turn,
+    scroll: Scroll,
     page_width: f32,
     page_height: f32,
     overlay: Overlay,
@@ -310,6 +339,7 @@ impl Reader {
             saved,
             title: epub.title.clone().into(),
             chapters: vec![None; epub.spine.len()],
+            folios: vec![None; epub.spine.len()],
             toc,
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
@@ -318,6 +348,7 @@ impl Reader {
             layout_key: None,
             generation: 0,
             shown_generation: 0,
+            scrolling: false,
             _layout: Task::ready(()),
             // 先停在那一章的第一页，排好后 `accept` 按 `anchor` 找到含它的那一页。
             at: Position {
@@ -332,6 +363,11 @@ impl Reader {
                 settling: false,
                 last_frame: now,
                 faded_from: None,
+            },
+            scroll: Scroll {
+                y: 0.0,
+                velocity: 0.0,
+                last_frame: now,
             },
             page_width: 440.0,
             page_height: 956.0,
@@ -436,6 +472,7 @@ impl Reader {
                 Columns::Auto | Columns::One => 1,
                 Columns::Two => 2,
             },
+            scroll: self.page_turn == PageTurn::Scroll,
         }
     }
 
@@ -485,15 +522,65 @@ impl Reader {
         })
     }
 
-    /// 全书页码（从 1 开始）。前面有章节还没排好时不知道。
-    fn page_number(&self, at: Position) -> Option<usize> {
-        let before: Option<usize> = (0..at.spine).map(|s| self.pages(s).map(|p| p.len())).sum();
-        Some(before? + at.page + 1)
+    /// 版心的高度：Scroll 时一屏露出这么多正文，页码照它估算。
+    fn content_height(&self) -> f32 {
+        self.page_height - CONTENT_TOP - CONTENT_BOTTOM
+    }
+
+    /// 一章有几页。还没排好时不知道。
+    fn chapter_pages(&self, spine: usize) -> Option<usize> {
+        Some(self.folios.get(spine)?.as_ref()?.len())
+    }
+
+    /// `at` 在它那一章的第几页，从 0 开始。
+    fn page_in_chapter(&self, at: Locator) -> Option<usize> {
+        let starts = self.folios.get(at.spine_index)?.as_ref()?;
+        Some(
+            starts
+                .partition_point(|start| *start <= at.char_offset)
+                .saturating_sub(1),
+        )
+    }
+
+    /// 读到了哪里，界面栏、目录和页脚的页码照它：翻页时是当前页的开头；Scroll 时是版心顶上那一行，
+    /// 版心里已经露出这一章的最后一行时算读到了章末，“还剩几页”归零，读到书末时页码等于总页数。
+    fn reading_at(&self) -> Locator {
+        let spine = self.anchor.spine_index;
+        let last = self.pages(spine).and_then(|pages| {
+            pages
+                .last()?
+                .lines
+                .iter()
+                .rfind(|line| line.start < line.end)
+        });
+        let Some(last) = last.filter(|_| self.scrolling) else {
+            return self.anchor;
+        };
+        let shown = self
+            .screen_lines()
+            .into_iter()
+            .any(|(dy, _, line)| std::ptr::eq(line, last) && self.in_view(dy, line));
+        if shown {
+            Locator {
+                spine_index: spine,
+                char_offset: last.start,
+            }
+        } else {
+            self.anchor
+        }
+    }
+
+    /// 全书页码（从 1 开始）。前面有章节还没排好时不知道。目录、书签、搜索结果、界面栏和页脚都照它。
+    fn page_number(&self, at: Locator) -> Option<usize> {
+        let before: Option<usize> = (0..at.spine_index)
+            .map(|spine| self.chapter_pages(spine))
+            .sum();
+        Some(before? + self.page_in_chapter(at)? + 1)
     }
 
     fn total_pages(&self) -> Option<usize> {
         (0..self.chapters.len())
-            .map(|s| self.pages(s).map(|p| p.len()))
+            .map(|spine| self.chapter_pages(spine))
             .sum()
     }
 
@@ -514,18 +601,24 @@ impl Reader {
 
     /// 跳到书里某处。那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
     fn jump_to(&mut self, locator: Locator) {
-        let page = self
-            .pages(locator.spine_index)
-            .map_or(0, |pages| page_for(pages, locator.char_offset));
-        self.at = Position {
-            spine: locator.spine_index,
-            page,
-        };
         self.anchor = locator;
+        self.place();
         self.turn.offset = 0.0;
         self.turn.velocity = 0.0;
         self.turn.settling = false;
         self.save_progress();
+    }
+
+    /// 按 `anchor` 摆好位置：翻页时停在含它的那一页；Scroll 时把它那一行摆到版心顶上。
+    fn place(&mut self) {
+        let spine = self.anchor.spine_index;
+        let (page, y) = self.pages(spine).map_or((0, 0.0), |pages| {
+            let page = page_for(pages, self.anchor.char_offset);
+            (page, line_top(&pages[page], self.anchor.char_offset))
+        });
+        self.at = Position { spine, page };
+        self.scroll.y = y;
+        self.scroll.velocity = 0.0;
     }
 
     /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
@@ -535,7 +628,7 @@ impl Reader {
         }
         // 书库里显示的百分比；全书还没排完时算不出来，留着上次的。
         let progress = self
-            .page_number(self.at)
+            .page_number(self.reading_at())
             .zip(self.total_pages())
             .map(|(page, total)| page as f64 / total as f64);
         match self
@@ -577,7 +670,8 @@ impl Reader {
             .chain((1..spine_count).flat_map(|d| [first + d, first.wrapping_sub(d)]))
             .filter(|&spine| spine < spine_count)
             .collect();
-        let spec = PageSpec {
+        let scroll = key.scroll;
+        let paged = PageSpec {
             content: Rect {
                 x: key.margin,
                 y: CONTENT_TOP,
@@ -593,6 +687,24 @@ impl Reader {
             columns: key.columns,
             body_font: 0,
             heading_font: 1,
+        };
+        // Scroll 时一章排成一整页，只排一栏；页码还照翻页的排法（含分栏）另排一遍数出来。
+        let (spec, folio_spec) = if scroll {
+            let content = Rect {
+                y: 0.0,
+                height: SCROLL_PAGE,
+                ..paged.content
+            };
+            (
+                PageSpec {
+                    content,
+                    columns: 1,
+                    ..paged
+                },
+                Some(paged),
+            )
+        } else {
+            (paged, None)
         };
         let fonts = Arc::new([
             Font {
@@ -619,11 +731,19 @@ impl Reader {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        lay_out(&epub, spine, &spec, &fonts, &text_system, &known_images)
+                        lay_out(
+                            &epub,
+                            spine,
+                            &spec,
+                            folio_spec.as_ref(),
+                            &fonts,
+                            &text_system,
+                            &known_images,
+                        )
                     })
                     .await;
                 let accepted = this.update(cx, |reader, cx| {
-                    reader.accept(generation, spine, result, cx);
+                    reader.accept(generation, spine, scroll, result, cx);
                 });
                 if accepted.is_err() {
                     return;
@@ -636,6 +756,7 @@ impl Reader {
         &mut self,
         generation: usize,
         spine: usize,
+        scroll: bool,
         result: Result<ChapterLayout>,
         cx: &mut Context<Self>,
     ) {
@@ -647,12 +768,15 @@ impl Reader {
             ChapterLayout {
                 pages: Vec::new(),
                 images: Vec::new(),
+                folios: Vec::new(),
             }
         });
         // 新一轮的第一章（读者所在的那章）到了才换掉旧结果，重排期间屏幕上不会空白。
         if self.shown_generation != generation {
             self.shown_generation = generation;
+            self.scrolling = scroll;
             self.chapters.iter_mut().for_each(|chapter| *chapter = None);
+            self.folios.iter_mut().for_each(|folios| *folios = None);
         }
         self.images.extend(layout.images);
         let mut pages = layout.pages;
@@ -665,13 +789,15 @@ impl Reader {
                 lines: Vec::new(),
             });
         }
-        if spine == self.anchor.spine_index {
-            self.at = Position {
-                spine,
-                page: page_for(&pages, self.anchor.char_offset),
-            };
-        }
         self.chapters[spine] = Some(Arc::new(pages));
+        self.folios[spine] = Some(if layout.folios.is_empty() {
+            vec![0]
+        } else {
+            layout.folios
+        });
+        if spine == self.anchor.spine_index {
+            self.place();
+        }
         cx.notify();
     }
 
@@ -705,6 +831,9 @@ impl Reader {
     /// 点按和引导条走出页面带出来的翻页，照设置里的翻页方式。`by_hand` 的翻页收起界面栏。
     /// 卷页只在 iPhone 上有，Mac 上的调试窗口照横滑翻。
     fn turn(&mut self, forward: bool, by_hand: bool) {
+        if self.scrolling {
+            return;
+        }
         if by_hand && self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
         }
@@ -779,24 +908,66 @@ impl Reader {
         }
     }
 
-    /// 当前页上引导条所在的行。Line Guide 关着或这一页没有文字时是 None。
-    fn guided_line(&self) -> Option<&PageLine> {
-        guided_line(self.page(self.at)?, self.guide?)
+    /// 屏幕上的各行文字和它们那一页在屏幕上的纵向位移：翻页时是当前页的各行；
+    /// Scroll 时是露出来的每一页上的行，从上到下。
+    fn screen_lines(&self) -> Vec<(f32, &Page, &PageLine)> {
+        let pages = if self.scrolling {
+            self.scroll_pages()
+        } else {
+            vec![(self.at, 0.0)]
+        };
+        pages
+            .into_iter()
+            .filter_map(|(at, dy)| Some((dy, self.page(at)?)))
+            .flat_map(|(dy, page)| {
+                page.lines
+                    .iter()
+                    .filter(|line| line.start < line.end)
+                    .map(move |line| (dy, page, line))
+            })
+            .collect()
     }
 
-    /// 引导条往下或往上移一行，走出这一页就翻页。
+    /// 这一行整个落在版心里。
+    fn in_view(&self, dy: f32, line: &PageLine) -> bool {
+        dy + line.top >= CONTENT_TOP - 0.5
+            && dy + line.bottom <= self.page_height - CONTENT_BOTTOM + 0.5
+    }
+
+    /// 引导条所在的行和它那一页的纵向位移：版心里含引导位置的那一行，没有就是版心里第一行。
+    /// Line Guide 关着或版心里没有文字时是 None。
+    fn guided(&self) -> Option<(f32, &Page, &PageLine)> {
+        self.guided_at(self.guide?)
+    }
+
+    /// 版心里含章内偏移 `guide` 的那一行，没有就是版心里第一行。
+    fn guided_at(&self, guide: usize) -> Option<(f32, &Page, &PageLine)> {
+        let lines = self.screen_lines();
+        let mut shown = lines
+            .into_iter()
+            .filter(|(dy, _, line)| self.in_view(*dy, line));
+        let first = shown.clone().next();
+        shown
+            .find(|(_, _, line)| (line.start..line.end).contains(&guide))
+            .or(first)
+    }
+
+    /// 引导条在屏幕上的上下边。
+    fn guided_band(&self) -> Option<(f32, f32)> {
+        let (dy, _, line) = self.guided()?;
+        let (top, bottom) = Self::guide_band(line);
+        Some((top + dy, bottom + dy))
+    }
+
+    /// 引导条往下或往上移一行。翻页时走出这一页就翻页；Scroll 时走出版心就把正文挪过来。
     fn move_guide(&mut self, down: bool) {
-        let Some(page) = self.page(self.at) else {
+        let lines = self.screen_lines();
+        let Some((_, _, guided)) = self.guided() else {
             return;
         };
-        let lines: Vec<&PageLine> = page
-            .lines
+        let Some(current) = lines
             .iter()
-            .filter(|line| line.start < line.end)
-            .collect();
-        let Some(current) = self
-            .guided_line()
-            .and_then(|guided| lines.iter().position(|line| line.start == guided.start))
+            .position(|(_, _, line)| std::ptr::eq(*line, guided))
         else {
             return;
         };
@@ -805,24 +976,208 @@ impl Reader {
         } else {
             current.checked_sub(1).and_then(|index| lines.get(index))
         };
-        if let Some(line) = target {
-            self.guide = Some(line.start);
+        let Some(&(dy, _, line)) = target else {
+            self.turn(down, false);
             return;
+        };
+        let (start, top, bottom) = (line.start, dy + line.top, dy + line.bottom);
+        self.guide = Some(start);
+        let shift =
+            (bottom - (self.page_height - CONTENT_BOTTOM)).max(0.0) + (top - CONTENT_TOP).min(0.0);
+        if self.scrolling && shift != 0.0 {
+            self.scroll.y += shift;
+            self.scroll.velocity = 0.0;
+            self.wrap_scroll();
+            self.follow_scroll();
         }
-        self.turn(down, false);
     }
 
-    /// 引导条移到离 `y` 最近的一行（按住引导条后拖动）。
+    /// 引导条移到离屏幕上 `y` 最近的一行（按住引导条后拖动）。
     fn guide_to(&mut self, y: f32) {
-        let distance = |line: &&PageLine| (line.top - y).max(y - line.bottom).max(0.0);
-        if let Some(line) = self.page(self.at).and_then(|page| {
-            page.lines
-                .iter()
-                .filter(|line| line.start < line.end)
-                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-        }) {
+        let distance = |(dy, _, line): &(f32, &Page, &PageLine)| {
+            (dy + line.top - y).max(y - dy - line.bottom).max(0.0)
+        };
+        if let Some((_, _, line)) = self
+            .screen_lines()
+            .into_iter()
+            .filter(|(dy, _, line)| self.in_view(*dy, line))
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        {
             self.guide = Some(line.start);
         }
+    }
+
+    /// Scroll 时 `at` 那一页占多高，连同它和下一章之间的空白。
+    fn span(&self, at: Position) -> f32 {
+        let gap = match self.step(at, true) {
+            Some(next) if next.spine != at.spine => CHAPTER_GAP,
+            _ => 0.0,
+        };
+        self.page(at).map_or(0.0, extent) + gap
+    }
+
+    /// Scroll 时露出来的各页和它们的原点在屏幕上的 y，从上到下。
+    fn scroll_pages(&self) -> Vec<(Position, f32)> {
+        let top = CONTENT_TOP - SCROLL_FADE;
+        let bottom = self.page_height - CONTENT_BOTTOM + SCROLL_FADE;
+        let origin = CONTENT_TOP - self.scroll.y;
+        let mut pages = vec![(self.at, origin)];
+        let (mut at, mut y) = (self.at, origin);
+        while y > top {
+            let Some(previous) = self.step(at, false) else {
+                break;
+            };
+            y -= self.span(previous);
+            at = previous;
+            pages.insert(0, (at, y));
+        }
+        let (mut at, mut y) = (self.at, origin);
+        loop {
+            y += self.span(at);
+            if y >= bottom {
+                break;
+            }
+            let Some(next) = self.step(at, true) else {
+                break;
+            };
+            at = next;
+            pages.push((at, y));
+        }
+        pages
+    }
+
+    /// 让 `at` 是版心顶边所在的那一页：`scroll.y` 走出这一页就换到相邻一页。书的两头那边没有页，`scroll.y` 留在外面。
+    fn wrap_scroll(&mut self) {
+        loop {
+            if self.scroll.y < 0.0
+                && let Some(previous) = self.step(self.at, false)
+            {
+                self.scroll.y += self.span(previous);
+                self.at = previous;
+                continue;
+            }
+            let span = self.span(self.at);
+            if self.scroll.y >= span
+                && let Some(next) = self.step(self.at, true)
+            {
+                self.scroll.y -= span;
+                self.at = next;
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Scroll 时越过书的两头多远：负数是拉过了书的开头，正数是书末尾的最后一行升过了版心底边。
+    /// 后面的章还没排好时，那里暂时当作书的末尾。
+    fn overscroll(&self) -> f32 {
+        if self.scroll.y < 0.0 {
+            return self.scroll.y;
+        }
+        let view = self.content_height();
+        let mut below = self.page(self.at).map_or(0.0, extent) - self.scroll.y;
+        let mut at = self.at;
+        while below < view {
+            let Some(next) = self.step(at, true) else {
+                // 整本书不到一屏时，以开头为准。
+                let room = if self.step(self.at, false).is_none() {
+                    self.scroll.y
+                } else {
+                    f32::MAX
+                };
+                return (view - below).min(room);
+            };
+            below += self.span(at) - self.page(at).map_or(0.0, extent)
+                + self.page(next).map_or(0.0, extent);
+            at = next;
+        }
+        0.0
+    }
+
+    /// Scroll 时 `anchor` 跟着版心顶上那一行走：中线还在版心里的第一行。
+    fn follow_scroll(&mut self) {
+        let Some(page) = self.page(self.at) else {
+            return;
+        };
+        let y = self.scroll.y;
+        let top_line = page
+            .lines
+            .iter()
+            .filter(|line| line.start < line.end)
+            .find(|line| (line.top + line.bottom) / 2.0 >= y);
+        let next = self
+            .step(self.at, true)
+            .and_then(|next| Some((next.spine, self.page(next)?.start)));
+        self.anchor = match (top_line, next) {
+            (Some(line), _) => Locator {
+                spine_index: self.at.spine,
+                char_offset: line.start,
+            },
+            (None, Some((spine_index, char_offset))) => Locator {
+                spine_index,
+                char_offset,
+            },
+            (None, None) => Locator {
+                spine_index: self.at.spine,
+                char_offset: page.start,
+            },
+        };
+    }
+
+    /// 手指拖着正文走 `delta` 点（正数朝书的后面）。越过书的两头时照 UIScrollView 越拉越紧。
+    fn drag_scroll(&mut self, delta: f32) {
+        let over = self.overscroll().abs();
+        let height = self.page_height;
+        let tension = if over > 0.0 {
+            0.55 * ((height - over).max(0.0) / height).powi(2)
+        } else {
+            1.0
+        };
+        self.scroll.y += delta * tension;
+        self.wrap_scroll();
+        self.follow_scroll();
+    }
+
+    /// 推进一帧惯性滚动或回弹，返回是否还要继续出帧。手指按着时正文跟着手指，不在这里动。
+    fn advance_scroll(&mut self, now: Instant) -> bool {
+        let dt = now
+            .duration_since(self.scroll.last_frame)
+            .as_secs_f32()
+            .min(1.0 / 30.0);
+        self.scroll.last_frame = now;
+        if self.turn.drag.is_some() {
+            return true;
+        }
+        let over = self.overscroll();
+        if over != 0.0 {
+            let state = TURN_SPRING.step(
+                SpringState {
+                    position: over,
+                    velocity: self.scroll.velocity,
+                },
+                0.0,
+                dt,
+            );
+            if TURN_SPRING.is_settled(state, 0.0, 0.1) {
+                self.scroll.y -= over;
+                self.scroll.velocity = 0.0;
+            } else {
+                self.scroll.y += state.position - over;
+                self.scroll.velocity = state.velocity;
+            }
+        } else if self.scroll.velocity != 0.0 {
+            self.scroll.velocity *= DECELERATION.powf(dt * 1000.0);
+            self.scroll.y += self.scroll.velocity * dt;
+            if self.scroll.velocity.abs() < 5.0 {
+                self.scroll.velocity = 0.0;
+            }
+        } else {
+            self.save_progress();
+            return false;
+        }
+        self.wrap_scroll();
+        self.follow_scroll();
+        true
     }
 
     /// Line Guide 在一页上的样子：框住 `line`，其余正文按压暗档位朝底色褪去；`strength` 是开关过渡中的显现程度。
@@ -859,6 +1214,11 @@ impl Reader {
                     return;
                 }
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
+                // Scroll 的惯性滚动则和系统一样一按就停，这一下不算点按。
+                let stopped = self.scrolling && self.scroll.velocity.abs() > 50.0;
+                if self.scrolling {
+                    self.scroll.velocity = 0.0;
+                }
                 let hold = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(LONG_PRESS).await;
                     let _ = this.update(cx, |reader, cx| {
@@ -875,7 +1235,8 @@ impl Reader {
                     start_x: f32::from(event.start_position.x),
                     start_y: f32::from(event.start_position.y),
                     moved: false,
-                    samples: vec![(now, x)],
+                    stopped,
+                    samples: vec![(now, x, f32::from(event.position.y))],
                     _hold: hold,
                 });
             }
@@ -886,7 +1247,8 @@ impl Reader {
                     return;
                 }
                 let y = f32::from(event.position.y);
-                let drags_pages = self.drags_pages();
+                let scrolling = self.scrolling;
+                let drags_pages = self.drags_pages() && !scrolling;
                 let Some(drag) = self.turn.drag.as_mut() else {
                     return;
                 };
@@ -905,9 +1267,15 @@ impl Reader {
                         self.turn.settling = false;
                     }
                 }
-                drag.samples.push((now, x));
+                let last_y = drag.samples.last().map_or(y, |(_, _, y)| *y);
+                drag.samples.push((now, x, y));
                 drag.samples
-                    .retain(|(time, _)| now.duration_since(*time) < Duration::from_millis(100));
+                    .retain(|(time, _, _)| now.duration_since(*time) < Duration::from_millis(100));
+                if scrolling {
+                    self.drag_scroll(last_y - y);
+                    cx.notify();
+                    return;
+                }
                 if !drags_pages {
                     return;
                 }
@@ -932,10 +1300,21 @@ impl Reader {
                 if self.held.is_some() {
                     self.long_press(Press::Ended, event.position);
                 } else if !drag.moved {
-                    self.tap(drag.start_x, drag.start_y);
+                    if !drag.stopped {
+                        self.tap(drag.start_x, drag.start_y);
+                    }
+                } else if self.scrolling {
+                    // 松手时手指的速度原样交给惯性滚动（手指往上推，正文朝书的后面走）。
+                    self.scroll.velocity = match (drag.samples.first(), drag.samples.last()) {
+                        (Some((t0, _, y0)), Some((t1, _, y1))) if t1 > t0 => {
+                            (y0 - y1) / t1.duration_since(*t0).as_secs_f32()
+                        }
+                        _ => 0.0,
+                    };
+                    self.scroll.last_frame = now;
                 } else {
                     let velocity = match (drag.samples.first(), drag.samples.last()) {
-                        (Some((t0, x0)), Some((t1, x1))) if t1 > t0 => {
+                        (Some((t0, x0, _)), Some((t1, x1, _))) if t1 > t0 => {
                             (x1 - x0) / t1.duration_since(*t0).as_secs_f32()
                         }
                         _ => 0.0,
@@ -944,7 +1323,9 @@ impl Reader {
                     let offset = if self.drags_pages() {
                         self.turn.offset
                     } else {
-                        drag.samples.last().map_or(0.0, |(_, x)| x - drag.start_x)
+                        drag.samples
+                            .last()
+                            .map_or(0.0, |(_, x, _)| x - drag.start_x)
                     };
                     let width = self.page_width;
                     let forward = offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0);
@@ -969,6 +1350,7 @@ impl Reader {
                 self.turn.drag = None;
                 self.turn.settling = true;
                 self.turn.last_frame = now;
+                self.scroll.last_frame = now;
             }
         }
         cx.notify();
@@ -979,10 +1361,9 @@ impl Reader {
     pub(super) fn long_press(&mut self, press: Press, position: Point<Pixels>) {
         let y = f32::from(position.y);
         if press == Press::Began {
-            let on_band = self.guided_line().is_some_and(|line| {
-                let (top, bottom) = Self::guide_band(line);
-                (top..bottom).contains(&y)
-            });
+            let on_band = self
+                .guided_band()
+                .is_some_and(|(top, bottom)| (top..bottom).contains(&y));
             self.held = Some(if on_band { Held::Guide } else { Held::Text });
         }
         match self.held {
@@ -998,12 +1379,12 @@ impl Reader {
     /// 长按正文。文本选择接在这里：每种翻页方式下，长按、按住后的拖动和抬起都会带着窗口逻辑点来到这里。
     fn press_text(&mut self, _press: Press, _position: Point<Pixels>) {}
 
-    /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏。
+    /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏；Scroll 时点哪里都是显示或收起界面栏
+    /// （录屏没有演示 Scroll，照 Apple 图书滚动时不按页翻的做法）。
     /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；
     /// 点下面或右页边，下移一行；点在引导条上，显示或收起界面栏。界面栏不因此收起（录屏第 19.7–21.7 秒）。
     fn tap(&mut self, x: f32, y: f32) {
-        if let Some(line) = self.guided_line() {
-            let (top, bottom) = Self::guide_band(line);
+        if let Some((top, bottom)) = self.guided_band() {
             if x < MARGIN_X {
                 self.move_guide(false);
             } else if x > self.page_width - MARGIN_X {
@@ -1023,7 +1404,14 @@ impl Reader {
             return;
         }
         let third = self.page_width / 3.0;
-        if x < third {
+        if self.scrolling {
+            let next = if self.overlay == Overlay::None {
+                Overlay::Chrome
+            } else {
+                Overlay::None
+            };
+            self.set_overlay(next);
+        } else if x < third {
             self.turn(false, true);
         } else if x > 2.0 * third {
             self.turn(true, true);
@@ -1064,11 +1452,34 @@ impl Reader {
         true
     }
 
+    /// 屏幕上这一页的 spine 项和章内字符范围，书签照它加和删：翻页时是当前页；Scroll 时从版心顶上那一行
+    /// 到版心里同一章的最后一整行。
+    fn on_screen(&self) -> Option<(usize, Range<usize>)> {
+        if !self.scrolling {
+            let page = self.page(self.at)?;
+            return Some((self.at.spine, page.start..page.end.max(page.start + 1)));
+        }
+        let Locator {
+            spine_index: spine,
+            char_offset: start,
+        } = self.anchor;
+        let end = self
+            .scroll_pages()
+            .into_iter()
+            .filter(|(at, _)| at.spine == spine)
+            .filter_map(|(at, dy)| Some((dy, self.page(at)?)))
+            .flat_map(|(dy, page)| page.lines.iter().map(move |line| (dy, line)))
+            .filter(|(dy, line)| line.start < line.end && self.in_view(*dy, line))
+            .map(|(_, line)| line.end)
+            .max()
+            .unwrap_or(start);
+        Some((spine, start..end.max(start + 1)))
+    }
+
     fn toggle_bookmark(&mut self) {
-        let Some(page) = self.page(self.at) else {
+        let Some((spine, Range { start, end })) = self.on_screen() else {
             return;
         };
-        let (start, end, spine) = (page.start, page.end.max(page.start + 1), self.at.spine);
         let on_page = |bookmark: &Bookmark| {
             bookmark.locator.spine_index == spine
                 && (start..end).contains(&bookmark.locator.char_offset)
@@ -1104,24 +1515,24 @@ impl Reader {
     }
 
     fn is_bookmarked(&self) -> bool {
-        let Some(page) = self.page(self.at) else {
+        let Some((spine, range)) = self.on_screen() else {
             return false;
         };
-        let end = page.end.max(page.start + 1);
-        self.bookmarks.iter().any(|b| {
-            b.locator.spine_index == self.at.spine
-                && (page.start..end).contains(&b.locator.char_offset)
+        self.bookmarks.iter().any(|bookmark| {
+            bookmark.locator.spine_index == spine && range.contains(&bookmark.locator.char_offset)
         })
     }
 
-    /// 一页从底到顶要画的东西，`folio` 是页眉、页码的不透明度。插图要等 GPUI 解码好，没好的这一帧先不画，
-    /// 好了 GPUI 会再要一帧。
+    /// 一页从底到顶要画的东西，`folio` 是页眉、页码的不透明度，`text` 是要画的字的章内偏移范围（Scroll 时只画露出来的几行）。
+    /// 插图要等 GPUI 解码好，没好的这一帧先不画，好了 GPUI 会再要一帧。
+    #[expect(clippy::too_many_arguments)]
     fn page_paint(
         &self,
         at: Position,
         folio: f32,
         band: Option<Band>,
         mark: Option<Range<usize>>,
+        text: Range<usize>,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<Paint> {
@@ -1164,113 +1575,22 @@ impl Reader {
                 });
             }
         }
-        let glyphs = |paint: &mut Vec<Paint>, lines: &Range<usize>| {
-            for run in &page.runs {
-                let glyphs: Vec<(u32, f32, f32)> = run
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| lines.contains(&glyph.offset))
-                    .map(|glyph| (glyph.id, glyph.x, glyph.y))
-                    .collect();
-                if glyphs.is_empty() {
-                    continue;
-                }
-                let color = match run.ink {
-                    Ink::Text => theme.text(),
-                    Ink::Grey(level) => theme.grey(level),
-                    Ink::Muted => theme.muted(),
-                };
-                paint.push(Paint::Glyphs {
-                    font: run.font,
-                    size: run.size,
-                    color,
-                    glyphs,
-                });
-            }
-        };
-        glyphs(&mut paint, &(0..usize::MAX));
+        paint.extend(self.glyph_paint(page, &text, 0.0));
         if let Some(band) = band {
-            let width = self.page_width;
-            // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
-            for (from, to) in [
-                (CONTENT_TOP - 8.0, band.top),
-                (band.bottom, self.page_height - CONTENT_BOTTOM + 8.0),
-            ] {
-                paint.push(Paint::Quad {
-                    rect: Rect {
-                        x: 0.0,
-                        y: from,
-                        width,
-                        height: to - from,
-                    },
-                    radius: 0.0,
-                    fill: Fill::Solid(band.veil),
-                    border: None,
-                });
-            }
-            // 引导条照录屏第 18 秒的亮度剖面：x 4–436 的胶囊，四周一圈软投影（下方最深、延到 9pt），
-            // 条内顶上 9pt 渐暗，约 1pt 的亮边，条里是不透明的页面底色。GPUI 的投影不挖空元素本身，
-            // 所以先铺底色再把这一行的字重画一遍。
-            let rect = Rect {
-                x: 4.0,
-                y: band.top,
-                width: width - 8.0,
-                height: band.bottom - band.top,
-            };
-            let radius = rect.height / 2.0;
-            let black = |alpha: f32| Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: alpha * band.strength,
-            };
-            paint.push(Paint::Shadow {
-                rect,
-                radius,
-                color: black(0.065),
-                offset_y: 3.0,
-                blur: 5.0,
-            });
-            paint.push(Paint::Quad {
-                rect,
-                radius,
-                fill: Fill::Solid(theme.background()),
-                border: None,
-            });
-            glyphs(&mut paint, &band.line);
-            paint.push(Paint::Quad {
-                rect,
-                radius,
-                fill: Fill::Down {
-                    from: black(0.035),
-                    to: black(0.0),
-                    until: 0.28,
-                },
-                border: None,
-            });
-            paint.push(Paint::Quad {
-                rect,
-                radius,
-                fill: Fill::Solid(Rgba {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }),
-                border: Some(Rgba {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.6 * band.strength,
-                }),
-            });
+            let veil = CONTENT_TOP - 8.0..self.page_height - CONTENT_BOTTOM + 8.0;
+            paint.extend(self.band_paint(page, &band, 0.0, veil));
         }
         if folio > 0.0 {
             let muted = Rgba {
                 a: folio,
                 ..theme.muted()
             };
-            let number = self.page_number(at).map(|number| number.to_string());
+            let number = self
+                .page_number(Locator {
+                    spine_index: at.spine,
+                    char_offset: page.start,
+                })
+                .map(|number| number.to_string());
             for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
                 let Some(text) = text else {
                     continue;
@@ -1285,6 +1605,206 @@ impl Reader {
             }
         }
         paint
+    }
+
+    /// `page` 上章内偏移落在 `offsets` 里的字，下移 `dy`。
+    fn glyph_paint(&self, page: &Page, offsets: &Range<usize>, dy: f32) -> Vec<Paint> {
+        let theme = self.theme();
+        page.runs
+            .iter()
+            .filter_map(|run| {
+                let glyphs: Vec<(u32, f32, f32)> = run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| offsets.contains(&glyph.offset))
+                    .map(|glyph| (glyph.id, glyph.x, glyph.y + dy))
+                    .collect();
+                if glyphs.is_empty() {
+                    return None;
+                }
+                let color = match run.ink {
+                    Ink::Text => theme.text(),
+                    Ink::Grey(level) => theme.grey(level),
+                    Ink::Muted => theme.muted(),
+                };
+                Some(Paint::Glyphs {
+                    font: run.font,
+                    size: run.size,
+                    color,
+                    glyphs,
+                })
+            })
+            .collect()
+    }
+
+    /// 引导条和压暗：`band` 在 `page` 上，这一页下移 `dy` 画；`veil` 是要压暗的纵向范围，引导条那一行除外。
+    fn band_paint(&self, page: &Page, band: &Band, dy: f32, veil: Range<f32>) -> Vec<Paint> {
+        let width = self.page_width;
+        let (top, bottom) = (band.top + dy, band.bottom + dy);
+        let mut paint = Vec::new();
+        // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
+        for (from, to) in [(veil.start, top), (bottom, veil.end)] {
+            paint.push(Paint::Quad {
+                rect: Rect {
+                    x: 0.0,
+                    y: from,
+                    width,
+                    height: to - from,
+                },
+                radius: 0.0,
+                fill: Fill::Solid(band.veil),
+                border: None,
+            });
+        }
+        // 引导条照录屏第 18 秒的亮度剖面：x 4–436 的胶囊，四周一圈软投影（下方最深、延到 9pt），
+        // 条内顶上 9pt 渐暗，约 1pt 的亮边，条里是不透明的页面底色。GPUI 的投影不挖空元素本身，
+        // 所以先铺底色再把这一行的字重画一遍。
+        let rect = Rect {
+            x: 4.0,
+            y: top,
+            width: width - 8.0,
+            height: bottom - top,
+        };
+        let radius = rect.height / 2.0;
+        let black = |alpha: f32| Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: alpha * band.strength,
+        };
+        paint.push(Paint::Shadow {
+            rect,
+            radius,
+            color: black(0.065),
+            offset_y: 3.0,
+            blur: 5.0,
+        });
+        paint.push(Paint::Quad {
+            rect,
+            radius,
+            fill: Fill::Solid(self.theme().background()),
+            border: None,
+        });
+        paint.extend(self.glyph_paint(page, &band.line, dy));
+        paint.push(Paint::Quad {
+            rect,
+            radius,
+            fill: Fill::Down {
+                from: black(0.035),
+                to: black(0.0),
+                until: 0.28,
+            },
+            border: None,
+        });
+        paint.push(Paint::Quad {
+            rect,
+            radius,
+            fill: Fill::Solid(Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }),
+            border: Some(Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.6 * band.strength,
+            }),
+        });
+        paint
+    }
+
+    /// Scroll 时的正文：露出来的各页叠在版心里，上下两头朝底色淡出；页眉、页码钉在原处，页码是估算的。
+    /// `strength`、`guide` 是 Line Guide 的显现程度和引导位置，和翻页时一样。
+    fn scroll_view(
+        &self,
+        folio: f32,
+        strength: f32,
+        guide: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement + use<> {
+        let (width, height) = (self.page_width, self.page_height);
+        let top = CONTENT_TOP - SCROLL_FADE;
+        let bottom = height - CONTENT_BOTTOM + SCROLL_FADE;
+        let scale = window.scale_factor();
+        let background = self.theme().background();
+        let mut layers = Vec::new();
+        for (at, y) in self.scroll_pages() {
+            let Some(page) = self.page(at) else {
+                continue;
+            };
+            // 每一页的原点对齐设备像素：GPUI 把每个字形各自对齐，原点不对齐时各行会互相错动。
+            let y = (y * scale).round() / scale;
+            let shown = page
+                .lines
+                .iter()
+                .filter(|line| y + line.bottom > top && y + line.top < bottom);
+            let text = shown.clone().map(|line| line.start).min().unwrap_or(0)
+                ..shown.map(|line| line.end).max().unwrap_or(0);
+            let mark = self
+                .mark
+                .as_ref()
+                .filter(|(spine, _)| *spine == at.spine)
+                .map(|(_, range)| range.clone());
+            let paint = self.page_paint(at, 0.0, None, mark, text, window, cx);
+            layers.push(page_view(0.0, y - top, width, extent(page), paint));
+        }
+        if strength > 0.0
+            && let Some((dy, page, line)) = self.guided_at(guide)
+        {
+            let dy = (dy * scale).round() / scale - top;
+            let paint = self.band_paint(page, &self.band(line, strength), dy, 0.0..bottom - top);
+            layers.push(page_view(0.0, 0.0, width, height, paint));
+        }
+        let clear = Rgba {
+            a: 0.0,
+            ..background
+        };
+        let edge = |angle: f32| {
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .h(px(SCROLL_FADE))
+                .bg(gpui::linear_gradient(
+                    angle,
+                    gpui::linear_color_stop(background, 0.0),
+                    gpui::linear_color_stop(clear, 1.0),
+                ))
+        };
+        let mut folio_paint = Vec::new();
+        if folio > 0.0 {
+            let muted = Rgba {
+                a: folio,
+                ..self.theme().muted()
+            };
+            let number = self
+                .page_number(self.reading_at())
+                .map(|number| number.to_string());
+            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
+                if let Some(text) = text {
+                    folio_paint.extend(centered_glyphs(&text, center_y, width, muted, window));
+                }
+            }
+        }
+        div()
+            .absolute()
+            .size_full()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(top))
+                    .w_full()
+                    .h(px(bottom - top))
+                    .overflow_hidden()
+                    .children(layers)
+                    .child(edge(180.0).top_0())
+                    .child(edge(0.0).bottom_0()),
+            )
+            .child(page_view(0.0, 0.0, width, height, folio_paint))
     }
 
     /// 全屏的翻页手势层，接管每一次触摸：GPUI 不再把它识别成滚动或点按，点按由 `tap` 自己判断。
@@ -1346,6 +1866,7 @@ impl Render for Reader {
         }
 
         let turning = self.advance_turn(now);
+        let turning = (self.scrolling && self.advance_scroll(now)) || turning;
         let faded = self
             .turn
             .faded_from
@@ -1431,11 +1952,14 @@ impl Render for Reader {
                 .into_iter()
                 .flat_map(|page| page.lines.iter().filter(|line| line.start < line.end))
         };
-        let mut pages = vec![(
-            self.at,
-            offset,
-            band(self.page(self.at).and_then(|page| guided_line(page, guide))),
-        )];
+        let mut pages = Vec::new();
+        if !self.scrolling {
+            pages.push((
+                self.at,
+                offset,
+                band(self.page(self.at).and_then(|page| guided_line(page, guide))),
+            ));
+        }
         if offset > 0.0
             && let Some(previous) = self.step(self.at, false)
         {
@@ -1448,7 +1972,7 @@ impl Render for Reader {
         }
         // Fast Fade：淡出的那一页垫在下面，新的一页连同底色按进度盖上来。
         let mut fading_in = None;
-        if let Some((from, from_guide, started)) = faded {
+        if let Some((from, from_guide, started)) = faded.filter(|_| !self.scrolling) {
             let progress = now.duration_since(started).as_secs_f32() / FAST_FADE.as_secs_f32();
             fading_in = Some((pages.remove(0), progress));
             pages = vec![(
@@ -1467,6 +1991,9 @@ impl Render for Reader {
                 .filter(|(spine, _)| *spine == at.spine)
                 .map(|(_, range)| range.clone())
         };
+        let scroll_view = self
+            .scrolling
+            .then(|| self.scroll_view(folio, strength, guide, window, cx));
 
         div()
             .size_full()
@@ -1475,18 +2002,27 @@ impl Render for Reader {
             .bg(theme.background())
             .child(div().absolute().size_full().opacity(text_opacity).children(
                 pages.into_iter().map(|(at, dx, band)| {
-                    let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
-                    page_view(dx, width, height, paint)
+                    let paint =
+                        self.page_paint(at, folio, band, mark_on(at), 0..usize::MAX, window, cx);
+                    page_view(dx, 0.0, width, height, paint)
                 }),
             ))
             .children(fading_in.map(|((at, dx, band), progress)| {
-                let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
+                let paint =
+                    self.page_paint(at, folio, band, mark_on(at), 0..usize::MAX, window, cx);
                 div()
                     .absolute()
                     .size_full()
                     .bg(theme.background())
                     .opacity(progress)
-                    .child(page_view(dx, width, height, paint))
+                    .child(page_view(dx, 0.0, width, height, paint))
+            }))
+            .children(scroll_view.map(|view| {
+                div()
+                    .absolute()
+                    .size_full()
+                    .opacity(text_opacity)
+                    .child(view)
             }))
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
@@ -1524,14 +2060,14 @@ fn centered_line(center_y: f32, size: f32) -> gpui::Div {
         .text_size(px(size))
 }
 
-/// 一页叠在 `dx` 处，照 `paint` 从底到顶画出来。
-fn page_view(dx: f32, width: f32, height: f32, paint: Vec<Paint>) -> impl IntoElement {
+/// 一页叠在 (`dx`, `dy`) 处，照 `paint` 从底到顶画出来。
+fn page_view(dx: f32, dy: f32, width: f32, height: f32, paint: Vec<Paint>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| paint_page(&paint, bounds.origin, window),
     )
     .absolute()
-    .top_0()
+    .top(px(dy))
     .left(px(dx))
     .w(px(width))
     .h(px(height))
@@ -1713,6 +2249,24 @@ pub(crate) fn unix_now() -> i64 {
         .map_or(0, |since| since.as_secs() as i64)
 }
 
+/// 一页上的东西排到多低：Scroll 时就是这一页的高度。
+fn extent(page: &Page) -> f32 {
+    let text = page.lines.last().map_or(0.0, |line| line.bottom);
+    page.images
+        .iter()
+        .map(|image| image.rect.y + image.rect.height)
+        .fold(text, f32::max)
+}
+
+/// 含 `offset` 的那一行的顶边，在它前面没有行时是 0。
+fn line_top(page: &Page, offset: usize) -> f32 {
+    page.lines
+        .iter()
+        .take_while(|line| line.start <= offset)
+        .last()
+        .map_or(0.0, |line| line.top)
+}
+
 fn page_for(pages: &[Page], offset: usize) -> usize {
     pages
         .partition_point(|page| page.start <= offset)
@@ -1737,11 +2291,12 @@ fn guided_line(page: &Page, offset: usize) -> Option<&PageLine> {
         .or(first)
 }
 
-/// 在后台线程读出一章、排版。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。
+/// 在后台线程读出一章、排版。`folio_spec` 是数页码用的翻页排法，和 `spec` 一样时为 None。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。
 fn lay_out(
     epub: &Mutex<Epub>,
     spine: usize,
     spec: &PageSpec,
+    folio_spec: Option<&PageSpec>,
     fonts: &[Font; 2],
     text_system: &Arc<TextSystem>,
     known_images: &HashSet<String>,
@@ -1804,5 +2359,14 @@ fn lay_out(
         }
     };
     let pages = layout_chapter(&blocks, spec, &mut shape);
-    Ok(ChapterLayout { pages, images })
+    let starts = |pages: &[Page]| pages.iter().map(|page| page.start).collect();
+    let folios = match folio_spec {
+        Some(folio_spec) => starts(&layout_chapter(&blocks, folio_spec, &mut shape)),
+        None => starts(&pages),
+    };
+    Ok(ChapterLayout {
+        pages,
+        images,
+        folios,
+    })
 }

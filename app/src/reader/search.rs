@@ -71,7 +71,6 @@ impl Reader {
     pub(super) fn native_search(&self) -> crate::native::Search {
         use lectio_core::flow::Locator;
 
-        use super::{Position, page_for};
         let results = self
             .search
             .found
@@ -82,11 +81,9 @@ impl Reader {
                     .iter()
                     .rfind(|(_, spine)| *spine <= found.spine)
                     .map_or_else(|| self.title.clone(), |(title, _)| title.clone()),
-                page: self.pages(found.spine).and_then(|pages| {
-                    self.page_number(Position {
-                        spine: found.spine,
-                        page: page_for(pages, found.start),
-                    })
+                page: self.page_number(Locator {
+                    spine_index: found.spine,
+                    char_offset: found.start,
                 }),
                 sentence: found.sentence.clone(),
                 hit: found.hit.clone(),

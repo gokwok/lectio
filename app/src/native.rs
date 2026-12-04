@@ -36,12 +36,12 @@ use objc2_ui_kit::{
     UIGlassEffect, UIGlassEffectStyle, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
     UIImage, UIImageOrientation, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIImageSymbolWeight, UIImageView, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILabel,
-    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIMutableTraits, UIPageViewController,
-    UIPageViewControllerDataSource, UIPageViewControllerDelegate,
-    UIPageViewControllerNavigationDirection, UIPageViewControllerNavigationOrientation,
-    UIPageViewControllerTransitionStyle, UIPanGestureRecognizer, UIPresentationController,
-    UIScreen, UIScreenBrightnessDidChangeNotification, UIScrollViewContentInsetAdjustmentBehavior,
+    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementSize, UIMenuElementState,
+    UIMenuOptions, UIMutableTraits, UIPageViewController, UIPageViewControllerDataSource,
+    UIPageViewControllerDelegate, UIPageViewControllerNavigationDirection,
+    UIPageViewControllerNavigationOrientation, UIPageViewControllerTransitionStyle,
+    UIPanGestureRecognizer, UIPresentationController, UIScreen,
+    UIScreenBrightnessDidChangeNotification, UIScrollViewContentInsetAdjustmentBehavior,
     UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISegmentedControl,
     UISheetPresentationControllerDetent, UISlider, UITableView, UITableViewCell,
     UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
@@ -2610,7 +2610,7 @@ fn tile_configuration(
     configuration
 }
 
-/// 翻页方式菜单，照录屏第 77.5 秒：Slide、Curl、Fast Fade、Scroll 从上到下，当前那项打勾。还没做的方式灰着。
+/// 翻页方式菜单，照录屏第 77.5 秒：Slide、Curl、Fast Fade、Scroll 从上到下，当前那项打勾。
 fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
     let items: Vec<Retained<UIMenuElement>> = [
         (PageTurn::Slide, "Slide"),
@@ -2632,9 +2632,6 @@ fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
         };
         if turn == current {
             item.setState(UIMenuElementState::On);
-        }
-        if turn == PageTurn::Scroll {
-            item.setAttributes(UIMenuElementAttributes::Disabled);
         }
         Retained::into_super(item)
     })
