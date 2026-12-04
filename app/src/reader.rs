@@ -157,6 +157,11 @@ struct ChapterLayout {
     images: Vec<(String, Arc<Image>)>,
 }
 
+/// 点了界面栏上的 ✕：外壳收起阅读器，回到书库。
+pub struct CloseBook;
+
+impl gpui::EventEmitter<CloseBook> for Reader {}
+
 pub struct Reader {
     library: Library,
     book_id: String,
@@ -506,7 +511,15 @@ impl Reader {
         if self.anchor == self.saved {
             return;
         }
-        match self.library.save_progress(&self.book_id, self.anchor) {
+        // 书库里显示的百分比；全书还没排完时算不出来，留着上次的。
+        let progress = self
+            .page_number(self.at)
+            .zip(self.total_pages())
+            .map(|(page, total)| page as f64 / total as f64);
+        match self
+            .library
+            .save_progress(&self.book_id, self.anchor, progress)
+        {
             Ok(()) => self.saved = self.anchor,
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
         }
@@ -1643,7 +1656,7 @@ fn round_half_toward_zero(value: f32) -> f32 {
     (value.abs() - 0.5).ceil().copysign(value)
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64)

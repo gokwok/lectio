@@ -1,11 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{
-    App, AppContext as _, Context, PlatformTextSystem, SharedString, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
-};
+use gpui::{App, AppContext as _, PlatformTextSystem, WindowBounds, WindowOptions, px, size};
 
+#[cfg(target_os = "ios")]
+mod collections;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
@@ -14,28 +13,19 @@ mod native;
 // 只有它们才调用的方法在 Mac 上没人用。真正的死代码检查看 iOS 目标的 clippy。
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod reader;
+#[cfg(target_os = "ios")]
+mod shelf;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod shell;
+#[cfg(target_os = "ios")]
+mod tabs;
 mod theme;
 
-use reader::Reader;
-
-/// 书打不开时显示的说明。
-struct Message(SharedString);
-
-impl Render for Message {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(rgb(0xFFFFFF))
-            .pt(window.insets().safe_area.top + px(24.))
-            .px(px(24.))
-            .text_color(rgb(0x8A8174))
-            .child(self.0.clone())
-    }
-}
+use shell::Shell;
 
 fn open_main_window(
-    book: Option<PathBuf>,
-    library: &Path,
+    library: PathBuf,
+    imports: Vec<PathBuf>,
     text_system: Arc<dyn PlatformTextSystem>,
     probe_log: Option<PathBuf>,
     cx: &mut App,
@@ -46,51 +36,48 @@ fn open_main_window(
         window_bounds: Some(bounds),
         ..WindowOptions::default()
     };
-    // 还没有书架和导入，书由环境变量指定；模拟器里用 SIMCTL_CHILD_LECTIO_BOOK 传入（见 app/ios/run-simulator.sh）。
-    let reader = match book {
-        Some(path) => Reader::open(&path, library, text_system, cx),
-        None => Err(anyhow::anyhow!("没有指定要打开的书（LECTIO_BOOK）")),
-    };
-    let opened = match reader {
-        Ok(reader) => cx
-            .open_window(options, |_, cx| {
-                cx.new(|cx| {
-                    #[cfg(target_os = "ios")]
-                    {
-                        native::listen(cx);
-                        if let Some(log) = probe_log {
-                            Reader::start_probe(log, cx);
-                        }
-                    }
-                    #[cfg(not(target_os = "ios"))]
-                    let _ = (probe_log, cx);
-                    reader
-                })
-            })
-            .map(drop),
-        Err(error) => cx
-            .open_window(options, |_, cx| {
-                cx.new(|_| Message(format!("{error:#}").into()))
-            })
-            .map(drop),
-    };
-    opened.expect("无法打开主窗口");
+    cx.open_window(options, |_, cx| {
+        cx.new(|cx| {
+            #[cfg(target_os = "ios")]
+            tabs::listen(cx);
+            Shell::new(library, imports, text_system, probe_log, cx)
+                .unwrap_or_else(|error| panic!("书库打不开：{error:#}"))
+        })
+    })
+    .expect("无法打开主窗口");
     cx.activate(true);
+}
+
+/// "用 Lectio 打开"的书被系统拷进 Documents/Inbox（Info.plist 里 LSSupportsOpeningDocumentsInPlace 为假）。
+/// 启动时把上次没来得及导入的也一并导入，导入后 Shell 删掉它们。
+fn inbox(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join("Documents/Inbox")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect()
 }
 
 fn main() {
     // 真机上拿不到 Mac 的路径，也不能每次从主屏幕启动都带环境变量，所以 run-device.sh 把书拷进包里，叫 book.epub。
+    // 它和 LECTIO_BOOK 都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
     let bundled_book = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("book.epub")))
         .filter(|path| path.exists());
     let book = std::env::var_os("LECTIO_BOOK")
-        .map(PathBuf::from)
-        .or(bundled_book);
-    // 书库放在 Library/Application Support：iOS 上 HOME 就是 App 的容器，这里不会出现在“文件”App 里被误删；
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    // 书库放在 Library/Application Support：iOS 上 HOME 就是 App 的容器，这里不会出现在"文件"App 里被误删；
     // 在 Mac 上调试时落在用户自己的 ~/Library/Application Support。
     let home = PathBuf::from(std::env::var_os("HOME").expect("没有 HOME 环境变量"));
     let library = home.join("Library/Application Support/Lectio/library.sqlite");
+    let imports = bundled_book
+        .into_iter()
+        .chain(book)
+        .chain(inbox(&home))
+        .collect();
     // run-device.sh --probe 带着 LECTIO_PROBE=1 启动：自己翻页，把帧间隔和字体写进 Documents/probe.log。
     let probe_log = std::env::var_os("LECTIO_PROBE")
         .filter(|value| value == "1")
@@ -98,10 +85,21 @@ fn main() {
     // 平台交给 GPUI 之前先拿出它的文字系统：卷页的整页图要和 GPUI 用同一份字体、同一样的字形蒙版。
     let platform = gpui_platform::current_platform(false);
     let text_system = platform.text_system();
-    gpui::Application::with_platform(platform).run(move |cx| {
+    let application = gpui::Application::with_platform(platform);
+    // App 开着时"用 Lectio 打开"一本书：系统交来的是 file:// 地址，百分号转义过。
+    #[cfg(target_os = "ios")]
+    application.on_open_urls(|urls| {
+        let paths = urls
+            .iter()
+            .filter_map(|url| url.strip_prefix("file://"))
+            .map(|path| PathBuf::from(lectio_core::epub::percent_decode(path)))
+            .collect();
+        tabs::emit(shell::ShellEvent::Import(paths));
+    });
+    application.run(move |cx| {
         #[cfg(target_os = "ios")]
         gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
-        open_main_window(book, &library, text_system, probe_log, cx);
+        open_main_window(library, imports, text_system, probe_log, cx);
         #[cfg(target_os = "ios")]
         ios::install();
     });

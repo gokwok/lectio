@@ -1,0 +1,1229 @@
+//! Library 标签页：书的封面网格或列表、右上的"…"菜单、每本书的"…"菜单。数据由 Shell 整理成 `Shelf` 交来，
+//! 操作作为 `ShellEvent` 交回。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+use block2::RcBlock;
+use lectio_core::library::{Book, Collection, CollectionKind, LibraryView, Sort};
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSIndexPath, NSInteger, NSString, NSURL};
+use objc2_ui_kit::{
+    NSIndexPathUIKitAdditions, NSTextAlignment, UIAction, UIActivityViewController, UIAlertAction,
+    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIBarButtonItem,
+    UIBarButtonItemStyle, UIBarButtonSystemItem, UIButton, UIButtonConfiguration, UICollectionView,
+    UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
+    UICollectionViewFlowLayout, UIColor, UIContentUnavailableConfiguration,
+    UIContentUnavailableView, UIEdgeInsets, UIFontWeightRegular, UIFontWeightSemibold,
+    UIGestureRecognizerState, UIImage, UIImageView, UILongPressGestureRecognizer, UIMenu,
+    UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions,
+    UIScrollViewDelegate, UIView, UIViewAutoresizing, UIViewContentMode, UIViewController,
+};
+
+use crate::native::{action, label, symbol};
+use crate::shell::{Shelf, ShellEvent};
+use crate::tabs::{emit, pick_books, show_collections, top_controller};
+
+// 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
+// 右列 x 232–408，封面框高是宽的 1.5 倍，封面保持原比例、底对齐；封面下面一行（中心约在封面底下 20pt）
+// 左边灰色进度或蓝色 NEW，右边"…"；上下两行封面的顶边相隔 350。
+const INSET_X: CGFloat = 32.0;
+const COLUMN_GAP: CGFloat = 25.0;
+const COVER_RATIO: CGFloat = 1.5;
+const CAPTION: CGFloat = 40.0;
+const ROW_GAP: CGFloat = 48.0;
+const GRID_TOP: CGFloat = 34.0;
+const COVER_RADIUS: CGFloat = 3.0;
+// 列表量自新录屏 31.0 秒（`f031000.png`、`crops/list_rows.png`）：行距 106；缩略图 x 32–83、高约 78，
+// 顶边比网格的封面高 22；书名、作者、进度的中心在行顶下 22、37、57，左缘 x 96；"…"中心 x 400、
+// 和进度同高；分隔线在行顶下 89，x 32–408。
+const ROW: CGFloat = 106.0;
+const THUMB: CGSize = CGSize {
+    width: 51.0,
+    height: 78.0,
+};
+const LIST_TOP: CGFloat = 12.0;
+const TEXT_X: CGFloat = 64.0;
+const SEPARATOR_Y: CGFloat = 89.0;
+
+/// 书库或一个分类的书目页。`collection` 为 None 时是书库本身。
+pub struct LibraryList {
+    pub controller: Retained<UIViewController>,
+    grid: Retained<UICollectionView>,
+    source: Retained<BookSource>,
+    empty: Retained<UIContentUnavailableView>,
+    _reorder: Retained<UILongPressGestureRecognizer>,
+}
+
+pub struct SourceState {
+    shelf: RefCell<Option<Rc<Shelf>>>,
+    collection: Option<i64>,
+    grid: RefCell<Weak<UICollectionView>>,
+    /// 多选态下选中的书，按点选的先后；不在多选态时是 None。多选只是界面上的临时状态，不交给 Shell。
+    selection: RefCell<Option<Vec<String>>>,
+    chrome: Chrome,
+}
+
+/// 页面右上的钮和多选时的底部工具栏。
+struct Chrome {
+    controller: Retained<UIViewController>,
+    more: Retained<UIBarButtonItem>,
+    /// 打开 Collections 面板的 ≡ 钮，只在书库本身有（K2）。
+    collections: Option<Retained<UIBarButtonItem>>,
+    select_all: Retained<UIBarButtonItem>,
+    done: Retained<UIBarButtonItem>,
+    remove: Retained<UIBarButtonItem>,
+    add_to: Retained<UIButton>,
+    add_to_item: Retained<UIBarButtonItem>,
+    share: Retained<UIBarButtonItem>,
+}
+
+impl LibraryList {
+    pub fn new(collection: Option<i64>, mtm: MainThreadMarker) -> LibraryList {
+        let controller = UIViewController::new(mtm);
+        let bar_item = |image: &str| {
+            UIBarButtonItem::initWithImage_menu(
+                UIBarButtonItem::alloc(mtm),
+                symbol(image, 0.0).as_deref(),
+                None,
+            )
+        };
+        // 多选态的右上角（新录屏 `crops/select_header.png`）：玻璃胶囊 Select All 和深色实心 ✓ 圆钮。
+        let select_all = UIBarButtonItem::initWithTitle_menu(
+            UIBarButtonItem::alloc(mtm),
+            Some(&NSString::from_str("Select All")),
+            None,
+        );
+        let done = UIBarButtonItem::initWithBarButtonSystemItem_menu(
+            UIBarButtonItem::alloc(mtm),
+            UIBarButtonSystemItem::Done,
+            None,
+        );
+        done.setStyle(UIBarButtonItemStyle::Prominent);
+        done.setTintColor(Some(&UIColor::labelColor()));
+        // 多选工具栏（新录屏 `crops/select_toolbar.png`）：左删除圆钮，中间带图标的"Add to…"胶囊，右分享圆钮。
+        let add_to_configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        add_to_configuration.setImage(symbol("text.badge.plus", 0.0).as_deref());
+        add_to_configuration.setTitle(Some(&NSString::from_str("Add to…")));
+        add_to_configuration.setImagePadding(10.0);
+        add_to_configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        let add_to = UIButton::buttonWithConfiguration_primaryAction(&add_to_configuration, None);
+        add_to.setShowsMenuAsPrimaryAction(true);
+        let add_to_item = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &add_to);
+        let collections = collection.is_none().then(|| {
+            let item = bar_item("text.alignleft");
+            item.setPrimaryAction(Some(&action(show_collections, mtm)));
+            item
+        });
+        let chrome = Chrome {
+            controller: controller.clone(),
+            more: bar_item("ellipsis"),
+            collections,
+            select_all,
+            done,
+            remove: bar_item("trash"),
+            add_to,
+            add_to_item,
+            share: bar_item("square.and.arrow.up"),
+        };
+        let source = BookSource::alloc(mtm).set_ivars(SourceState {
+            shelf: RefCell::new(None),
+            collection,
+            grid: RefCell::new(Weak::default()),
+            selection: RefCell::new(None),
+            chrome,
+        });
+        let source: Retained<BookSource> = unsafe { msg_send![super(source), init] };
+        let chrome = &source.ivars().chrome;
+        let on_source = |f: fn(&BookSource)| {
+            let weak = Weak::from_retained(&source);
+            action(
+                move || {
+                    if let Some(source) = weak.load() {
+                        f(&source);
+                    }
+                },
+                mtm,
+            )
+        };
+        chrome
+            .select_all
+            .setPrimaryAction(Some(&on_source(BookSource::select_all)));
+        chrome
+            .done
+            .setPrimaryAction(Some(&on_source(|source| source.set_selecting(false))));
+        chrome
+            .remove
+            .setPrimaryAction(Some(&on_source(BookSource::remove_selected)));
+        chrome
+            .share
+            .setPrimaryAction(Some(&on_source(BookSource::share_selected)));
+        let flexible = || UIBarButtonItem::flexibleSpaceItem(mtm);
+        controller.setToolbarItems_animated(
+            Some(&NSArray::from_retained_slice(&[
+                chrome.remove.clone(),
+                flexible(),
+                chrome.add_to_item.clone(),
+                flexible(),
+                chrome.share.clone(),
+            ])),
+            false,
+        );
+        source.set_selecting(false);
+
+        let layout = UICollectionViewFlowLayout::new(mtm);
+        let grid = UICollectionView::initWithFrame_collectionViewLayout(
+            UICollectionView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(440.0, 956.0)),
+            &layout,
+        );
+        *source.ivars().grid.borrow_mut() = Weak::from_retained(&grid);
+        grid.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+        // SAFETY: 数据源和代理由 LibraryList 持有，活得比列表长。
+        unsafe {
+            grid.setDataSource(Some(ProtocolObject::from_ref(&*source)));
+            grid.setDelegate(Some(ProtocolObject::from_ref(&*source)));
+            grid.registerClass_forCellWithReuseIdentifier(
+                Some(UICollectionViewCell::class()),
+                &NSString::from_str(CELL),
+            );
+        }
+        // 手动排序时长按一本书拖动换位置（推断项 I40）。
+        let reorder = unsafe {
+            UILongPressGestureRecognizer::initWithTarget_action(
+                UILongPressGestureRecognizer::alloc(mtm),
+                Some(&source),
+                Some(sel!(reorder:)),
+            )
+        };
+        grid.addGestureRecognizer(&reorder);
+        controller.setView(Some(&grid));
+
+        let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
+        configuration.setImage(symbol("books.vertical", 0.0).as_deref());
+        configuration.setText(Some(&NSString::from_str("No Books")));
+        if collection.is_some() {
+            configuration.setSecondaryText(Some(&NSString::from_str(
+                "Books you add to this collection appear here.",
+            )));
+        } else {
+            configuration.setSecondaryText(Some(&NSString::from_str(
+                "EPUB books you import or open in Lectio appear here.",
+            )));
+            let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
+            button.setTitle(Some(&NSString::from_str("Import Books")));
+            configuration.setButton(&button);
+            configuration
+                .buttonProperties()
+                .setPrimaryAction(Some(&action(pick_books, mtm)));
+        }
+        let empty = UIContentUnavailableView::initWithConfiguration(
+            UIContentUnavailableView::alloc(mtm),
+            &configuration,
+        );
+        empty.setFrame(grid.bounds());
+        empty.setAutoresizingMask(
+            UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+        );
+        empty.setHidden(true);
+        grid.setBackgroundView(Some(&empty));
+        LibraryList {
+            controller,
+            grid,
+            source,
+            empty,
+            _reorder: reorder,
+        }
+    }
+
+    pub fn collections_button(&self) -> Option<Retained<UIBarButtonItem>> {
+        self.source.ivars().chrome.collections.clone()
+    }
+
+    /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
+    /// 多选态下已经不在这一页的书从选中里去掉。
+    pub fn show(&self, shelf: Rc<Shelf>) {
+        let mtm = self.controller.mtm();
+        let weak = Weak::from_retained(&self.source);
+        let select = move || {
+            if let Some(source) = weak.load() {
+                source.set_selecting(true);
+            }
+        };
+        self.source
+            .ivars()
+            .chrome
+            .more
+            .setMenu(Some(&library_menu(&shelf, select, mtm)));
+        self.lay_out(shelf.view);
+        *self.source.ivars().shelf.borrow_mut() = Some(shelf);
+        let ids = self
+            .source
+            .with_books(|books| books.iter().map(|book| book.id.clone()).collect::<Vec<_>>());
+        if let Some(selection) = self.source.ivars().selection.borrow_mut().as_mut() {
+            selection.retain(|id| ids.contains(id));
+        }
+        self.source.update_chrome();
+        self.empty.setHidden(!ids.is_empty());
+        self.grid.reloadData();
+    }
+
+    fn lay_out(&self, view: LibraryView) {
+        let Some(layout) = self
+            .grid
+            .collectionViewLayout()
+            .downcast::<UICollectionViewFlowLayout>()
+            .ok()
+        else {
+            return;
+        };
+        let width = self.grid.bounds().size.width.max(440.0);
+        let inset = |top: CGFloat| UIEdgeInsets {
+            top,
+            left: INSET_X,
+            bottom: 40.0,
+            right: INSET_X,
+        };
+        match view {
+            LibraryView::Grid => {
+                let item_width = (width - INSET_X * 2.0 - COLUMN_GAP) / 2.0;
+                layout.setItemSize(CGSize::new(item_width, item_width * COVER_RATIO + CAPTION));
+                layout.setMinimumInteritemSpacing(COLUMN_GAP);
+                layout.setMinimumLineSpacing(ROW_GAP);
+                layout.setSectionInset(inset(GRID_TOP));
+            }
+            LibraryView::List => {
+                layout.setItemSize(CGSize::new(width - INSET_X * 2.0, ROW));
+                layout.setMinimumInteritemSpacing(0.0);
+                layout.setMinimumLineSpacing(0.0);
+                layout.setSectionInset(inset(LIST_TOP));
+            }
+        }
+        layout.invalidateLayout();
+    }
+}
+
+const CELL: &str = "book";
+
+define_class!(
+    /// 书目的数据源和代理。UIKit 随时会来要格子，所以它留着正显示的那份 `Shelf`。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioBookSource"]
+    #[ivars = SourceState]
+    pub struct BookSource;
+
+    unsafe impl NSObjectProtocol for BookSource {}
+
+    unsafe impl UICollectionViewDataSource for BookSource {
+        #[unsafe(method(collectionView:numberOfItemsInSection:))]
+        fn items(&self, _view: &UICollectionView, _section: NSInteger) -> NSInteger {
+            self.with_books(|books| books.len()) as NSInteger
+        }
+
+        #[unsafe(method_id(collectionView:cellForItemAtIndexPath:))]
+        fn cell(
+            &self,
+            view: &UICollectionView,
+            index_path: &NSIndexPath,
+        ) -> Retained<UICollectionViewCell> {
+            let cell = view.dequeueReusableCellWithReuseIdentifier_forIndexPath(
+                &NSString::from_str(CELL),
+                index_path,
+            );
+            let row = index_path.item() as usize;
+            let shelf = self.ivars().shelf.borrow().clone();
+            // 刚换布局时复用来的格子还是旧尺寸，按布局的尺寸摆。
+            let size = view
+                .collectionViewLayout()
+                .downcast::<UICollectionViewFlowLayout>()
+                .map_or(cell.bounds().size, |layout| layout.itemSize());
+            let selection = self.ivars().selection.borrow();
+            self.with_books(|books| {
+                if let (Some(book), Some(shelf)) = (books.get(row), shelf) {
+                    let selected = selection.as_ref().map(|ids| ids.contains(&book.id));
+                    // 用户分类页里的书，菜单里多一项"从这个分类移除"。
+                    let collection = shelf
+                        .collection
+                        .as_ref()
+                        .map(|(collection, _)| collection)
+                        .filter(|collection| {
+                            Some(collection.id) == self.ivars().collection
+                                && collection.kind == CollectionKind::User
+                        });
+                    fill_cell(&cell, book, &shelf, collection, selected, size, self.mtm());
+                }
+            });
+            cell
+        }
+
+        #[unsafe(method(collectionView:canMoveItemAtIndexPath:))]
+        fn can_move(&self, _view: &UICollectionView, _index_path: &NSIndexPath) -> bool {
+            self.reorderable()
+        }
+
+        #[unsafe(method(collectionView:moveItemAtIndexPath:toIndexPath:))]
+        fn moved(&self, _view: &UICollectionView, from: &NSIndexPath, to: &NSIndexPath) {
+            let mut order = self.with_books(|books| {
+                books.iter().map(|book| book.id.clone()).collect::<Vec<_>>()
+            });
+            let (from, to) = (from.item() as usize, to.item() as usize);
+            if from < order.len() && to < order.len() {
+                let id = order.remove(from);
+                order.insert(to, id);
+                emit(ShellEvent::Reorder(order));
+            }
+        }
+    }
+
+    unsafe impl UIScrollViewDelegate for BookSource {}
+
+    unsafe impl UICollectionViewDelegate for BookSource {
+        #[unsafe(method(collectionView:didSelectItemAtIndexPath:))]
+        fn select(&self, view: &UICollectionView, index_path: &NSIndexPath) {
+            view.deselectItemAtIndexPath_animated(index_path, false);
+            let row = index_path.item() as usize;
+            let Some(id) = self.with_books(|books| books.get(row).map(|book| book.id.clone())) else {
+                return;
+            };
+            // 多选态下点书是勾选或取消（Q5），不打开。
+            let toggled = match self.ivars().selection.borrow_mut().as_mut() {
+                Some(selection) => {
+                    match selection.iter().position(|selected| *selected == id) {
+                        Some(at) => {
+                            selection.remove(at);
+                        }
+                        None => selection.push(id.clone()),
+                    }
+                    true
+                }
+                None => false,
+            };
+            if !toggled {
+                emit(ShellEvent::OpenBook(id));
+                return;
+            }
+            view.reloadItemsAtIndexPaths(&NSArray::from_slice(&[index_path]));
+            self.update_chrome();
+        }
+    }
+
+    impl BookSource {
+        #[unsafe(method(reorder:))]
+        fn reorder(&self, press: &UILongPressGestureRecognizer) {
+            let Some(grid) = self.ivars().grid.borrow().load() else {
+                return;
+            };
+            let point = press.locationInView(Some(&grid));
+            match press.state() {
+                UIGestureRecognizerState::Began => {
+                    let started = self.reorderable()
+                        && grid
+                            .indexPathForItemAtPoint(point)
+                            .is_some_and(|index| grid.beginInteractiveMovementForItemAtIndexPath(&index));
+                    if !started {
+                        // 不是手动排序或没按在书上：关一下再开，让这次长按作废。
+                        press.setEnabled(false);
+                        press.setEnabled(true);
+                    }
+                }
+                UIGestureRecognizerState::Changed => {
+                    grid.updateInteractiveMovementTargetPosition(point);
+                }
+                UIGestureRecognizerState::Ended => grid.endInteractiveMovement(),
+                _ => grid.cancelInteractiveMovement(),
+            }
+        }
+    }
+);
+
+impl BookSource {
+    /// 这一页列的书：书库页是全部，分类页是那个分类的。
+    fn with_books<R>(&self, f: impl FnOnce(&[Book]) -> R) -> R {
+        let shelf = self.ivars().shelf.borrow();
+        let books = match (shelf.as_deref(), self.ivars().collection) {
+            (Some(shelf), None) => shelf.books.as_slice(),
+            (Some(shelf), Some(id)) => shelf
+                .collection
+                .as_ref()
+                .filter(|(collection, _)| collection.id == id)
+                .map_or(&[][..], |(_, books)| books.as_slice()),
+            (None, _) => &[],
+        };
+        f(books)
+    }
+
+    /// 只有书库本身、按 Manual 排、不在多选时能拖动换位置。
+    fn reorderable(&self) -> bool {
+        self.ivars().collection.is_none()
+            && self.ivars().selection.borrow().is_none()
+            && self
+                .ivars()
+                .shelf
+                .borrow()
+                .as_ref()
+                .is_some_and(|shelf| shelf.sort == Sort::Manual)
+    }
+
+    /// 进出多选（Q4、Q7）：右上换钮，标签栏换成多选工具栏，封面变淡或恢复。
+    fn set_selecting(&self, on: bool) {
+        *self.ivars().selection.borrow_mut() = on.then(Vec::new);
+        let chrome = &self.ivars().chrome;
+        // 右边的钮从右往左排。
+        let items = if on {
+            vec![chrome.done.clone(), chrome.select_all.clone()]
+        } else {
+            // ≡ 和"…"是两个分开的玻璃圆钮（K2）：中间的固定间隔把它们分成两组。
+            let mut items = vec![chrome.more.clone()];
+            if let Some(collections) = &chrome.collections {
+                items.push(UIBarButtonItem::fixedSpaceItem(self.mtm()));
+                items.push(collections.clone());
+            }
+            items
+        };
+        chrome
+            .controller
+            .navigationItem()
+            .setRightBarButtonItems_animated(Some(&NSArray::from_retained_slice(&items)), true);
+        if let Some(tabs) = chrome.controller.tabBarController() {
+            tabs.setTabBarHidden_animated(on, true);
+        }
+        // 分类页多选时不能返回：返回钮藏起来，侧滑返回也关掉，不然回到书库时标签栏还藏着。
+        chrome
+            .controller
+            .navigationItem()
+            .setHidesBackButton_animated(on, true);
+        if let Some(navigation) = chrome.controller.navigationController() {
+            navigation.setToolbarHidden_animated(!on, true);
+            if let Some(pop) = navigation.interactivePopGestureRecognizer() {
+                pop.setEnabled(!on);
+            }
+        }
+        self.update_chrome();
+        if let Some(grid) = self.ivars().grid.borrow().load() {
+            grid.reloadData();
+        }
+    }
+
+    /// 全选；已经全选时是全不选，钮上的字跟着换。
+    fn select_all(&self) {
+        let ids =
+            self.with_books(|books| books.iter().map(|book| book.id.clone()).collect::<Vec<_>>());
+        if let Some(selection) = self.ivars().selection.borrow_mut().as_mut() {
+            *selection = if selection.len() == ids.len() {
+                Vec::new()
+            } else {
+                ids
+            };
+        }
+        self.update_chrome();
+        if let Some(grid) = self.ivars().grid.borrow().load() {
+            grid.reloadData();
+        }
+    }
+
+    fn selected(&self) -> Vec<String> {
+        self.ivars().selection.borrow().clone().unwrap_or_default()
+    }
+
+    /// 删书先确认（I42），删了就退出多选。
+    fn remove_selected(&self) {
+        let ids = self.selected();
+        let title = self.with_books(|books| {
+            books
+                .iter()
+                .find(|book| ids.first() == Some(&book.id))
+                .map(|book| book.title.clone())
+                .unwrap_or_default()
+        });
+        let weak = Weak::new(self);
+        confirm_remove(&title, ids, move || {
+            if let Some(source) = weak.load() {
+                source.set_selecting(false);
+            }
+        });
+    }
+
+    fn share_selected(&self) {
+        let ids = self.selected();
+        let books = self.with_books(|books| {
+            books
+                .iter()
+                .filter(|book| ids.contains(&book.id))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        share_books(&books);
+    }
+
+    /// 按选中了几本更新 Select All 的字和工具栏：一本没选时工具栏的钮都是灰的（Q6）。
+    fn update_chrome(&self) {
+        let Some(count) = self.ivars().selection.borrow().as_ref().map(Vec::len) else {
+            return;
+        };
+        let total = self.with_books(|books| books.len());
+        let chrome = &self.ivars().chrome;
+        chrome
+            .select_all
+            .setTitle(Some(&NSString::from_str(if total > 0 && count == total {
+                "Deselect All"
+            } else {
+                "Select All"
+            })));
+        for item in [&chrome.remove, &chrome.add_to_item, &chrome.share] {
+            item.setEnabled(count > 0);
+        }
+        chrome.add_to.setEnabled(count > 0);
+        let Some(shelf) = self.ivars().shelf.borrow().clone() else {
+            return;
+        };
+        let weak = Weak::new(self);
+        let ids = move || {
+            weak.load()
+                .map(|source| source.selected())
+                .unwrap_or_default()
+        };
+        let weak = Weak::new(self);
+        let added = move || {
+            if let Some(source) = weak.load() {
+                source.set_selecting(false);
+            }
+        };
+        chrome.add_to.setMenu(Some(&add_to_collection_menu(
+            ids,
+            added,
+            true,
+            &shelf,
+            self.mtm(),
+        )));
+    }
+}
+
+/// 书库右上的"…"菜单（新录屏 `crops/lib_menu.png`）：Grid/List 一组，Sort by… 一组，当前项打勾。
+/// 最上面一组是 Select。最后的 Import Books… 是 Lectio 自己加的：Apple 图书的书从书店来，Lectio 的书只能从文件导入。
+/// Remove Downloads 不做：Lectio 的书都只在本机，没有"删下载、留云端"这回事（推断项 I41）。
+fn library_menu(
+    shelf: &Shelf,
+    select: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    let checked = |item: Retained<UIAction>, on: bool| {
+        if on {
+            item.setState(UIMenuElementState::On);
+        }
+        Retained::into_super(item)
+    };
+    let views = [
+        ("Grid", "square.grid.2x2", LibraryView::Grid),
+        ("List", "list.bullet", LibraryView::List),
+    ]
+    .map(|(title, image, view)| {
+        checked(
+            menu_action(title, image, move || emit(ShellEvent::SetView(view)), mtm),
+            shelf.view == view,
+        )
+    });
+    let sorts = [
+        ("Recent", Sort::Recent),
+        ("Title", Sort::Title),
+        ("Author", Sort::Author),
+        ("Manual", Sort::Manual),
+    ]
+    .map(|(title, sort)| {
+        checked(
+            menu_action(title, "", move || emit(ShellEvent::SetSort(sort)), mtm),
+            shelf.sort == sort,
+        )
+    });
+    let select = menu_action("Select", "checkmark.circle", select, mtm);
+    let import = menu_action("Import Books…", "plus", pick_books, mtm);
+    menu(
+        "",
+        &[
+            Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
+            Retained::into_super(inline_menu("", &views, mtm)),
+            Retained::into_super(inline_menu("Sort by…", &sorts, mtm)),
+            Retained::into_super(import),
+        ],
+        mtm,
+    )
+}
+
+/// 每本书的"…"菜单（推断项 I37，样子照主页 Continue 卡片的菜单 N4）：顶上 Share 和 Want to Read 两个图标钮，
+/// 然后 Add to Collection、Mark as Finished，最后红色的 Remove…。
+fn book_menu(
+    book: &Book,
+    shelf: &Shelf,
+    collection: Option<&Collection>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    let id = book.id.clone();
+    let ids = move || vec![id.clone()];
+    let share = {
+        let book = book.clone();
+        menu_action(
+            "Share",
+            "square.and.arrow.up",
+            move || share_books(std::slice::from_ref(&book)),
+            mtm,
+        )
+    };
+    let want_to_read = shelf.want_to_read_id().map(|collection| {
+        let ids = ids.clone();
+        if shelf.want_to_read.contains(&book.id) {
+            menu_action(
+                "Remove from Want to Read",
+                "minus.circle",
+                move || emit(ShellEvent::RemoveFromCollection(collection, ids())),
+                mtm,
+            )
+        } else {
+            menu_action(
+                "Want to Read",
+                "arrow.right.circle",
+                move || emit(ShellEvent::AddToCollection(collection, ids())),
+                mtm,
+            )
+        }
+    });
+    let top: Vec<Retained<UIMenuElement>> = std::iter::once(share)
+        .chain(want_to_read)
+        .map(Retained::into_super)
+        .collect();
+    let top = inline_menu("", &top, mtm);
+    top.setPreferredElementSize(UIMenuElementSize::Medium);
+    let finished = book.finished_at.is_some();
+    let finish = {
+        let ids = ids.clone();
+        menu_action(
+            if finished {
+                "Mark as Still Reading"
+            } else {
+                "Mark as Finished"
+            },
+            if finished {
+                "arrow.uturn.backward.circle"
+            } else {
+                "checkmark.circle"
+            },
+            move || emit(ShellEvent::SetFinished(ids(), !finished)),
+            mtm,
+        )
+    };
+    let mut middle: Vec<Retained<UIMenuElement>> = vec![
+        Retained::into_super(add_to_collection_menu(
+            ids.clone(),
+            || {},
+            false,
+            shelf,
+            mtm,
+        )),
+        Retained::into_super(finish),
+    ];
+    if let Some(collection) = collection {
+        let ids = ids.clone();
+        let id = collection.id;
+        middle.push(Retained::into_super(menu_action(
+            &format!("Remove from \u{201c}{}\u{201d}", collection.name),
+            "minus.circle",
+            move || emit(ShellEvent::RemoveFromCollection(id, ids())),
+            mtm,
+        )));
+    }
+    let middle = inline_menu("", &middle, mtm);
+    let title = book.title.clone();
+    let remove = menu_action(
+        "Remove…",
+        "trash",
+        move || confirm_remove(&title, ids(), || {}),
+        mtm,
+    );
+    remove.setAttributes(UIMenuElementAttributes::Destructive);
+    menu(
+        "",
+        &[
+            Retained::into_super(top),
+            Retained::into_super(middle),
+            Retained::into_super(remove),
+        ],
+        mtm,
+    )
+}
+
+/// Add to Collection 子菜单：用户分类，最后是 New Collection…；`want_to_read` 时最前面还有 Want to Read
+/// （单本书的菜单顶上已有它的开关，多选的 Add to… 没有）。放进分类后调 `added`。
+pub(crate) fn add_to_collection_menu(
+    ids: impl Fn() -> Vec<String> + Clone + 'static,
+    added: impl Fn() + Clone + 'static,
+    want_to_read: bool,
+    shelf: &Shelf,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    let mut items: Vec<Retained<UIMenuElement>> = shelf
+        .collections
+        .iter()
+        .filter(|collection| {
+            !collection.hidden
+                && (collection.kind == CollectionKind::User
+                    || (want_to_read && collection.kind == CollectionKind::WantToRead))
+        })
+        .map(|collection| {
+            let ids = ids.clone();
+            let added = added.clone();
+            let id = collection.id;
+            Retained::into_super(menu_action(
+                &collection.name,
+                if collection.kind == CollectionKind::WantToRead {
+                    "arrow.right.circle"
+                } else {
+                    "list.bullet"
+                },
+                move || {
+                    emit(ShellEvent::AddToCollection(id, ids()));
+                    added();
+                },
+                mtm,
+            ))
+        })
+        .collect();
+    let new = menu_action(
+        "New Collection…",
+        "plus",
+        move || {
+            let ids = ids.clone();
+            let added = added.clone();
+            prompt_collection_name(move |name| {
+                emit(ShellEvent::NewCollection(name, ids()));
+                added();
+            });
+        },
+        mtm,
+    );
+    items.push(Retained::into_super(new));
+    UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str("Add to Collection"),
+        symbol("text.badge.plus", 0.0).as_deref(),
+        None,
+        UIMenuOptions::empty(),
+        &NSArray::from_retained_slice(&items),
+        mtm,
+    )
+}
+
+fn menu(
+    title: &str,
+    children: &[Retained<UIMenuElement>],
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    UIMenu::menuWithTitle_children(
+        &NSString::from_str(title),
+        &NSArray::from_retained_slice(children),
+        mtm,
+    )
+}
+
+/// 菜单里用分隔线隔开的一组；`title` 不空时是组上方的灰色小标题。
+fn inline_menu(
+    title: &str,
+    children: &[Retained<UIMenuElement>],
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str(title),
+        None,
+        None,
+        UIMenuOptions::DisplayInline,
+        &NSArray::from_retained_slice(children),
+        mtm,
+    )
+}
+
+/// 菜单里的一项。`symbol` 为空时不带图标。
+pub(crate) fn menu_action(
+    title: &str,
+    symbol: &str,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIAction> {
+    let block = RcBlock::new(move |_: NonNull<UIAction>| handler());
+    let image = if symbol.is_empty() {
+        None
+    } else {
+        self::symbol(symbol, 0.0)
+    };
+    unsafe {
+        UIAction::actionWithTitle_image_identifier_handler(
+            &NSString::from_str(title),
+            image.as_deref(),
+            None,
+            RcBlock::as_ptr(&block),
+            mtm,
+        )
+    }
+}
+
+fn alert_action(
+    title: &str,
+    style: UIAlertActionStyle,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIAlertAction> {
+    let block = RcBlock::new(move |_: NonNull<UIAlertAction>| handler());
+    UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str(title)),
+        style,
+        Some(&block),
+        mtm,
+    )
+}
+
+/// 删书前确认：删掉的是本机上的文件和书签，找不回来。确认删了再调 `removed`。
+pub(crate) fn confirm_remove(title: &str, ids: Vec<String>, removed: impl Fn() + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let heading = if ids.len() == 1 {
+        format!("Remove \u{201c}{title}\u{201d}?")
+    } else {
+        format!("Remove {} Books?", ids.len())
+    };
+    let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str(&heading)),
+        Some(&NSString::from_str(
+            "The book file, its progress and bookmarks will be deleted from this iPhone.",
+        )),
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    alert.addAction(&alert_action(
+        "Cancel",
+        UIAlertActionStyle::Cancel,
+        || {},
+        mtm,
+    ));
+    alert.addAction(&alert_action(
+        "Remove",
+        UIAlertActionStyle::Destructive,
+        move || {
+            emit(ShellEvent::RemoveBooks(ids.clone()));
+            removed();
+        },
+        mtm,
+    ));
+    top.presentViewController_animated_completion(&alert, true, None);
+}
+
+/// 问新分类的名字，填了名字点 Save 才调 `done`。
+pub(crate) fn prompt_collection_name(done: impl Fn(String) + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str("New Collection")),
+        None,
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    alert.addTextFieldWithConfigurationHandler(None);
+    let weak = Weak::from_retained(&alert);
+    alert.addAction(&alert_action(
+        "Cancel",
+        UIAlertActionStyle::Cancel,
+        || {},
+        mtm,
+    ));
+    alert.addAction(&alert_action(
+        "Save",
+        UIAlertActionStyle::Default,
+        move || {
+            let name = weak
+                .load()
+                .and_then(|alert| alert.textFields()?.firstObject()?.text())
+                .map(|text| text.to_string().trim().to_string())
+                .unwrap_or_default();
+            if !name.is_empty() {
+                done(name);
+            }
+        },
+        mtm,
+    ));
+    top.presentViewController_animated_completion(&alert, true, None);
+}
+
+/// 系统分享面板，分享书的 EPUB 文件。书库里的文件名是哈希值，先按书名拷一份到临时目录再分享。
+pub(crate) fn share_books(books: &[Book]) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let folder = std::env::temp_dir().join("Share");
+    let _ = std::fs::create_dir_all(&folder);
+    let urls: Vec<Retained<AnyObject>> = books
+        .iter()
+        .filter_map(|book| {
+            let name: String = book
+                .title
+                .chars()
+                .map(|c| if matches!(c, '/' | ':') { '-' } else { c })
+                .collect();
+            let copy = folder.join(format!("{name}.epub"));
+            std::fs::copy(&book.file, &copy).ok()?;
+            Some(Retained::into_super(Retained::into_super(file_url(&copy))))
+        })
+        .collect();
+    if urls.is_empty() {
+        return;
+    }
+    let sheet = unsafe {
+        UIActivityViewController::initWithActivityItems_applicationActivities(
+            UIActivityViewController::alloc(mtm),
+            &NSArray::from_retained_slice(&urls),
+            None,
+        )
+    };
+    top.presentViewController_animated_completion(&sheet, true, None);
+}
+
+fn file_url(path: &Path) -> Retained<NSURL> {
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+}
+
+thread_local! {
+    // 解码过的封面，按文件路径记着：滚动时格子反复重建，不能每次都从磁盘读。
+    static COVERS: RefCell<HashMap<PathBuf, Retained<UIImage>>> = RefCell::new(HashMap::new());
+}
+
+fn cover_image(path: &PathBuf) -> Option<Retained<UIImage>> {
+    COVERS.with(|covers| {
+        if let Some(image) = covers.borrow().get(path) {
+            return Some(image.clone());
+        }
+        let image = UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))?;
+        covers.borrow_mut().insert(path.clone(), image.clone());
+        Some(image)
+    })
+}
+
+/// 进度照 Apple 图书：读过一点就至少 1%。
+fn progress_text(book: &Book) -> String {
+    let percent = (book.progress * 100.0).round() as i64;
+    let percent = if book.progress > 0.0 {
+        percent.max(1)
+    } else {
+        0
+    };
+    format!("{percent}%")
+}
+
+/// 一格：网格是封面加下面一行，列表是缩略图加书名、作者、进度。格子会被复用，先清空再摆。
+/// `selected` 不是 None 时在多选态（新录屏 `f025500.png`）：没选的整格变淡，选了的封面右下角有勾，
+/// 网格里封面下面那一行不显示，列表里没有"…"。
+fn fill_cell(
+    cell: &UICollectionViewCell,
+    book: &Book,
+    shelf: &Shelf,
+    collection: Option<&Collection>,
+    selected: Option<bool>,
+    size: CGSize,
+    mtm: MainThreadMarker,
+) {
+    let content = cell.contentView();
+    for view in content.subviews() {
+        view.removeFromSuperview();
+    }
+    content.setAlpha(if selected == Some(false) { 0.4 } else { 1.0 });
+    let more = book_button(book, shelf, collection, mtm);
+    match shelf.view {
+        LibraryView::Grid => {
+            let frame = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(size.width, size.width * COVER_RATIO),
+            );
+            let cover = cover_view(book, frame, mtm);
+            content.addSubview(&cover);
+            if selected.is_some() {
+                if selected == Some(true) {
+                    content.addSubview(&check_badge(cover.frame(), mtm));
+                }
+                return;
+            }
+            let caption_y = frame.size.height + 8.0;
+            content.addSubview(&caption(book, 0.0, caption_y, mtm));
+            more.setFrame(CGRect::new(
+                CGPoint::new(size.width - 36.0, caption_y - 4.0),
+                CGSize::new(36.0, 32.0),
+            ));
+        }
+        LibraryView::List => {
+            let thumb = cover_view(book, CGRect::new(CGPoint::new(0.0, 0.0), THUMB), mtm);
+            content.addSubview(&thumb);
+            if selected == Some(true) {
+                content.addSubview(&check_badge(thumb.frame(), mtm));
+            }
+            let text_width = size.width - TEXT_X - 44.0;
+            let line = |text: &str, color: &UIColor, center: CGFloat| {
+                let line = label(text, 15.0, unsafe { UIFontWeightRegular }, color, mtm);
+                line.setFrame(CGRect::new(
+                    CGPoint::new(TEXT_X, center - 10.0),
+                    CGSize::new(text_width, 20.0),
+                ));
+                content.addSubview(&line);
+            };
+            line(&book.title, &UIColor::labelColor(), 22.0);
+            if let Some(author) = &book.author {
+                line(author, &UIColor::secondaryLabelColor(), 37.0);
+            }
+            content.addSubview(&caption(book, TEXT_X, 45.0, mtm));
+            more.setFrame(CGRect::new(
+                CGPoint::new(size.width - 36.0, 41.0),
+                CGSize::new(36.0, 32.0),
+            ));
+            let separator = UIView::initWithFrame(
+                UIView::alloc(mtm),
+                CGRect::new(CGPoint::new(0.0, SEPARATOR_Y), CGSize::new(size.width, 0.5)),
+            );
+            separator.setBackgroundColor(Some(&UIColor::separatorColor()));
+            content.addSubview(&separator);
+        }
+    }
+    if selected.is_none() {
+        content.addSubview(&more);
+    }
+}
+
+/// 选中的勾：黑底白勾的小圆，贴在封面 `cover` 的右下角里面。
+fn check_badge(cover: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+    let size = if cover.size.width > 100.0 { 22.0 } else { 18.0 };
+    let inset = if cover.size.width > 100.0 { 9.0 } else { 4.0 };
+    let badge = UIImageView::initWithImage(
+        UIImageView::alloc(mtm),
+        symbol("checkmark.circle.fill", size).as_deref(),
+    );
+    // SAFETY: 系统颜色。
+    unsafe { badge.setTintColor(Some(&UIColor::blackColor())) };
+    badge.setBackgroundColor(Some(&UIColor::whiteColor()));
+    badge.setFrame(CGRect::new(
+        CGPoint::new(
+            cover.origin.x + cover.size.width - size - inset,
+            cover.origin.y + cover.size.height - size - inset,
+        ),
+        CGSize::new(size, size),
+    ));
+    badge.setContentMode(UIViewContentMode::ScaleAspectFit);
+    badge.layer().setCornerRadius(size / 2.0);
+    badge.layer().setMasksToBounds(true);
+    Retained::into_super(badge)
+}
+
+/// 封面按原比例放进 `frame`，底边和左边贴齐；没有封面时是一块写着书名的灰色。
+fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+    let image = book.cover.as_ref().and_then(cover_image);
+    let view: Retained<UIView> = match image {
+        Some(image) => {
+            // SAFETY: 刚从文件读出的图片，尺寸随时可读。
+            let natural = unsafe { image.size() };
+            let scale = (frame.size.width / natural.width).min(frame.size.height / natural.height);
+            let size = CGSize::new(natural.width * scale, natural.height * scale);
+            let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+            view.setFrame(CGRect::new(
+                CGPoint::new(
+                    frame.origin.x,
+                    frame.origin.y + frame.size.height - size.height,
+                ),
+                size,
+            ));
+            Retained::into_super(view)
+        }
+        None => {
+            let view = UIView::initWithFrame(UIView::alloc(mtm), frame);
+            view.setBackgroundColor(Some(&UIColor::secondarySystemFillColor()));
+            let title = label(
+                &book.title,
+                if frame.size.width > 100.0 { 17.0 } else { 8.0 },
+                unsafe { UIFontWeightSemibold },
+                &UIColor::secondaryLabelColor(),
+                mtm,
+            );
+            title.setNumberOfLines(0);
+            let margin = frame.size.width / 14.0;
+            title.setFrame(CGRect::new(
+                CGPoint::new(margin, margin),
+                CGSize::new(
+                    frame.size.width - margin * 2.0,
+                    frame.size.height - margin * 2.0,
+                ),
+            ));
+            view.addSubview(&title);
+            view
+        }
+    };
+    let layer = view.layer();
+    layer.setCornerRadius(COVER_RADIUS);
+    layer.setShadowOpacity(0.18);
+    layer.setShadowRadius(6.0);
+    layer.setShadowOffset(CGSize::new(0.0, 3.0));
+    view
+}
+
+/// 进度那一项，左上角在 (`x`, `y`)：没打开过的书是蓝色 NEW 胶囊，其余是灰色百分比。
+fn caption(book: &Book, x: CGFloat, y: CGFloat, mtm: MainThreadMarker) -> Retained<UIView> {
+    if book.last_opened_at.is_none() {
+        let badge = label(
+            "NEW",
+            12.0,
+            unsafe { UIFontWeightSemibold },
+            &UIColor::whiteColor(),
+            mtm,
+        );
+        badge.setTextAlignment(NSTextAlignment::Center);
+        badge.setBackgroundColor(Some(&UIColor::systemBlueColor()));
+        badge.setFrame(CGRect::new(
+            CGPoint::new(x, y + 2.0),
+            CGSize::new(38.0, 20.0),
+        ));
+        badge.layer().setCornerRadius(10.0);
+        badge.layer().setMasksToBounds(true);
+        return Retained::into_super(badge);
+    }
+    let text = label(
+        &progress_text(book),
+        15.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::secondaryLabelColor(),
+        mtm,
+    );
+    text.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(80.0, 24.0)));
+    Retained::into_super(text)
+}
+
+/// 每本书的"…"。
+fn book_button(
+    book: &Book,
+    shelf: &Shelf,
+    collection: Option<&Collection>,
+    mtm: MainThreadMarker,
+) -> Retained<UIButton> {
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    configuration.setImage(symbol("ellipsis", 15.0).as_deref());
+    configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
+    let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
+    button.setMenu(Some(&book_menu(book, shelf, collection, mtm)));
+    button.setShowsMenuAsPrimaryAction(true);
+    button
+}

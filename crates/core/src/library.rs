@@ -1,16 +1,94 @@
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
+use crate::epub::Epub;
 use crate::flow::Locator;
 
-/// 本机书库：一个 SQLite 文件，记着每本书读到哪里、它的书签，和阅读设置。
+/// 本机书库：一个目录，里面是 SQLite 文件 `library.sqlite`、导入的书 `Books/<id>.epub` 和抽出来的封面
+/// `Covers/<id>.<扩展名>`。SQLite 记着书的元数据、读到哪里、书签、分类和设置。
 /// `Locator` 的 (spine_index, char_offset) 原样存盘，所以 `flow` 的字符偏移算法从此是存盘格式。
+/// 文件路径存成相对书库目录的：iOS 每次装新版本，App 容器的绝对路径都会变。
 pub struct Library {
     db: Connection,
+    root: PathBuf,
+}
+
+/// 书库里的一本书。`file`、`cover` 已经接上书库目录，是绝对路径。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Book {
+    pub id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub file: PathBuf,
+    pub cover: Option<PathBuf>,
+    pub added_at: i64,
+    /// 从没打开过时是 None，书库里显示 NEW。
+    pub last_opened_at: Option<i64>,
+    /// 读到全书的几分之几，0 到 1。
+    pub progress: f64,
+    pub finished_at: Option<i64>,
+}
+
+/// 书库"…"菜单里的 Sort by…（新录屏第 21.5 秒）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    /// 最近打开的在前，没打开过的按导入时间算。
+    Recent,
+    Title,
+    Author,
+    /// 用户自己排的顺序，新导入的排在最前。
+    Manual,
+}
+
+/// 书库用网格还是列表显示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryView {
+    Grid,
+    List,
+}
+
+/// 底部标签栏的五项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Home,
+    Library,
+    BookStore,
+    Audiobooks,
+    Search,
+}
+
+/// App 外壳要记住的状态：重开 App 回到上次的标签页；关 App 时正在读书就直接回到那本书（`open_book`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellState {
+    pub tab: Tab,
+    pub view: LibraryView,
+    pub sort: Sort,
+    pub open_book: Option<String>,
+}
+
+/// Collections 面板里的一行。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collection {
+    pub id: i64,
+    pub kind: CollectionKind,
+    pub name: String,
+    pub count: usize,
+    /// 在 Collections 面板里删掉的系统分类：只在编辑态列出来，可以加回来。
+    pub hidden: bool,
+}
+
+/// 系统分类和用户分类。Want to Read 和用户分类的成员存在 `book_collections` 里；
+/// Finished 和 Books 由书本身的状态算出来，不另存成员，免得两处记着同一件事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionKind {
+    WantToRead,
+    Finished,
+    Books,
+    User,
 }
 
 /// `created_at` 是 Unix 时间（秒）。
@@ -80,6 +158,78 @@ impl Appearance {
     }
 }
 
+impl Sort {
+    fn stored(self) -> &'static str {
+        match self {
+            Sort::Recent => "recent",
+            Sort::Title => "title",
+            Sort::Author => "author",
+            Sort::Manual => "manual",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Sort> {
+        match text {
+            "recent" => Some(Sort::Recent),
+            "title" => Some(Sort::Title),
+            "author" => Some(Sort::Author),
+            "manual" => Some(Sort::Manual),
+            _ => None,
+        }
+    }
+}
+
+impl LibraryView {
+    fn stored(self) -> &'static str {
+        match self {
+            LibraryView::Grid => "grid",
+            LibraryView::List => "list",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<LibraryView> {
+        match text {
+            "grid" => Some(LibraryView::Grid),
+            "list" => Some(LibraryView::List),
+            _ => None,
+        }
+    }
+}
+
+impl Tab {
+    fn stored(self) -> &'static str {
+        match self {
+            Tab::Home => "home",
+            Tab::Library => "library",
+            Tab::BookStore => "book_store",
+            Tab::Audiobooks => "audiobooks",
+            Tab::Search => "search",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Tab> {
+        match text {
+            "home" => Some(Tab::Home),
+            "library" => Some(Tab::Library),
+            "book_store" => Some(Tab::BookStore),
+            "audiobooks" => Some(Tab::Audiobooks),
+            "search" => Some(Tab::Search),
+            _ => None,
+        }
+    }
+}
+
+impl CollectionKind {
+    fn from_stored(system: Option<&str>) -> CollectionKind {
+        match system {
+            Some("want_to_read") => CollectionKind::WantToRead,
+            Some("finished") => CollectionKind::Finished,
+            Some("books") => CollectionKind::Books,
+            _ => CollectionKind::User,
+        }
+    }
+}
+
 /// 阅读设置，所有书共用，和 Apple 图书一样换一本书不换主题。主题存名字、字号存点数：
 /// 主题表或字号档位以后变了，存着的值照样指得到。
 #[derive(Clone, Debug, PartialEq)]
@@ -142,16 +292,32 @@ pub fn book_id(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// 先写到同目录的临时文件再改名：中断时目标要么不存在、要么完整，下次照常重做。
+fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let parent = path.parent().context("目标文件没有所在目录")?;
+    std::fs::create_dir_all(parent)?;
+    let part = path.with_extension("part");
+    write(&part)?;
+    std::fs::rename(&part, path)?;
+    Ok(())
+}
+
 impl Library {
+    /// `path` 是 SQLite 文件；它所在的目录就是书库目录，导入的书和封面放在它旁边。
     pub fn open(path: &Path) -> Result<Library> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let root = path
+            .parent()
+            .context("书库文件要放在一个目录里")?
+            .to_path_buf();
+        std::fs::create_dir_all(&root)?;
         let db =
             Connection::open(path).with_context(|| format!("打不开书库 {}", path.display()))?;
         // 每次翻页都写一次进度，而写在主线程上：WAL 加 synchronous=NORMAL 时提交不等 fsync，
         // 只有检查点才落盘；断电最多丢最后几次翻页，库本身不会坏。
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // 打包的 SQLite 编译时默认开着外键检查（libsqlite3-sys 的 SQLITE_DEFAULT_FOREIGN_KEYS=1）。
+        // 升级途中重建 books 要先删旧表，开着检查时删表会被书签的外键挡住，所以升完再开。
+        db.execute_batch("PRAGMA foreign_keys = OFF;")?;
         // 按 user_version 依次升级。
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version < 1 {
@@ -189,6 +355,69 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 3 {
+            // books 要加列，还要把 opened_at 改成可空的 last_opened_at（NULL 表示没打开过，显示 NEW），
+            // SQLite 改不了列约束，只能重建：先建新表、拷数据、删旧表，最后把新表改名。
+            // 顺序不能反：先改旧表的名，bookmarks 的外键会跟着指到旧表上去。
+            // 老库里的书没有 file：它们是 LECTIO_BOOK 或包里的 book.epub，启动时按同一个 id 重新导入，补上文件，进度不变。
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE books_v3 (
+                     id TEXT PRIMARY KEY,
+                     file TEXT,
+                     title TEXT NOT NULL,
+                     author TEXT,
+                     cover TEXT,
+                     added_at INTEGER NOT NULL,
+                     last_opened_at INTEGER,
+                     spine_index INTEGER NOT NULL,
+                     char_offset INTEGER NOT NULL,
+                     progress REAL NOT NULL,
+                     finished_at INTEGER,
+                     manual_order INTEGER NOT NULL
+                 );
+                 INSERT INTO books_v3
+                     SELECT id, NULL, title, NULL, NULL, opened_at, opened_at, spine_index, char_offset,
+                            0, NULL, -ROW_NUMBER() OVER (ORDER BY opened_at)
+                     FROM books;
+                 DROP TABLE books;
+                 ALTER TABLE books_v3 RENAME TO books;
+                 CREATE TABLE collections (
+                     id INTEGER PRIMARY KEY,
+                     system TEXT UNIQUE,
+                     name TEXT NOT NULL,
+                     position INTEGER NOT NULL,
+                     hidden INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO collections (system, name, position, hidden, created_at) VALUES
+                     ('want_to_read', 'Want to Read', 0, 0, 0),
+                     ('finished', 'Finished', 1, 0, 0),
+                     ('books', 'Books', 2, 0, 0);
+                 CREATE TABLE book_collections (
+                     collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                     added_at INTEGER NOT NULL,
+                     PRIMARY KEY (collection_id, book_id)
+                 );
+                 CREATE TABLE reading_sessions (
+                     id INTEGER PRIMARY KEY,
+                     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                     started_at INTEGER NOT NULL,
+                     ended_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE shell (
+                     id INTEGER PRIMARY KEY CHECK (id = 0),
+                     tab TEXT NOT NULL,
+                     library_view TEXT NOT NULL,
+                     sort TEXT NOT NULL,
+                     open_book TEXT
+                 );
+                 PRAGMA user_version = 3;
+                 COMMIT;",
+            )?;
+        }
+        db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS appearance (
@@ -208,15 +437,330 @@ impl Library {
                  justify INTEGER NOT NULL
              );",
         )?;
-        Ok(Library { db })
+        Ok(Library { db, root })
+    }
+
+    /// 把一本 EPUB 导入书库：拷成 `Books/<id>.epub`，抽出封面，写进 books 表，返回书的 id。
+    /// 同一本书导入几次、上次导到一半中断，结果都一样：文件先写临时名再改名，已有的不重写；
+    /// 已在书库里的书只更新元数据，进度、加入时间、分类都不动。
+    pub fn import(&self, source: &Path, now: i64) -> Result<String> {
+        // 先解析，不是 EPUB 的文件不进书库。
+        let mut epub = Epub::open(source)?;
+        let id = book_id(source)?;
+        let file = format!("Books/{id}.epub");
+        let destination = self.root.join(&file);
+        if !destination.exists() {
+            write_atomically(&destination, |part| {
+                std::fs::copy(source, part)?;
+                Ok(())
+            })?;
+        }
+        let cover = match epub.cover_image.clone() {
+            Some(href) => {
+                let extension = Path::new(&href)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("jpg")
+                    .to_ascii_lowercase();
+                let cover = format!("Covers/{id}.{extension}");
+                let path = self.root.join(&cover);
+                if !path.exists() {
+                    let bytes = epub.read(&href)?;
+                    write_atomically(&path, |part| Ok(std::fs::write(part, &bytes)?))?;
+                }
+                Some(cover)
+            }
+            None => None,
+        };
+        let title = if epub.title.is_empty() {
+            source
+                .file_stem()
+                .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
+        } else {
+            epub.title.clone()
+        };
+        self.db.execute(
+            "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
+                                spine_index, char_offset, progress, finished_at, manual_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, 0, NULL,
+                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books))
+             ON CONFLICT (id) DO UPDATE SET
+                 file = excluded.file,
+                 title = excluded.title,
+                 author = excluded.author,
+                 cover = excluded.cover",
+            params![id, file, title, epub.author, cover, now],
+        )?;
+        Ok(id)
+    }
+
+    /// 书库里的书（不含还没导入文件的老记录），按 `sort` 排；`collection` 给了时只列这个分类里的。
+    pub fn books(&self, sort: Sort, collection: Option<i64>) -> Result<Vec<Book>> {
+        let order = match sort {
+            Sort::Recent => "COALESCE(books.last_opened_at, books.added_at) DESC",
+            Sort::Title => "books.title COLLATE NOCASE, books.author COLLATE NOCASE",
+            Sort::Author => {
+                "books.author IS NULL, books.author COLLATE NOCASE, books.title COLLATE NOCASE"
+            }
+            Sort::Manual => "books.manual_order",
+        };
+        let kind = match collection {
+            Some(id) => Some(self.collection_kind(id)?),
+            None => None,
+        };
+        let filter = match kind {
+            None | Some(CollectionKind::Books) => "",
+            Some(CollectionKind::Finished) => "AND books.finished_at IS NOT NULL",
+            Some(CollectionKind::WantToRead | CollectionKind::User) => {
+                "AND books.id IN (SELECT book_id FROM book_collections WHERE collection_id = ?1)"
+            }
+        };
+        let sql = format!(
+            "SELECT id, file, title, author, cover, added_at, last_opened_at, progress, finished_at
+             FROM books WHERE file IS NOT NULL {filter} ORDER BY {order}, books.id"
+        );
+        let mut statement = self.db.prepare(&sql)?;
+        let read = |row: &Row| {
+            let file: String = row.get(1)?;
+            let cover: Option<String> = row.get(4)?;
+            Ok(Book {
+                id: row.get(0)?,
+                file: self.root.join(file),
+                title: row.get(2)?,
+                author: row.get(3)?,
+                cover: cover.map(|cover| self.root.join(cover)),
+                added_at: row.get(5)?,
+                last_opened_at: row.get(6)?,
+                progress: row.get(7)?,
+                finished_at: row.get(8)?,
+            })
+        };
+        let rows = if filter.contains("?1") {
+            statement.query_map(params![collection], read)?
+        } else {
+            statement.query_map([], read)?
+        };
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn collection_kind(&self, id: i64) -> Result<CollectionKind> {
+        let system: Option<String> = self
+            .db
+            .query_row(
+                "SELECT system FROM collections WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("没有 id 为 {id} 的分类"))?;
+        Ok(CollectionKind::from_stored(system.as_deref()))
+    }
+
+    /// Collections 面板的各行：系统分类在前（包括藏起来的），用户分类按建立顺序，各带书数。
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut statement = self.db.prepare(
+            "SELECT c.id, c.system, c.name,
+                    CASE c.system
+                        WHEN 'books' THEN (SELECT COUNT(*) FROM books WHERE file IS NOT NULL)
+                        WHEN 'finished' THEN (SELECT COUNT(*) FROM books
+                                              WHERE file IS NOT NULL AND finished_at IS NOT NULL)
+                        ELSE (SELECT COUNT(*) FROM book_collections bc JOIN books b ON b.id = bc.book_id
+                              WHERE bc.collection_id = c.id AND b.file IS NOT NULL)
+                    END,
+                    c.hidden
+             FROM collections c
+             ORDER BY c.system IS NULL, c.position, c.id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let system: Option<String> = row.get(1)?;
+            Ok(Collection {
+                id: row.get(0)?,
+                kind: CollectionKind::from_stored(system.as_deref()),
+                name: row.get(2)?,
+                count: row.get(3)?,
+                hidden: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn create_collection(&self, name: &str, now: i64) -> Result<i64> {
+        let id = self.db.query_row(
+            "INSERT INTO collections (system, name, position, hidden, created_at)
+             VALUES (NULL, ?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM collections), 0, ?2)
+             RETURNING id",
+            params![name, now],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// 用户分类删掉，系统分类只是藏起来（新录屏第 16 秒的编辑态里系统分类也有删除钮）。书都留在书库里。
+    pub fn remove_collection(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE collections SET hidden = 1 WHERE id = ?1 AND system IS NOT NULL",
+            params![id],
+        )?;
+        self.db.execute(
+            "DELETE FROM collections WHERE id = ?1 AND system IS NULL",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 把藏起来的系统分类放回 Collections 面板。
+    pub fn show_collection(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE collections SET hidden = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 把书加进 Want to Read 或用户分类；Finished 和 Books 由书的状态决定，不能手动加。
+    pub fn add_to_collection(&self, collection: i64, books: &[String], now: i64) -> Result<()> {
+        match self.collection_kind(collection)? {
+            CollectionKind::WantToRead | CollectionKind::User => {}
+            CollectionKind::Finished | CollectionKind::Books => {
+                bail!("分类 {collection} 的成员由书的状态决定，不能手动加")
+            }
+        }
+        for book in books {
+            self.db.execute(
+                "INSERT OR IGNORE INTO book_collections (collection_id, book_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+                params![collection, book, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_from_collection(&self, collection: i64, books: &[String]) -> Result<()> {
+        for book in books {
+            self.db.execute(
+                "DELETE FROM book_collections WHERE collection_id = ?1 AND book_id = ?2",
+                params![collection, book],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 手动排序：`books` 是用户排好的新顺序，排在前面的在前。没列出的书留在原位置之后。
+    pub fn set_manual_order(&self, books: &[String]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        // 先把所有书挪到 len 之后（新导入的书 manual_order 是负数），再给列出的书 0..len。
+        tx.execute(
+            "UPDATE books SET manual_order =
+                 manual_order - (SELECT MIN(manual_order) FROM books) + ?1",
+            params![books.len() as i64],
+        )?;
+        for (position, book) in books.iter().enumerate() {
+            tx.execute(
+                "UPDATE books SET manual_order = ?2 WHERE id = ?1",
+                params![book, position as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 标成读完（`finished_at` 给时间）或改回没读完（None）。读完的书在 Finished 分类里。
+    pub fn set_finished(&self, books: &[String], finished_at: Option<i64>) -> Result<()> {
+        for book in books {
+            self.db.execute(
+                "UPDATE books SET finished_at = ?2 WHERE id = ?1",
+                params![book, finished_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 把书从书库删掉：记录、书签、分类成员、文件和封面一起删。先删记录再删文件，
+    /// 删到一半中断时留下的只是没人指着的文件，同一本书再导入时照常复用。
+    pub fn remove_books(&self, books: &[String]) -> Result<()> {
+        for book in books {
+            let files: Option<(Option<String>, Option<String>)> = self
+                .db
+                .query_row(
+                    "SELECT file, cover FROM books WHERE id = ?1",
+                    params![book],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            self.db
+                .execute("DELETE FROM bookmarks WHERE book_id = ?1", params![book])?;
+            self.db
+                .execute("DELETE FROM books WHERE id = ?1", params![book])?;
+            let Some((file, cover)) = files else {
+                continue;
+            };
+            for relative in file.into_iter().chain(cover) {
+                match std::fs::remove_file(self.root.join(relative)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 外壳状态；从没存过时是 `defaults`，存着的值认不出来时那一项用 `defaults` 的。
+    pub fn shell_state(&self, defaults: ShellState) -> Result<ShellState> {
+        let stored = self
+            .db
+            .query_row(
+                "SELECT tab, library_view, sort, open_book FROM shell WHERE id = 0",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((tab, view, sort, open_book)) = stored else {
+            return Ok(defaults);
+        };
+        Ok(ShellState {
+            tab: Tab::from_stored(&tab).unwrap_or(defaults.tab),
+            view: LibraryView::from_stored(&view).unwrap_or(defaults.view),
+            sort: Sort::from_stored(&sort).unwrap_or(defaults.sort),
+            open_book,
+        })
+    }
+
+    pub fn save_shell_state(&self, state: &ShellState) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO shell (id, tab, library_view, sort, open_book) VALUES (0, ?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET
+                 tab = excluded.tab,
+                 library_view = excluded.library_view,
+                 sort = excluded.sort,
+                 open_book = excluded.open_book",
+            params![
+                state.tab.stored(),
+                state.view.stored(),
+                state.sort.stored(),
+                state.open_book
+            ],
+        )?;
+        Ok(())
     }
 
     /// 记下这本书在 `now` 打开过，返回上次读到的位置；第一次打开的书从头开始。
+    /// 书不在书库里时建一条没有文件的记录（直接打开 LECTIO_BOOK 的老路径），之后导入同一本书会补上文件。
     pub fn open_book(&self, id: &str, title: &str, now: i64) -> Result<Locator> {
         let locator = self.db.query_row(
-            "INSERT INTO books (id, title, spine_index, char_offset, opened_at)
-             VALUES (?1, ?2, 0, 0, ?3)
-             ON CONFLICT (id) DO UPDATE SET title = excluded.title, opened_at = excluded.opened_at
+            "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
+                                spine_index, char_offset, progress, finished_at, manual_order)
+             VALUES (?1, NULL, ?2, NULL, NULL, ?3, ?3, 0, 0, 0, NULL,
+                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books))
+             ON CONFLICT (id) DO UPDATE SET last_opened_at = excluded.last_opened_at
              RETURNING spine_index, char_offset",
             params![id, title, now],
             |row| {
@@ -229,10 +773,12 @@ impl Library {
         Ok(locator)
     }
 
-    pub fn save_progress(&self, id: &str, locator: Locator) -> Result<()> {
+    /// `progress` 是读到全书的几分之几；阅读器还没排完全书、算不出来时给 None，保留上次存的。
+    pub fn save_progress(&self, id: &str, locator: Locator, progress: Option<f64>) -> Result<()> {
         self.db.execute(
-            "UPDATE books SET spine_index = ?2, char_offset = ?3 WHERE id = ?1",
-            params![id, locator.spine_index, locator.char_offset],
+            "UPDATE books SET spine_index = ?2, char_offset = ?3, progress = COALESCE(?4, progress)
+             WHERE id = ?1",
+            params![id, locator.spine_index, locator.char_offset, progress],
         )?;
         Ok(())
     }
