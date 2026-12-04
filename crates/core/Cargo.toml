@@ -7,10 +7,15 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 imagesize.workspace = true
+percent-encoding.workspace = true
 quick-xml.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 unicode-linebreak.workspace = true
+ureq.workspace = true
+url.workspace = true
 zip.workspace = true
 
 [lints]
