@@ -6,7 +6,6 @@ use gpui::{
 };
 
 use super::{HEADER_Y, NOTICE, Overlay, Reader, centered_line};
-use crate::theme::Theme;
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -42,7 +41,6 @@ impl Reader {
                 }
             }
         };
-        let bookmarked = self.is_bookmarked();
         let position = self
             .page_number(self.at)
             .zip(self.total_pages())
@@ -58,10 +56,10 @@ impl Reader {
             .inset_0()
             .opacity(presence)
             .child(
-                glass_button("close", BUTTON, theme)
+                glass_button("close", BUTTON, theme.dark)
                     .left(px(BUTTON_CENTER_X - BUTTON / 2.0))
                     .top(px(HEADER_Y - BUTTON / 2.0))
-                    .child(icon("close", 20.0, chrome_icon(theme))),
+                    .child(icon("close", 20.0, chrome_icon(theme.dark))),
             )
             .child(
                 centered_line(HEADER_Y, 15.0)
@@ -69,20 +67,7 @@ impl Reader {
                     .text_color(theme.muted())
                     .child(status),
             )
-            .child(
-                glass_button("bookmark", BUTTON, theme)
-                    .left(px(width - BUTTON_CENTER_X - BUTTON / 2.0))
-                    .top(px(HEADER_Y - BUTTON / 2.0))
-                    .on_click(cx.listener(|reader, _, _, cx| {
-                        reader.toggle_bookmark();
-                        cx.notify();
-                    }))
-                    .child(if bookmarked {
-                        icon("bookmark.fill", 24.0, rgb(BOOKMARK_RED))
-                    } else {
-                        icon("bookmark", 24.0, chrome_icon(theme))
-                    }),
-            )
+            .child(self.bookmark_button(width, cx))
             .child(
                 div()
                     .absolute()
@@ -107,7 +92,7 @@ impl Reader {
                     .child(label)
             }))
             .child(
-                glass_button("more", MORE_BUTTON, theme)
+                glass_button("more", MORE_BUTTON, theme.dark)
                     .left(px(width - 440.0 + MORE_CENTER.0 - MORE_BUTTON / 2.0))
                     .top(px(bottom + MORE_CENTER.1 - MORE_BUTTON / 2.0))
                     .on_click(cx.listener(|reader, _, _, cx| {
@@ -119,7 +104,7 @@ impl Reader {
                         reader.set_overlay(next);
                         cx.notify();
                     }))
-                    .child(icon("ellipsis", 22.0, chrome_icon(theme))),
+                    .child(icon("ellipsis", 22.0, chrome_icon(theme.dark))),
             )
     }
 
@@ -191,7 +176,7 @@ impl Reader {
                     .child(
                         row("menu-contents")
                             .on_click(cx.listener(|reader, _, _, cx| {
-                                reader.set_overlay(Overlay::Contents);
+                                reader.open_contents();
                                 cx.notify();
                             }))
                             .child(icon("contents", 22.0, label))
@@ -225,10 +210,29 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// 书签按钮：界面栏和设置面板打开时都在右上角。
+    pub(super) fn bookmark_button(&self, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let dark = self.theme().dark;
+        glass_button("bookmark", BUTTON, dark)
+            .left(px(width - BUTTON_CENTER_X - BUTTON / 2.0))
+            .top(px(HEADER_Y - BUTTON / 2.0))
+            .on_click(cx.listener(|reader, _, _, cx| {
+                reader.toggle_bookmark();
+                cx.notify();
+            }))
+            .child(if self.is_bookmarked() {
+                icon("bookmark.fill", 24.0, rgb(BOOKMARK_RED))
+            } else {
+                icon("bookmark", 24.0, chrome_icon(dark))
+            })
+    }
+}
+
 /// 界面栏上的圆形按钮。iOS 26 的 Liquid Glass 要原生视图，第一阶段用 GPUI 画：
 /// 录屏里玻璃比页面略亮，边上一圈细暗边，几乎没有投影。
-pub(super) fn glass_button(id: &'static str, size: f32, theme: &Theme) -> Stateful<Div> {
-    let (fill, rim) = if theme.dark {
+pub(super) fn glass_button(id: &'static str, size: f32, dark: bool) -> Stateful<Div> {
+    let (fill, rim) = if dark {
         (rgba(0xFFFFFF24), rgba(0xFFFFFF1F))
     } else {
         (rgba(0xFFFFFFE6), rgba(0x00000017))
@@ -245,7 +249,7 @@ pub(super) fn glass_button(id: &'static str, size: f32, theme: &Theme) -> Statef
         .border_1()
         .border_color(rim)
         .shadow(vec![BoxShadow {
-            color: gpui::hsla(0.0, 0.0, 0.0, if theme.dark { 0.20 } else { 0.05 }),
+            color: gpui::hsla(0.0, 0.0, 0.0, if dark { 0.20 } else { 0.05 }),
             offset: gpui::point(px(0.0), px(1.0)),
             blur_radius: px(6.0),
             spread_radius: px(0.0),
@@ -258,12 +262,8 @@ pub(super) fn icon(name: &'static str, size: f32, color: Rgba) -> impl IntoEleme
     svg().path(name).size(px(size)).text_color(color)
 }
 
-pub(super) fn chrome_icon(theme: &Theme) -> Rgba {
-    if theme.dark {
-        rgb(0xEDEDEF)
-    } else {
-        rgb(0x1C1C1E)
-    }
+pub(super) fn chrome_icon(dark: bool) -> Rgba {
+    if dark { rgb(0xEDEDEF) } else { rgb(0x1C1C1E) }
 }
 
 pub(super) fn with_alpha(color: u32, alpha: f32) -> Rgba {

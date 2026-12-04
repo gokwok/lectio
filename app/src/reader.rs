@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use gpui::{
     App, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Hitbox, HitboxBehavior, Image,
-    ImageFormat, IntoElement, Render, SharedString, SpringConfig, SpringState, Task, TextRun,
-    TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font, img,
-    point, prelude::*, px,
+    ImageFormat, IntoElement, Render, ScrollHandle, SharedString, SpringConfig, SpringState, Task,
+    TextRun, TextSystem, TouchDragEvent, TouchPhase, Window, WindowTextSystem, canvas, div, font,
+    img, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
@@ -56,6 +56,13 @@ pub enum Overlay {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentsTab {
+    Chapters,
+    Bookmarks,
+    Highlights,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Position {
     spine: usize,
@@ -97,8 +104,13 @@ struct ChapterLayout {
 
 pub struct Reader {
     title: SharedString,
+    /// 目录项的标题和它指向的 spine 项。
+    toc: Vec<(SharedString, usize)>,
+    toc_scroll: ScrollHandle,
     epub: Arc<Mutex<Epub>>,
     serif_family: SharedString,
+    /// 西文衬线：Paper 主题名和目录空状态的标题用它（Apple 用的是 New York）。
+    display_serif: SharedString,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     images: HashMap<String, Arc<Image>>,
     layout_key: Option<LayoutKey>,
@@ -113,6 +125,7 @@ pub struct Reader {
     overlay: Overlay,
     overlay_from: Overlay,
     overlay_changed: Instant,
+    contents_tab: ContentsTab,
     theme: usize,
     font_step: usize,
     bookmarks: Vec<Locator>,
@@ -122,23 +135,36 @@ pub struct Reader {
 impl Reader {
     pub fn open(path: &Path, cx: &App) -> Result<Reader> {
         let epub = Epub::open(path)?;
-        // iOS 模拟器没有预装宋体（Songti SC 要从网络下载），这时衬线主题退回苹方。
-        let serif_family = if cx
-            .text_system()
-            .all_font_names()
+        let toc = epub
+            .toc
             .iter()
-            .any(|name| name == "Songti SC")
-        {
+            .filter_map(|entry| {
+                let spine = epub.spine.iter().position(|item| item.href == entry.href)?;
+                Some((SharedString::from(entry.title.clone()), spine))
+            })
+            .collect();
+        let names = cx.text_system().all_font_names();
+        let has = |family: &str| names.iter().any(|name| name == family);
+        // iOS 模拟器没有预装宋体（Songti SC 要从网络下载），这时衬线主题退回苹方。
+        let serif_family = if has("Songti SC") {
             "Songti SC"
         } else {
             "PingFang SC"
         };
+        // New York 在 iOS 上是隐藏的系统字体，族名带点。
+        let display_serif = [".New York", "New York", "Georgia", "Times New Roman"]
+            .into_iter()
+            .find(|family| has(family))
+            .unwrap_or("PingFang SC");
         let now = Instant::now();
         Ok(Reader {
             title: epub.title.clone().into(),
             chapters: vec![None; epub.spine.len()],
+            toc,
+            toc_scroll: ScrollHandle::new(),
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
+            display_serif: display_serif.into(),
             images: HashMap::new(),
             layout_key: None,
             generation: 0,
@@ -160,6 +186,7 @@ impl Reader {
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
+            contents_tab: ContentsTab::Chapters,
             theme: DEFAULT_THEME,
             font_step: DEFAULT_FONT_STEP,
             bookmarks: Vec::new(),
@@ -227,6 +254,38 @@ impl Reader {
                 char_offset: page.start,
             };
         }
+    }
+
+    /// 跳到书里某处。那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
+    fn jump_to(&mut self, locator: Locator) {
+        let page = self
+            .pages(locator.spine_index)
+            .map_or(0, |pages| page_for(pages, locator.char_offset));
+        self.at = Position {
+            spine: locator.spine_index,
+            page,
+        };
+        self.anchor = locator;
+        self.turn.offset = 0.0;
+        self.turn.velocity = 0.0;
+        self.turn.settling = false;
+    }
+
+    /// 当前页所在的目录项：spine 不超过当前页的最后一项。
+    fn current_toc(&self) -> Option<usize> {
+        self.toc
+            .iter()
+            .rposition(|(_, spine)| *spine <= self.at.spine)
+    }
+
+    fn open_contents(&mut self) {
+        self.contents_tab = ContentsTab::Chapters;
+        // 让当前章停在列表第三行，上面露出前两章。行高固定，直接算偏移：
+        // `scroll_to_top_of_item` 用的是上一帧的行位置，面板正往上滑时会算错。
+        let rows_above = self.current_toc().unwrap_or(0).saturating_sub(2);
+        self.toc_scroll
+            .set_offset(point(px(0.0), px(-(rows_above as f32) * contents::ROW)));
+        self.set_overlay(Overlay::Contents);
     }
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
