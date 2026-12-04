@@ -12,6 +12,7 @@ fn main() {
         gpui_platform::current_platform(true).text_system(),
     ));
     open_book_paginate_and_jump(&text_system);
+    paginate_whole_book_like_apple_books(&text_system);
     eprintln!("reading: ok");
 }
 
@@ -26,27 +27,7 @@ fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
         .unwrap()
         .offset;
 
-    let fonts = [
-        font("PingFang SC"),
-        Font {
-            weight: FontWeight::SEMIBOLD,
-            ..font("PingFang SC")
-        },
-    ];
-    let mut shape = shaper(text_system, &fonts);
-    let spec = |font_size: f32| PageSpec {
-        content: Rect {
-            x: 19.0,
-            y: 114.0,
-            width: 402.0,
-            height: 765.0,
-        },
-        font_size,
-        line_height: 1.617,
-        paragraph_spacing: 0.63,
-        body_font: 0,
-        heading_font: 1,
-    };
+    let mut shape = shaper(text_system, calm_fonts());
 
     let regular = spec(20.2);
     let pages = layout_chapter(&blocks, &regular, &mut shape);
@@ -76,6 +57,81 @@ fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
     check_pages(&more_pages, &larger, &text);
     let page = page_for(&more_pages, target);
     assert!(more_pages[page].start <= target && target < more_pages[page].end);
+}
+
+/// 全书按 App 的默认版式（Calm 主题、20.2pt）分页，章首页码和总页数与 Apple 图书一致。
+/// 页码来自录屏第 29–32 秒的目录；第 19–36、52–53 章在滚动中没露出来。
+fn paginate_whole_book_like_apple_books(text_system: &Arc<TextSystem>) {
+    // 每段是录屏里连续露出的几章：(第一章的编号, 各章的首页页码)。
+    let apple_starts: [(usize, &[usize]); 3] = [
+        (
+            1,
+            &[
+                3, 20, 30, 40, 49, 60, 70, 81, 93, 104, 115, 126, 136, 146, 156, 167, 176, 186,
+            ],
+        ),
+        (
+            37,
+            &[
+                384, 393, 402, 412, 422, 433, 442, 452, 462, 472, 482, 493, 503, 513, 522,
+            ],
+        ),
+        (
+            54,
+            &[
+                553, 565, 575, 585, 595, 605, 615, 624, 634, 644, 654, 664, 674, 685, 695,
+            ],
+        ),
+    ];
+    let mut book = Epub::open(&local_fixture("mowang-vol1.epub")).unwrap();
+    let mut shape = shaper(text_system, calm_fonts());
+    let spec = spec(20.2);
+    let mut starts = Vec::new();
+    let mut next_page = 1;
+    for spine in 0..book.spine.len() {
+        let blocks = load_chapter(&mut book, spine).unwrap();
+        starts.push(next_page);
+        next_page += layout_chapter(&blocks, &spec, &mut shape).len();
+    }
+    // spine 0 是封面，1 是扉页，第 n 章在 spine n + 1。
+    let mismatches: Vec<String> = apple_starts
+        .iter()
+        .flat_map(|(first, pages)| (*first..).zip(pages.iter()))
+        .filter(|&(chapter, &page)| starts[chapter + 1] != page)
+        .map(|(chapter, page)| format!("第{chapter}章 {} ≠ {page}", starts[chapter + 1]))
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "章首页码和 Apple 图书不同：{mismatches:?}"
+    );
+    assert_eq!(next_page - 1, 702, "全书页数");
+}
+
+/// App 的版心：440×956pt 的 Pro Max 屏幕去掉页边（见 app/src/reader.rs）。
+fn spec(font_size: f32) -> PageSpec {
+    PageSpec {
+        content: Rect {
+            x: 19.0,
+            y: 114.0,
+            width: 402.0,
+            height: 765.0,
+        },
+        font_size,
+        line_height: 1.617,
+        paragraph_spacing: 0.63,
+        body_font: 0,
+        heading_font: 1,
+    }
+}
+
+fn calm_fonts() -> [Font; 2] {
+    [
+        font("PingFang SC"),
+        Font {
+            weight: FontWeight::SEMIBOLD,
+            ..font("PingFang SC")
+        },
+    ]
 }
 
 /// 每个字形都在正文区里，页与页的字符区间首尾相接，行首行尾没有违反避头尾的标点。
@@ -144,9 +200,11 @@ fn chapter_text(blocks: &[Block]) -> Vec<char> {
     text
 }
 
-fn shaper(text_system: &Arc<TextSystem>, fonts: &[Font]) -> impl FnMut(&str, usize, f32) -> Shaped {
+fn shaper(
+    text_system: &Arc<TextSystem>,
+    fonts: [Font; 2],
+) -> impl FnMut(&str, usize, f32) -> Shaped + use<> {
     let window_text_system = WindowTextSystem::new(text_system.clone());
-    let fonts = fonts.to_vec();
     move |text, font, size| {
         let run = TextRun {
             len: text.len(),

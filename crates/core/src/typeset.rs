@@ -510,7 +510,10 @@ impl Pager {
         self.y += line.height;
     }
 
-    /// 段落可以跨页，但页底至少留 `ORPHANS` 行、页顶至少接 `WIDOWS` 行。
+    /// 段落可以跨页，页底至少留 `ORPHANS` 行。页顶不足 `WIDOWS` 行时从页底挪几行下去，
+    /// 但不让页底因此少于 `ORPHANS` 行，挪不动就留着寡行。这是 WebKit 的做法
+    /// （RenderBlockFlow 处理 widows 时 `numLinesAvailable <= 0` 就放弃），Apple 图书按它分页：
+    /// 三行的段落遇到页底只剩两行时拆成 2+1，而不是整段推到下一页。
     fn place_paragraph(&mut self, lines: Vec<Line>) {
         let mut lines = lines.into_iter().peekable();
         let mut remaining = lines.len();
@@ -519,8 +522,9 @@ impl Pager {
             let fit = (self.room() / line_height + 0.001).floor().max(0.0) as usize;
             let take = if fit >= remaining {
                 remaining
-            } else if fit.min(remaining.saturating_sub(WIDOWS)) >= ORPHANS {
-                fit.min(remaining - WIDOWS)
+            } else if fit >= ORPHANS {
+                let widow_shortfall = WIDOWS.saturating_sub(remaining - fit);
+                fit - widow_shortfall.min(fit - ORPHANS)
             } else if self.is_empty() {
                 fit.max(1)
             } else {
