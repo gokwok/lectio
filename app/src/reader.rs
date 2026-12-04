@@ -626,6 +626,8 @@ impl Reader {
 
     /// 跳到书里某处。那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
     fn jump_to(&mut self, locator: Locator) {
+        // 跳走了，跳之前记着的点按不再翻。
+        self.waiting.clear();
         self.anchor = locator;
         self.place();
         self.turn.offset = 0.0;
@@ -687,6 +689,7 @@ impl Reader {
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.waiting.clear();
         let generation = self.generation;
         let spine_count = self.chapters.len();
         let first = self.anchor.spine_index;
