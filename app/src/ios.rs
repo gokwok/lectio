@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_ios::StatusBarContentStyle;
 use objc2::encode::{Encode, Encoding};
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{msg_send, sel};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 static STATUS_BAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 static STATUS_BAR_LIGHT: AtomicBool = AtomicBool::new(false);
@@ -67,6 +69,29 @@ pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) {
     if hidden_changed || light_changed {
         // 它会让每个窗口的控制器调用 setNeedsStatusBarAppearanceUpdate，顺带重新读取 prefersStatusBarHidden。
         gpui_ios::ios::set_status_bar_style(style);
+    }
+}
+
+/// 轻的一下触感（UIImpactFeedbackStyleLight）。生成器挂在 GPUI 的视图上，
+/// 这是 iOS 17.5 起取代 `initWithStyle:` 的写法。
+pub fn light_impact(window: &gpui::Window) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+        return;
+    };
+    let Some(class) = AnyClass::get(c"UIImpactFeedbackGenerator") else {
+        return;
+    };
+    const LIGHT: isize = 0;
+    unsafe {
+        let view = handle.ui_view.cast::<AnyObject>().as_ref();
+        let generator: Option<Retained<AnyObject>> =
+            msg_send![class, feedbackGeneratorWithStyle: LIGHT, forView: view];
+        if let Some(generator) = generator {
+            let _: () = msg_send![&generator, impactOccurred];
+        }
     }
 }
 

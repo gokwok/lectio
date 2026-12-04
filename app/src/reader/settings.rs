@@ -92,6 +92,9 @@ impl Reader {
                     .inset_0()
                     .occlude()
                     .on_click(cx.listener(|reader, _, _, cx| {
+                        if reader.sheet_sliding() {
+                            return;
+                        }
                         reader.set_overlay(Overlay::None);
                         cx.notify();
                     })),

@@ -427,6 +427,12 @@ impl Reader {
         self.overlay_changed = Instant::now();
     }
 
+    /// 面板（目录、设置）滑动的这段时间里点背景不关面板：连点打开它的按钮时，
+    /// 后一下会落在刚出现的背景上，把面板又关掉。
+    fn sheet_sliding(&self) -> bool {
+        self.overlay_changed.elapsed() < SHEET
+    }
+
     /// 某一层（界面栏、菜单、目录、设置）此刻显现了多少，0 到 1，过渡期间按 ease-out 走完 `duration`。
     fn presence(&self, now: Instant, duration: Duration, visible: impl Fn(Overlay) -> bool) -> f32 {
         let t = (now.duration_since(self.overlay_changed).as_secs_f32() / duration.as_secs_f32())

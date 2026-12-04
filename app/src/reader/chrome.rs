@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, svg,
 };
 
-use super::{HEADER_Y, NOTICE, Overlay, Reader, centered_line};
+use super::{FADE, HEADER_Y, NOTICE, Overlay, Reader, centered_line};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -28,18 +28,23 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme();
-        let status: SharedString = match &self.notice {
-            Some((notice, since)) if now.duration_since(*since) < NOTICE => notice.clone(),
-            _ => {
-                let left = self
-                    .pages(self.at.spine)
-                    .map_or(0, |pages| pages.len().saturating_sub(self.at.page + 1));
-                match left {
-                    0 => self.title.clone(),
-                    1 => "1 page left in chapter".into(),
-                    n => format!("{n} pages left in chapter").into(),
-                }
+        let left = self
+            .pages(self.at.spine)
+            .map_or(0, |pages| pages.len().saturating_sub(self.at.page + 1));
+        let status: SharedString = match left {
+            0 => self.title.clone(),
+            1 => "1 page left in chapter".into(),
+            n => format!("{n} pages left in chapter").into(),
+        };
+        // 书签提示和"还剩几页"在同一处交叉淡入淡出：进来、离开各用 FADE，中间停 NOTICE。
+        let (notice, notice_opacity) = match &self.notice {
+            Some((notice, since)) => {
+                let age = now.duration_since(*since).as_secs_f32();
+                let fade = FADE.as_secs_f32();
+                let leaving = (NOTICE.as_secs_f32() + fade - age) / fade;
+                (notice.clone(), (age / fade).min(leaving).clamp(0.0, 1.0))
             }
+            None => (SharedString::default(), 0.0),
         };
         let position = self
             .page_number(self.at)
@@ -65,7 +70,15 @@ impl Reader {
                 centered_line(HEADER_Y, 15.0)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted())
+                    .opacity(1.0 - notice_opacity)
                     .child(status),
+            )
+            .child(
+                centered_line(HEADER_Y, 15.0)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted())
+                    .opacity(notice_opacity)
+                    .child(notice),
             )
             .child(self.bookmark_button(width, cx))
             .child(
@@ -217,8 +230,12 @@ impl Reader {
         glass_button("bookmark", BUTTON, dark)
             .left(px(width - BUTTON_CENTER_X - BUTTON / 2.0))
             .top(px(HEADER_Y - BUTTON / 2.0))
-            .on_click(cx.listener(|reader, _, _, cx| {
+            .on_click(cx.listener(|reader, _, window, cx| {
                 reader.toggle_bookmark();
+                #[cfg(target_os = "ios")]
+                crate::ios::light_impact(window);
+                #[cfg(not(target_os = "ios"))]
+                let _ = window;
                 cx.notify();
             }))
             .child(if self.is_bookmarked() {

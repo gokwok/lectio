@@ -60,6 +60,9 @@ impl Reader {
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.15 * presence))
                     .occlude()
                     .on_click(cx.listener(|reader, _, _, cx| {
+                        if reader.sheet_sliding() {
+                            return;
+                        }
                         reader.set_overlay(Overlay::None);
                         cx.notify();
                     })),
