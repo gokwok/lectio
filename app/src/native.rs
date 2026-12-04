@@ -60,6 +60,7 @@ mod customize;
 pub use customize::{Customize, Preview, close_customize, open_customize, update_customize};
 
 pub mod highlights;
+pub mod selection;
 
 #[derive(Clone, Debug)]
 pub enum Event {

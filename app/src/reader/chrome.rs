@@ -248,6 +248,7 @@ impl Reader {
                 }
             }
             Event::SelectionAction(selection, action) => {
+                self.clear_selection();
                 if let Err(error) = self.selection_action(action, selection, cx) {
                     eprintln!("lectio: 选区操作失败：{error:#}");
                 }

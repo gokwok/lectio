@@ -195,7 +195,9 @@ impl Reader {
         }
         let in_place = self.curl.installed == Some(keys);
         native::set_curl_capture(
-            in_place && matches!(self.overlay, Overlay::None | Overlay::Chrome),
+            in_place
+                && matches!(self.overlay, Overlay::None | Overlay::Chrome)
+                && self.selecting.is_none(),
         );
         if !in_place {
             return;

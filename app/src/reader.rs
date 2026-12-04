@@ -31,6 +31,8 @@ pub use highlights::SelectionAction;
 #[cfg(target_os = "ios")]
 mod probe;
 mod search;
+#[cfg(target_os = "ios")]
+mod selection;
 
 /// 录屏第 73.5 秒的字号刻度有 15 点，开始时在第 5 档：20.2pt 是第 5 档，往上的档按大约一成递增。
 pub const FONT_SIZES: [f32; 15] = [
@@ -268,8 +270,8 @@ pub struct Reader {
     surroundings_dark: bool,
     bookmarks: Vec<Bookmark>,
     highlights: Vec<highlights::Annotation>,
-    #[cfg(all(target_os = "ios", debug_assertions))]
-    debug_selection: Option<highlights::DebugSelection>,
+    #[cfg(target_os = "ios")]
+    selecting: Option<selection::Selecting>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
     font_changed: Option<Instant>,
@@ -358,14 +360,7 @@ impl Reader {
             .map(|&(name, family)| (name.into(), family.into()))
             .collect();
         let now = Instant::now();
-        #[cfg(all(target_os = "ios", debug_assertions))]
-        let debug_selection = highlights::DebugSelection::from_env()
-            .filter(|debug| debug.selection.spine_index() < epub.spine.len());
         let anchor = saved;
-        #[cfg(all(target_os = "ios", debug_assertions))]
-        let anchor = debug_selection
-            .as_ref()
-            .map_or(anchor, |debug| debug.selection.start_locator());
         Ok(Reader {
             library,
             book_id,
@@ -419,8 +414,8 @@ impl Reader {
             surroundings_dark: false,
             bookmarks,
             highlights,
-            #[cfg(all(target_os = "ios", debug_assertions))]
-            debug_selection,
+            #[cfg(target_os = "ios")]
+            selecting: None,
             notice: None,
             font_changed: None,
             guide: None,
@@ -1287,6 +1282,11 @@ impl Reader {
                 }
                 #[cfg(target_os = "ios")]
                 crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
+                #[cfg(target_os = "ios")]
+                if self.grab_handle(x, f32::from(event.position.y), now) {
+                    cx.notify();
+                    return;
+                }
                 // 按下时不停住正在走的翻页：这次触摸成了点按或拖动，才让它落定（见 `tap` 和下面的 Moved）。
                 // Scroll 的惯性滚动则和系统一样一按就停，这一下不算点按。
                 let stopped = self.scrolling && self.scroll.velocity.abs() > 50.0;
@@ -1296,7 +1296,11 @@ impl Reader {
                 let hold = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(LONG_PRESS).await;
                     let _ = this.update(cx, |reader, cx| {
-                        let Some(drag) = reader.turn.drag.as_ref().filter(|drag| !drag.moved)
+                        let Some(drag) = reader
+                            .turn
+                            .drag
+                            .as_ref()
+                            .filter(|drag| !drag.moved && reader.held.is_none())
                         else {
                             return;
                         };
@@ -1315,12 +1319,25 @@ impl Reader {
                 });
             }
             TouchPhase::Moved => {
+                #[cfg(target_os = "ios")]
+                if self.holds_handle() {
+                    self.drag_handle(x, f32::from(event.position.y));
+                    cx.notify();
+                    return;
+                }
                 if self.held.is_some() {
                     self.long_press(Press::Moved, event.position);
                     cx.notify();
                     return;
                 }
                 let y = f32::from(event.position.y);
+                // 选区开着时拖动翻页或滚动，选区就去掉。
+                #[cfg(target_os = "ios")]
+                if self.turn.drag.as_ref().is_some_and(|drag| {
+                    !drag.moved && (x - drag.start_x).hypot(y - drag.start_y) > TOUCH_SLOP
+                }) {
+                    self.clear_selection();
+                }
                 let scrolling = self.scrolling;
                 let drags_pages = self.drags_pages() && !scrolling;
                 let Some(drag) = self.turn.drag.as_mut() else {
@@ -1368,6 +1385,12 @@ impl Reader {
                 };
             }
             TouchPhase::Ended => {
+                #[cfg(target_os = "ios")]
+                if self.holds_handle() {
+                    self.release_handle();
+                    cx.notify();
+                    return;
+                }
                 let Some(drag) = self.turn.drag.take() else {
                     return;
                 };
@@ -1418,6 +1441,10 @@ impl Reader {
                 }
             }
             TouchPhase::Cancelled => {
+                #[cfg(target_os = "ios")]
+                if self.holds_handle() {
+                    self.release_handle();
+                }
                 if self.held.is_some() {
                     self.long_press(Press::Ended, event.position);
                 }
@@ -1442,7 +1469,8 @@ impl Reader {
         }
         match self.held {
             Some(Held::Guide) if press != Press::Ended => self.guide_to(y),
-            Some(Held::Text) => self.press_text(press, position),
+            #[cfg(target_os = "ios")]
+            Some(Held::Text) => self.press_text(press, f32::from(position.x), y),
             _ => {}
         }
         if press == Press::Ended {
@@ -1450,14 +1478,21 @@ impl Reader {
         }
     }
 
-    /// 长按正文。文本选择接在这里：每种翻页方式下，长按、按住后的拖动和抬起都会带着窗口逻辑点来到这里。
-    fn press_text(&mut self, _press: Press, _position: Point<Pixels>) {}
-
     /// 点左三分之一翻回上一页，右三分之一翻到下一页，中间显示或收起界面栏；Scroll 时点哪里都是显示或收起界面栏
     /// （录屏没有演示 Scroll，照 Apple 图书滚动时不按页翻的做法）。
     /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；
     /// 点下面或右页边，下移一行；点在引导条上，显示或收起界面栏。界面栏不因此收起（录屏第 19.7–21.7 秒）。
     fn tap(&mut self, x: f32, y: f32) {
+        // 选区开着时点哪里都只是去掉选区（录屏第 100.5–103.5 秒）；点在高亮上出它的颜色条，不翻页。
+        #[cfg(target_os = "ios")]
+        if self.selecting.is_some() {
+            self.clear_selection();
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        if self.open_highlight_actions(x, y) {
+            return;
+        }
         if let Some((top, bottom)) = self.guided_band() {
             if x < MARGIN_X {
                 self.move_guide(false);
@@ -1994,8 +2029,9 @@ impl Render for Reader {
             }
             let bookmark = shown.max(on_page);
             crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
-            #[cfg(debug_assertions)]
-            self.drive_debug_selection(cx);
+            if self.drive_selection(now) {
+                window.request_animation_frame();
+            }
             self.drive_curl(window, cx);
             if self.overlay == Overlay::Contents {
                 crate::native::update_contents(&self.native_contents());
@@ -2071,6 +2107,10 @@ impl Render for Reader {
         let scroll_view = self
             .scrolling
             .then(|| self.scroll_view(folio, strength, guide, window, cx));
+        #[cfg(target_os = "ios")]
+        let selection_paint = Some(self.selection_paint());
+        #[cfg(not(target_os = "ios"))]
+        let selection_paint: Option<Vec<Paint>> = None;
 
         div()
             .size_full()
@@ -2101,6 +2141,9 @@ impl Render for Reader {
                     .opacity(text_opacity)
                     .child(view)
             }))
+            .when_some(selection_paint, |root, paint| {
+                root.child(page_view(offset, 0.0, width, height, paint))
+            })
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))
