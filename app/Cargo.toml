@@ -12,6 +12,7 @@ gpui_platform.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_ios.workspace = true
+objc2.workspace = true
 
 [lints]
 workspace = true
