@@ -2543,7 +2543,7 @@ fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
         if turn == current {
             item.setState(UIMenuElementState::On);
         }
-        if matches!(turn, PageTurn::FastFade | PageTurn::Scroll) {
+        if turn == PageTurn::Scroll {
             item.setAttributes(UIMenuElementAttributes::Disabled);
         }
         Retained::into_super(item)

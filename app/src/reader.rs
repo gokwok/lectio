@@ -45,6 +45,8 @@ const PARAGRAPH_SPACING: f32 = 0.63;
 const HEADER_Y: f32 = 84.0;
 const FOLIO_Y: f32 = 906.0;
 
+/// Fast Fade 一次翻页的淡变时长。录屏没有演示 Fast Fade，按 Apple 图书的实际手感取 100–150ms 的中间。
+const FAST_FADE: Duration = Duration::from_millis(120);
 /// 翻页的弹簧：接近临界阻尼，约 0.3 秒到位，松手时的速度原样带进来。
 const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
 /// 界面栏、书签提示和字号刻度的淡入淡出。
@@ -112,6 +114,8 @@ struct Turn {
     drag: Option<Drag>,
     settling: bool,
     last_frame: Instant,
+    /// Fast Fade 时正在淡出的那一页、它上面引导条那一行的首字偏移和开始淡变的时刻。
+    faded_from: Option<(Position, usize, Instant)>,
 }
 
 struct Drag {
@@ -247,6 +251,7 @@ impl Reader {
                 drag: None,
                 settling: false,
                 last_frame: now,
+                faded_from: None,
             },
             page_width: 440.0,
             page_height: 956.0,
@@ -525,6 +530,15 @@ impl Reader {
         if by_hand && self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
         }
+        if self.page_turn == PageTurn::FastFade {
+            // 上一次淡变还没走完就又点了：从此刻显示的新页接着淡到再下一页。
+            let from = (self.at, self.guide.unwrap_or(self.guide_toggled.1));
+            if self.land(forward) {
+                self.turn.faded_from = Some((from.0, from.1, Instant::now()));
+                self.save_progress();
+            }
+            return;
+        }
         #[cfg(target_os = "ios")]
         if self.page_turn == PageTurn::Curl {
             self.queue_curl(forward);
@@ -569,9 +583,14 @@ impl Reader {
         true
     }
 
-    /// 拖动是不是拖着页面横滑。卷页时拖动归 UIKit 的翻页控制器；它还没接管的那几帧里拖动不翻页。
+    /// 拖动是不是拖着页面横滑。卷页时拖动归 UIKit 的翻页控制器，Mac 上的调试窗口没有卷页，照横滑；
+    /// Fast Fade 的页面不跟手，松手时按扫的方向淡到相邻一页。
     fn drags_pages(&self) -> bool {
-        cfg!(not(target_os = "ios")) || self.page_turn == PageTurn::Slide
+        match self.page_turn {
+            PageTurn::Slide | PageTurn::Scroll => true,
+            PageTurn::Curl => cfg!(not(target_os = "ios")),
+            PageTurn::FastFade => false,
+        }
     }
 
     /// 点按或拖动翻页时界面栏随之收起；引导条走到页头页尾带出来的翻页不收。
@@ -697,19 +716,21 @@ impl Reader {
                         drag.guide = true;
                         return;
                     }
-                    if !drags_pages {
-                        return;
-                    }
-                    // 和 Apple 图书一样，翻页途中开始的拖动先让上一页落定，再从这里拖：
-                    // 残留的位移若带进来，松手时会被当成反方向的拖动。
                     drag.moved = true;
-                    self.turn.offset = 0.0;
-                    self.turn.velocity = 0.0;
-                    self.turn.settling = false;
+                    if drags_pages {
+                        // 和 Apple 图书一样，翻页途中开始的拖动先让上一页落定，再从这里拖：
+                        // 残留的位移若带进来，松手时会被当成反方向的拖动。
+                        self.turn.offset = 0.0;
+                        self.turn.velocity = 0.0;
+                        self.turn.settling = false;
+                    }
                 }
                 drag.samples.push((now, x));
                 drag.samples
                     .retain(|(time, _)| now.duration_since(*time) < Duration::from_millis(100));
+                if !drags_pages {
+                    return;
+                }
                 let raw = dx;
                 let open = if raw < 0.0 {
                     self.step(self.at, true).is_some()
@@ -739,12 +760,21 @@ impl Reader {
                         }
                         _ => 0.0,
                     };
-                    let offset = self.turn.offset;
+                    // 页面不跟手时，扫过的距离代替页面的位移。
+                    let offset = if self.drags_pages() {
+                        self.turn.offset
+                    } else {
+                        drag.samples.last().map_or(0.0, |(_, x)| x - drag.start_x)
+                    };
                     let width = self.page_width;
-                    if offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0) {
-                        self.turn_page_by_hand(true, velocity);
-                    } else if offset > 0.0 && (offset > width * 0.25 || velocity > 300.0) {
-                        self.turn_page_by_hand(false, velocity);
+                    let forward = offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0);
+                    let backward = offset > 0.0 && (offset > width * 0.25 || velocity > 300.0);
+                    if !self.drags_pages() {
+                        if forward || backward {
+                            self.turn(forward, true);
+                        }
+                    } else if forward || backward {
+                        self.turn_page_by_hand(forward, velocity);
                     } else {
                         self.turn.velocity = velocity;
                         self.turn.settling = true;
@@ -1098,6 +1128,11 @@ impl Render for Reader {
 
         let now = Instant::now();
         let turning = self.advance_turn(now);
+        let faded = self
+            .turn
+            .faded_from
+            .filter(|(_, _, started)| now.duration_since(*started) < FAST_FADE);
+        let turning = turning || faded.is_some();
         let fading = now.duration_since(self.overlay_changed) < FADE
             || now.duration_since(self.guide_toggled.0) < FADE;
         let noticing = self
@@ -1131,7 +1166,12 @@ impl Render for Reader {
                 matches!(o, Overlay::Chrome | Overlay::Settings)
             });
             let on_page = if self.overlay == Overlay::None && self.is_bookmarked() {
-                (1.0 - (self.turn.offset.abs() / width).min(1.0)) * self.curl_bookmark(now)
+                let fade_in = faded.map_or(1.0, |(_, _, started)| {
+                    now.duration_since(started).as_secs_f32() / FAST_FADE.as_secs_f32()
+                });
+                (1.0 - (self.turn.offset.abs() / width).min(1.0))
+                    * self.curl_bookmark(now)
+                    * fade_in
             } else {
                 0.0
             };
@@ -1185,7 +1225,27 @@ impl Render for Reader {
         {
             pages.push((next, offset + width, band(text_lines(next).next())));
         }
+        // Fast Fade：淡出的那一页垫在下面，新的一页连同底色按进度盖上来。
+        let mut fading_in = None;
+        if let Some((from, from_guide, started)) = faded {
+            let progress = now.duration_since(started).as_secs_f32() / FAST_FADE.as_secs_f32();
+            fading_in = Some((pages.remove(0), progress));
+            pages = vec![(
+                from,
+                0.0,
+                band(
+                    self.page(from)
+                        .and_then(|page| guided_line(page, from_guide)),
+                ),
+            )];
+        }
         let folio = 1.0 - chrome;
+        let mark_on = |at: Position| {
+            self.mark
+                .as_ref()
+                .filter(|(spine, _)| *spine == at.spine)
+                .map(|(_, range)| range.clone())
+        };
 
         div()
             .size_full()
@@ -1193,17 +1253,17 @@ impl Render for Reader {
             .overflow_hidden()
             .bg(theme.background())
             .children(pages.into_iter().map(|(at, dx, band)| {
-                let mark = self
-                    .mark
-                    .as_ref()
-                    .filter(|(spine, _)| *spine == at.spine)
-                    .map(|(_, range)| range.clone());
-                page_view(
-                    dx,
-                    width,
-                    height,
-                    self.page_paint(at, folio, band, mark, window, cx),
-                )
+                let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
+                page_view(dx, width, height, paint)
+            }))
+            .children(fading_in.map(|((at, dx, band), progress)| {
+                let paint = self.page_paint(at, folio, band, mark_on(at), window, cx);
+                div()
+                    .absolute()
+                    .size_full()
+                    .bg(theme.background())
+                    .opacity(progress)
+                    .child(page_view(dx, width, height, paint))
             }))
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
