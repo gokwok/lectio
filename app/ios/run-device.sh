@@ -99,6 +99,8 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$target_dir/aarch64-apple-ios/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
+xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone \
+    --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
 cp "$provision" "$app/embedded.mobileprovision"
 cp "$book" "$app/book.epub"
 codesign --force --sign "$identity" --entitlements "$scratch/entitlements.plist" "$app"

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, PlatformTextSystem, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, px, rgb,
+    Subscription, Task, Window, WindowAppearance, div, prelude::*, px, rgb,
 };
 use lectio_core::library::{
     Book, Collection, CollectionKind, Library, LibraryView, ReadingDay, ReadingGoalSettings,
@@ -589,9 +589,13 @@ impl Render for Shell {
                 "书库里没有书：用 LECTIO_BOOK 指定一本 EPUB".into()
             }
         });
+        let background = match window.appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => 0x000000,
+            _ => 0xFFFFFF,
+        };
         div()
             .size_full()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(background))
             .pt(window.insets().safe_area.top + px(24.))
             .px(px(24.))
             .text_color(rgb(0x8A8174))
