@@ -35,7 +35,7 @@ impl Shelf {
     pub fn want_to_read_id(&self) -> Option<i64> {
         self.collections
             .iter()
-            .find(|collection| collection.kind == CollectionKind::WantToRead)
+            .find(|collection| collection.kind == CollectionKind::WantToRead && !collection.hidden)
             .map(|collection| collection.id)
     }
 }
@@ -53,6 +53,13 @@ pub enum ShellEvent {
     RemoveFromCollection(i64, Vec<String>),
     /// 新建分类，把这些书放进去（可以没有书）。
     NewCollection(String, Vec<String>),
+    /// 用户分类删掉，系统分类藏起来。
+    RemoveCollection(i64),
+    /// 藏起来的系统分类放回来。
+    ShowCollection(i64),
+    OpenCollection(i64),
+    /// 从分类页返回了书库。
+    CloseCollection,
     SetFinished(Vec<String>, bool),
     /// 手动排序时拖动换了位置：书库里全部书的新顺序。
     Reorder(Vec<String>),
@@ -152,6 +159,16 @@ impl Shell {
                 .library
                 .create_collection(&name, unix_now())
                 .and_then(|id| self.library.add_to_collection(id, &ids, unix_now())),
+            ShellEvent::RemoveCollection(id) => self.library.remove_collection(id),
+            ShellEvent::ShowCollection(id) => self.library.show_collection(id),
+            ShellEvent::OpenCollection(id) => {
+                self.collection = Some(id);
+                Ok(())
+            }
+            ShellEvent::CloseCollection => {
+                self.collection = None;
+                Ok(())
+            }
             ShellEvent::Reorder(ids) => self.library.set_manual_order(&ids),
             ShellEvent::SetFinished(ids, finished) => {
                 self.library.set_finished(&ids, finished.then(unix_now))

@@ -34,6 +34,7 @@ fn counts(library: &Library) -> Vec<(String, usize)> {
         .collections()
         .unwrap()
         .into_iter()
+        .filter(|collection| !collection.hidden)
         .map(|collection| (collection.name, collection.count))
         .collect()
 }
@@ -209,6 +210,12 @@ fn import_sort_collect_and_remove_books() {
         "系统分类藏起来，用户分类删掉"
     );
     assert_eq!(titles(&library, Sort::Title, None).len(), 2, "书都还在");
+    library.show_collection(want_to_read).unwrap();
+    assert_eq!(
+        counts(&library)[0],
+        ("Want to Read".to_string(), 1),
+        "藏起来的系统分类放回来，里面的书还在"
+    );
 
     let defaults = ShellState {
         tab: Tab::Library,

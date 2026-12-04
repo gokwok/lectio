@@ -5,10 +5,13 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
+use block2::RcBlock;
+
 use gpui::{AsyncApp, Context, WeakEntity, Window};
-use lectio_core::library::Tab;
+use lectio_core::library::{Collection, Tab};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -18,13 +21,15 @@ use objc2_ui_kit::{
     UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIColor,
     UIContentUnavailableConfiguration, UIContentUnavailableView, UIDocumentPickerDelegate,
     UIDocumentPickerViewController, UIFontWeightBold, UIModalPresentationStyle,
-    UIModalTransitionStyle, UINavigationController, UINavigationItemLargeTitleDisplayMode,
-    UITabBarController, UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAutoresizing,
-    UIViewController,
+    UIModalTransitionStyle, UINavigationController, UINavigationControllerDelegate,
+    UINavigationItemLargeTitleDisplayMode, UITabBarController, UITabBarControllerDelegate,
+    UITabBarItem, UIView, UIViewAutoresizing, UIViewController, UIViewControllerTransition,
+    UIZoomTransitionSourceViewProviderContext,
 };
 use objc2_uniform_type_identifiers::UTType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::collections::CollectionsSheet;
 use crate::native::{serif_font, symbol};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
@@ -53,6 +58,13 @@ struct Views {
     tabs: Retained<UITabBarController>,
     _delegate: Retained<TabsDelegate>,
     library: LibraryList,
+    /// Library 标签页的导航控制器：分类页推在它上面。
+    navigation: Retained<UINavigationController>,
+    _navigation_delegate: Retained<NavigationDelegate>,
+    /// 最近一次弹出的 Collections 面板（可能已经关了）。
+    sheet: Option<CollectionsSheet>,
+    /// 推在书库上面的分类页。
+    page: Option<LibraryList>,
     presented: bool,
     shelf: Rc<Shelf>,
 }
@@ -120,6 +132,12 @@ pub fn sync(window: &mut Window, reading: bool, shelf: &Rc<Shelf>) {
         VIEWS.with(|views| {
             if let Some(views) = views.borrow().as_ref() {
                 views.library.show(shelf.clone());
+                if let Some(sheet) = &views.sheet {
+                    sheet.show(shelf.clone());
+                }
+                if let Some(page) = &views.page {
+                    page.show(shelf.clone());
+                }
             }
         });
     }
@@ -144,6 +162,7 @@ fn root_controller(window: &Window) -> Option<Retained<UIViewController>> {
 fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMarker) -> Views {
     let library = LibraryList::new(None, mtm);
     library.show(shelf.clone());
+    let mut library_navigation = None;
     let controllers: Vec<Retained<UIViewController>> = TABS
         .iter()
         .map(|&(title, image, tab)| {
@@ -172,6 +191,9 @@ fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMar
             );
             // SAFETY: 标签项是刚建的，交给控制器持有。
             unsafe { navigation.setTabBarItem(Some(&item)) };
+            if tab == Tab::Library {
+                library_navigation = Some(navigation.clone());
+            }
             Retained::into_super(navigation)
         })
         .collect();
@@ -191,11 +213,20 @@ fn build(root: Retained<UIViewController>, shelf: &Rc<Shelf>, mtm: MainThreadMar
     tabs.setModalPresentationStyle(UIModalPresentationStyle::OverFullScreen);
     tabs.setModalTransitionStyle(UIModalTransitionStyle::CrossDissolve);
     tabs.setModalPresentationCapturesStatusBarAppearance(true);
+    let navigation = library_navigation.expect("TABS 里有 Library");
+    let navigation_delegate: Retained<NavigationDelegate> =
+        unsafe { msg_send![NavigationDelegate::alloc(mtm), init] };
+    // SAFETY: 代理由 Views 持有，活得和导航控制器一样长。
+    unsafe { navigation.setDelegate(Some(ProtocolObject::from_ref(&*navigation_delegate))) };
     Views {
         root,
         tabs,
         _delegate: delegate,
         library,
+        navigation,
+        _navigation_delegate: navigation_delegate,
+        sheet: None,
+        page: None,
         presented: false,
         shelf: shelf.clone(),
     }
@@ -261,6 +292,72 @@ fn unavailable(
         root.addSubview(&view);
     }
     controller
+}
+
+/// 书库右上 ≡ 钮：Collections 面板从钮的位置放大出来，关的时候缩回去（O1、O7）。
+pub(crate) fn show_collections() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((shelf, button)) = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.shelf.clone(), views.library.collections_button()?))
+    }) else {
+        return;
+    };
+    let Some(top) = top_controller() else {
+        return;
+    };
+    let sheet = CollectionsSheet::new(shelf, mtm);
+    let source = RcBlock::new(
+        move |_: NonNull<UIZoomTransitionSourceViewProviderContext>| {
+            Retained::as_ptr(&button).cast_mut()
+        },
+    );
+    // SAFETY: 块返回的钮由块自己持有。
+    let zoom = unsafe {
+        UIViewControllerTransition::zoomWithOptions_sourceBarButtonItemProvider(None, &source)
+    };
+    sheet.navigation.setPreferredTransition(Some(&zoom));
+    // 是面板，不是全屏：上沿下面露出变暗的书库（新录屏 `f013000.png`）。
+    sheet
+        .navigation
+        .setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
+    top.presentViewController_animated_completion(&sheet.navigation, true, None);
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut() {
+            views.sheet = Some(sheet);
+        }
+    });
+}
+
+/// 在书库上面推入一个分类的书目页（I38）。返回书库时导航代理发 CloseCollection。
+pub(crate) fn open_collection(collection: &Collection) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some((navigation, shelf)) = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.navigation.clone(), views.shelf.clone()))
+    }) else {
+        return;
+    };
+    let page = LibraryList::new(Some(collection.id), mtm);
+    page.controller
+        .setTitle(Some(&NSString::from_str(&collection.name)));
+    page.controller
+        .navigationItem()
+        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
+    page.show(shelf);
+    navigation.pushViewController_animated(&page.controller, true);
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow_mut().as_mut() {
+            views.page = Some(page);
+        }
+    });
+    emit(ShellEvent::OpenCollection(collection.id));
 }
 
 /// 此刻最上面的控制器：标签栏上又弹了面板时是那个面板。提示框和文件选择器从它弹出。
@@ -332,6 +429,39 @@ define_class!(
         fn did_select(&self, tabs: &UITabBarController, _controller: &UIViewController) {
             if let Some(&(_, _, tab)) = TABS.get(tabs.selectedIndex()) {
                 emit(ShellEvent::SelectTab(tab));
+            }
+        }
+    }
+);
+
+define_class!(
+    /// 从分类页返回书库时（返回钮或侧滑）丢掉分类页。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioNavigationDelegate"]
+    struct NavigationDelegate;
+
+    unsafe impl NSObjectProtocol for NavigationDelegate {}
+
+    unsafe impl UINavigationControllerDelegate for NavigationDelegate {
+        #[unsafe(method(navigationController:didShowViewController:animated:))]
+        fn did_show(
+            &self,
+            _navigation: &UINavigationController,
+            shown: &UIViewController,
+            _animated: bool,
+        ) {
+            let closed = VIEWS.with(|views| {
+                let mut views = views.borrow_mut();
+                let views = views.as_mut()?;
+                if views.page.is_none() || !std::ptr::eq(shown, &*views.library.controller) {
+                    return None;
+                }
+                views.page.take()
+            });
+            // 分类页在 VIEWS 的借用结束后才释放：释放时 UIKit 可能回调进来。
+            if closed.is_some() {
+                emit(ShellEvent::CloseCollection);
             }
         }
     }

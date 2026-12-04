@@ -77,6 +77,8 @@ pub struct Collection {
     pub kind: CollectionKind,
     pub name: String,
     pub count: usize,
+    /// 在 Collections 面板里删掉的系统分类：只在编辑态列出来，可以加回来。
+    pub hidden: bool,
 }
 
 /// 系统分类和用户分类。Want to Read 和用户分类的成员存在 `book_collections` 里；
@@ -460,7 +462,7 @@ impl Library {
         Ok(CollectionKind::from_stored(system.as_deref()))
     }
 
-    /// Collections 面板的各行：系统分类在前（隐藏了的不列），用户分类按建立顺序，各带书数。
+    /// Collections 面板的各行：系统分类在前（包括藏起来的），用户分类按建立顺序，各带书数。
     pub fn collections(&self) -> Result<Vec<Collection>> {
         let mut statement = self.db.prepare(
             "SELECT c.id, c.system, c.name,
@@ -470,8 +472,9 @@ impl Library {
                                               WHERE file IS NOT NULL AND finished_at IS NOT NULL)
                         ELSE (SELECT COUNT(*) FROM book_collections bc JOIN books b ON b.id = bc.book_id
                               WHERE bc.collection_id = c.id AND b.file IS NOT NULL)
-                    END
-             FROM collections c WHERE c.hidden = 0
+                    END,
+                    c.hidden
+             FROM collections c
              ORDER BY c.system IS NULL, c.position, c.id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -481,6 +484,7 @@ impl Library {
                 kind: CollectionKind::from_stored(system.as_deref()),
                 name: row.get(2)?,
                 count: row.get(3)?,
+                hidden: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -505,6 +509,15 @@ impl Library {
         )?;
         self.db.execute(
             "DELETE FROM collections WHERE id = ?1 AND system IS NULL",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 把藏起来的系统分类放回 Collections 面板。
+    pub fn show_collection(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE collections SET hidden = 0 WHERE id = ?1",
             params![id],
         )?;
         Ok(())

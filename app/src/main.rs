@@ -4,6 +4,8 @@ use std::sync::Arc;
 use gpui::{App, AppContext as _, PlatformTextSystem, WindowBounds, WindowOptions, px, size};
 
 #[cfg(target_os = "ios")]
+mod collections;
+#[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
 mod native;

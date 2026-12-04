@@ -30,7 +30,7 @@ use objc2_ui_kit::{
 
 use crate::native::{action, label, symbol};
 use crate::shell::{Shelf, ShellEvent};
-use crate::tabs::{emit, pick_books, top_controller};
+use crate::tabs::{emit, pick_books, show_collections, top_controller};
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
 // 右列 x 232–408，封面框高是宽的 1.5 倍，封面保持原比例、底对齐；封面下面一行（中心约在封面底下 20pt）
@@ -76,6 +76,8 @@ pub struct SourceState {
 struct Chrome {
     controller: Retained<UIViewController>,
     more: Retained<UIBarButtonItem>,
+    /// 打开 Collections 面板的 ≡ 钮，只在书库本身有（K2）。
+    collections: Option<Retained<UIBarButtonItem>>,
     select_all: Retained<UIBarButtonItem>,
     done: Retained<UIBarButtonItem>,
     remove: Retained<UIBarButtonItem>,
@@ -116,9 +118,15 @@ impl LibraryList {
         let add_to = UIButton::buttonWithConfiguration_primaryAction(&add_to_configuration, None);
         add_to.setShowsMenuAsPrimaryAction(true);
         let add_to_item = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &add_to);
+        let collections = collection.is_none().then(|| {
+            let item = bar_item("text.alignleft");
+            item.setPrimaryAction(Some(&action(show_collections, mtm)));
+            item
+        });
         let chrome = Chrome {
             controller: controller.clone(),
             more: bar_item("ellipsis"),
+            collections,
             select_all,
             done,
             remove: bar_item("trash"),
@@ -169,9 +177,7 @@ impl LibraryList {
             ])),
             false,
         );
-        controller
-            .navigationItem()
-            .setRightBarButtonItem(Some(&chrome.more));
+        source.set_selecting(false);
 
         let layout = UICollectionViewFlowLayout::new(mtm);
         let grid = UICollectionView::initWithFrame_collectionViewLayout(
@@ -204,15 +210,21 @@ impl LibraryList {
         let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
         configuration.setImage(symbol("books.vertical", 0.0).as_deref());
         configuration.setText(Some(&NSString::from_str("No Books")));
-        configuration.setSecondaryText(Some(&NSString::from_str(
-            "EPUB books you import or open in Lectio appear here.",
-        )));
-        let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
-        button.setTitle(Some(&NSString::from_str("Import Books")));
-        configuration.setButton(&button);
-        configuration
-            .buttonProperties()
-            .setPrimaryAction(Some(&action(pick_books, mtm)));
+        if collection.is_some() {
+            configuration.setSecondaryText(Some(&NSString::from_str(
+                "Books you add to this collection appear here.",
+            )));
+        } else {
+            configuration.setSecondaryText(Some(&NSString::from_str(
+                "EPUB books you import or open in Lectio appear here.",
+            )));
+            let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
+            button.setTitle(Some(&NSString::from_str("Import Books")));
+            configuration.setButton(&button);
+            configuration
+                .buttonProperties()
+                .setPrimaryAction(Some(&action(pick_books, mtm)));
+        }
         let empty = UIContentUnavailableView::initWithConfiguration(
             UIContentUnavailableView::alloc(mtm),
             &configuration,
@@ -230,6 +242,10 @@ impl LibraryList {
             empty,
             _reorder: reorder,
         }
+    }
+
+    pub fn collections_button(&self) -> Option<Retained<UIBarButtonItem>> {
+        self.source.ivars().chrome.collections.clone()
     }
 
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
@@ -456,7 +472,13 @@ impl BookSource {
         let items = if on {
             vec![chrome.done.clone(), chrome.select_all.clone()]
         } else {
-            vec![chrome.more.clone()]
+            // ≡ 和"…"是两个分开的玻璃圆钮（K2）：中间的固定间隔把它们分成两组。
+            let mut items = vec![chrome.more.clone()];
+            if let Some(collections) = &chrome.collections {
+                items.push(UIBarButtonItem::fixedSpaceItem(self.mtm()));
+                items.push(collections.clone());
+            }
+            items
         };
         chrome
             .controller
