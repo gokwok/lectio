@@ -10,14 +10,19 @@ pub struct Rect {
     pub height: f32,
 }
 
-/// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数。
+/// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数，
+/// `letter_spacing` 加在每个字符后面、`word_spacing` 再加在每个空格后面，都是所在那段文字字号的倍数。
 /// 字体 id 是 app 的句柄，排版时原样交回 `shape`。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSpec {
     pub content: Rect,
     pub font_size: f32,
     pub line_height: f32,
     pub paragraph_spacing: f32,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    /// 正文段落两端对齐；关掉时左对齐。居中的段落不受影响。
+    pub justify: bool,
     pub body_font: usize,
     pub heading_font: usize,
 }
@@ -174,12 +179,14 @@ pub fn layout_chapter(
                     size: em,
                     line_height: em * spec.line_height,
                     ink: grey.map_or(Ink::Text, Ink::Grey),
-                    align: if *centered {
-                        Align::Center
-                    } else {
-                        Align::Justify
+                    align: match (*centered, spec.justify) {
+                        (true, _) => Align::Center,
+                        (false, true) => Align::Justify,
+                        (false, false) => Align::Start,
                     },
                     indent: !centered,
+                    letter_spacing: spec.letter_spacing,
+                    word_spacing: spec.word_spacing,
                 };
                 let lines = set_text(text, block.offset, &style, width, shape);
                 pager.add_gap(em * spec.paragraph_spacing);
@@ -216,6 +223,8 @@ pub fn layout_chapter(
                         ink: Ink::Grey(0x55),
                         align,
                         indent: false,
+                        letter_spacing: spec.letter_spacing,
+                        word_spacing: spec.word_spacing,
                     };
                     lines.extend(set_text(number, offset, &style, width, shape));
                     offset += number.chars().count();
@@ -236,6 +245,8 @@ pub fn layout_chapter(
                     ink: grey.map_or(Ink::Text, Ink::Grey),
                     align,
                     indent: false,
+                    letter_spacing: spec.letter_spacing,
+                    word_spacing: spec.word_spacing,
                 };
                 let title_lines = set_text(title, offset, &style, width, shape);
                 let first_title_line = lines.len();
@@ -271,6 +282,8 @@ pub fn layout_chapter(
                             Align::Start
                         },
                         indent: false,
+                        letter_spacing: spec.letter_spacing,
+                        word_spacing: spec.word_spacing,
                     };
                     caption_lines = set_text(caption, block.offset + 1, &style, width, shape);
                     if let Some(first) = caption_lines.first_mut() {
@@ -318,6 +331,8 @@ struct TextStyle {
     ink: Ink,
     align: Align,
     indent: bool,
+    letter_spacing: f32,
+    word_spacing: f32,
 }
 
 /// 一行排好的字。`x` 和 `carets` 相对正文区左缘，`baseline` 相对行框顶部。
@@ -419,6 +434,18 @@ fn set_segment(
             char_x[index] = char_x[index + 1];
         }
     }
+    // 字形在自己字符里的位置按塑形结果算，字符的起点再加上前面累计的字距和词距。
+    let glyph_origin = char_x.clone();
+    let mut spacing = 0.0;
+    for (index, x) in char_x.iter_mut().enumerate() {
+        *x += spacing;
+        if let Some(&(_, c)) = chars.get(index) {
+            spacing += style.letter_spacing * style.size;
+            if c == ' ' {
+                spacing += style.word_spacing * style.size;
+            }
+        }
+    }
     let glyph_chars: Vec<usize> = shaped.glyphs.iter().map(|g| char_of_byte(g.byte)).collect();
 
     // UAX #14 的断行机会已经包含避头尾：。，、」等不放行首，「（等不放行尾，——、…… 不拆开。
@@ -504,7 +531,7 @@ fn set_segment(
                 LineGlyph {
                     font: glyph.font,
                     id: glyph.id,
-                    x: carets[c - start] + glyph.x - char_x[c],
+                    x: carets[c - start] + glyph.x - glyph_origin[c],
                     offset: offset + c,
                 }
             })

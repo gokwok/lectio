@@ -13,7 +13,7 @@ use gpui::{
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
-use lectio_core::library::{Bookmark, Library, PageTurn, ReaderSettings, book_id};
+use lectio_core::library::{Appearance, Bookmark, Library, PageTurn, ReaderSettings, book_id};
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
@@ -161,6 +161,7 @@ pub struct Reader {
     theme: usize,
     font_step: usize,
     page_turn: PageTurn,
+    appearance: Appearance,
     bookmarks: Vec<Bookmark>,
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
@@ -196,6 +197,7 @@ impl Reader {
             theme: THEMES[DEFAULT_THEME].name.to_string(),
             font_size: FONT_SIZES[DEFAULT_FONT_STEP],
             page_turn: DEFAULT_PAGE_TURN,
+            appearance: Appearance::Light,
         })?;
         let theme = THEMES
             .iter()
@@ -261,6 +263,7 @@ impl Reader {
             theme,
             font_step,
             page_turn: settings.page_turn,
+            appearance: settings.appearance,
             bookmarks,
             notice: None,
             font_changed: None,
@@ -380,6 +383,7 @@ impl Reader {
             theme: self.theme().name.to_string(),
             font_size: FONT_SIZES[self.font_step],
             page_turn: self.page_turn,
+            appearance: self.appearance,
         };
         if let Err(error) = self.library.save_reader_settings(&settings) {
             eprintln!("lectio: 阅读设置没有存上：{error:#}");
@@ -413,6 +417,9 @@ impl Reader {
             font_size: key.font_size,
             line_height: LINE_HEIGHT,
             paragraph_spacing: PARAGRAPH_SPACING,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            justify: true,
             body_font: 0,
             heading_font: 1,
         };

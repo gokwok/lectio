@@ -50,6 +50,36 @@ impl PageTurn {
     }
 }
 
+/// 外观，设置面板里外观按钮的菜单（录屏第 80.5 秒）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+    MatchDevice,
+    MatchSurroundings,
+}
+
+impl Appearance {
+    fn stored(self) -> &'static str {
+        match self {
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+            Appearance::MatchDevice => "match_device",
+            Appearance::MatchSurroundings => "match_surroundings",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Appearance> {
+        match text {
+            "light" => Some(Appearance::Light),
+            "dark" => Some(Appearance::Dark),
+            "match_device" => Some(Appearance::MatchDevice),
+            "match_surroundings" => Some(Appearance::MatchSurroundings),
+            _ => None,
+        }
+    }
+}
+
 /// 阅读设置，所有书共用，和 Apple 图书一样换一本书不换主题。主题存名字、字号存点数：
 /// 主题表或字号档位以后变了，存着的值照样指得到。
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +87,51 @@ pub struct ReaderSettings {
     pub theme: String,
     pub font_size: f32,
     pub page_turn: PageTurn,
+    pub appearance: Appearance,
+}
+
+/// Customize Theme 里的分栏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Columns {
+    Auto,
+    One,
+    Two,
+}
+
+impl Columns {
+    fn stored(self) -> &'static str {
+        match self {
+            Columns::Auto => "auto",
+            Columns::One => "one",
+            Columns::Two => "two",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Columns> {
+        match text {
+            "auto" => Some(Columns::Auto),
+            "one" => Some(Columns::One),
+            "two" => Some(Columns::Two),
+            _ => None,
+        }
+    }
+}
+
+/// 一个主题在 Customize Theme 里被改成的样子，按主题名存，每个主题各一份（录屏第 77.5 秒三个色块同时带星号）。
+/// 数值和面板上显示的一样：行距是倍数，字距、词距、页边距是百分数。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeCustomization {
+    /// 字体族名；None 是主题自己的字体。
+    pub font: Option<String>,
+    pub bold: bool,
+    /// “Customize”开关。关着时行距、字距、词距、页边距不生效，用主题的排法。
+    pub layout: bool,
+    pub line_spacing: f32,
+    pub character_spacing: f32,
+    pub word_spacing: f32,
+    pub margins: f32,
+    pub columns: Columns,
+    pub justify: bool,
 }
 
 /// 书的 id 是文件内容的 SHA-256：同一本书换了路径、改了文件名，仍是同一条记录。
@@ -114,6 +189,25 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS appearance (
+                 id INTEGER PRIMARY KEY CHECK (id = 0),
+                 appearance TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS theme_customizations (
+                 theme TEXT PRIMARY KEY,
+                 font TEXT,
+                 bold INTEGER NOT NULL,
+                 layout INTEGER NOT NULL,
+                 line_spacing REAL NOT NULL,
+                 character_spacing REAL NOT NULL,
+                 word_spacing REAL NOT NULL,
+                 margins REAL NOT NULL,
+                 columns TEXT NOT NULL,
+                 justify INTEGER NOT NULL
+             );",
+        )?;
         Ok(Library { db })
     }
 
@@ -143,8 +237,18 @@ impl Library {
         Ok(())
     }
 
-    /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式认不出来（比如来自更新的版本）时用 `defaults` 的。
+    /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式、外观认不出来（比如来自更新的版本）时用 `defaults` 的。
     pub fn reader_settings(&self, defaults: ReaderSettings) -> Result<ReaderSettings> {
+        let appearance = self
+            .db
+            .query_row(
+                "SELECT appearance FROM appearance WHERE id = 0",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|stored| Appearance::from_stored(&stored))
+            .unwrap_or(defaults.appearance);
         let stored = self
             .db
             .query_row(
@@ -160,12 +264,16 @@ impl Library {
             )
             .optional()?;
         let Some((theme, font_size, page_turn)) = stored else {
-            return Ok(defaults);
+            return Ok(ReaderSettings {
+                appearance,
+                ..defaults
+            });
         };
         Ok(ReaderSettings {
             theme,
             font_size,
             page_turn: PageTurn::from_stored(&page_turn).unwrap_or(defaults.page_turn),
+            appearance,
         })
     }
 
@@ -181,6 +289,73 @@ impl Library {
                 settings.font_size,
                 settings.page_turn.stored()
             ],
+        )?;
+        self.db.execute(
+            "INSERT INTO appearance (id, appearance) VALUES (0, ?1)
+             ON CONFLICT (id) DO UPDATE SET appearance = excluded.appearance",
+            params![settings.appearance.stored()],
+        )?;
+        Ok(())
+    }
+
+    /// 所有改过的主题，按主题名。分栏认不出来时当作 Auto。
+    pub fn theme_customizations(&self) -> Result<Vec<(String, ThemeCustomization)>> {
+        let mut statement = self.db.prepare(
+            "SELECT theme, font, bold, layout, line_spacing, character_spacing, word_spacing,
+                    margins, columns, justify
+             FROM theme_customizations ORDER BY theme",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ThemeCustomization {
+                    font: row.get(1)?,
+                    bold: row.get(2)?,
+                    layout: row.get(3)?,
+                    line_spacing: row.get(4)?,
+                    character_spacing: row.get(5)?,
+                    word_spacing: row.get(6)?,
+                    margins: row.get(7)?,
+                    columns: Columns::from_stored(&row.get::<_, String>(8)?)
+                        .unwrap_or(Columns::Auto),
+                    justify: row.get(9)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_theme_customization(
+        &self,
+        theme: &str,
+        customization: &ThemeCustomization,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO theme_customizations
+                 (theme, font, bold, layout, line_spacing, character_spacing, word_spacing,
+                  margins, columns, justify)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                theme,
+                customization.font,
+                customization.bold,
+                customization.layout,
+                customization.line_spacing,
+                customization.character_spacing,
+                customization.word_spacing,
+                customization.margins,
+                customization.columns.stored(),
+                customization.justify
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reset Theme：这个主题回到没改过的样子。
+    pub fn remove_theme_customization(&self, theme: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM theme_customizations WHERE theme = ?1",
+            params![theme],
         )?;
         Ok(())
     }

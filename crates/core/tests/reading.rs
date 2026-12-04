@@ -4,7 +4,10 @@ use std::sync::Arc;
 use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
 use lectio_core::epub::Epub;
 use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
-use lectio_core::library::{Bookmark, Library, PageTurn, ReaderSettings, book_id, bookmark_date};
+use lectio_core::library::{
+    Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
+    bookmark_date,
+};
 use lectio_core::search::search_chapter;
 use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
@@ -18,6 +21,7 @@ fn main() {
     point_at_lines_and_phrases(&book);
     search_the_book_like_apple_books(&book);
     reopen_where_the_reader_left_off(&text_system);
+    customize_a_theme_and_keep_the_place(&text_system);
     eprintln!("reading: ok");
 }
 
@@ -350,6 +354,7 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         theme: "Calm".to_string(),
         font_size: 20.2,
         page_turn: PageTurn::Curl,
+        appearance: Appearance::Light,
     };
     assert_eq!(
         library.reader_settings(defaults.clone()).unwrap(),
@@ -360,6 +365,7 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         theme: "Quiet".to_string(),
         font_size: 22.0,
         page_turn: PageTurn::Scroll,
+        appearance: Appearance::MatchDevice,
     };
     library.save_reader_settings(&defaults).unwrap();
     library.save_reader_settings(&chosen).unwrap();
@@ -422,6 +428,98 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 在 Customize Theme 里加大行距、字距和页边距、关掉两端对齐：重排后读到的那个字还在当前页上，
+/// 字距真的加在了字与字之间；关掉书库再打开，这个主题的改动还在，Reset Theme 后消失。
+fn customize_a_theme_and_keep_the_place(text_system: &Arc<TextSystem>) {
+    let dir = std::env::temp_dir().join(format!("lectio-customize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let library_path = dir.join("library.sqlite");
+    let reading = Locator {
+        spine_index: 2,
+        char_offset: 2239,
+    };
+    let mut book = Epub::open(&local_fixture("mowang-vol1.epub")).unwrap();
+    let blocks = load_chapter(&mut book, reading.spine_index).unwrap();
+    let text = chapter_text(&blocks);
+    let mut shape = shaper(text_system, calm_fonts());
+    let before = layout_chapter(&blocks, &spec(20.2), &mut shape);
+
+    let customized = ThemeCustomization {
+        font: None,
+        bold: false,
+        layout: true,
+        line_spacing: 2.0,
+        character_spacing: 5.0,
+        word_spacing: 0.0,
+        margins: 5.0,
+        columns: Columns::Auto,
+        justify: false,
+    };
+    let library = Library::open(&library_path).unwrap();
+    library
+        .save_theme_customization("Paper", &customized)
+        .unwrap();
+    drop(library);
+
+    // App 把面板上的值换成版式的办法（app/src/reader.rs）：页边距是页宽的百分数，加在原来的 19pt 上。
+    let margin = 19.0 + 440.0 * customized.margins / 100.0;
+    let custom = PageSpec {
+        content: Rect {
+            x: margin,
+            y: 114.0,
+            width: 440.0 - 2.0 * margin,
+            height: 765.0,
+        },
+        line_height: customized.line_spacing,
+        letter_spacing: customized.character_spacing / 100.0,
+        justify: customized.justify,
+        ..spec(20.2)
+    };
+    let after = layout_chapter(&blocks, &custom, &mut shape);
+    assert!(
+        after.len() > before.len(),
+        "{} ≤ {}",
+        after.len(),
+        before.len()
+    );
+    check_pages(&after, &custom, &text);
+    let page = &after[page_for(&after, reading.char_offset)];
+    assert!(
+        page.runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .any(|glyph| glyph.offset == reading.char_offset),
+        "重排后当前页上要有读到的那个字"
+    );
+    // 不两端对齐时，相邻两个汉字的间隔是一个字宽再加 5% 字距。
+    let pitches: Vec<f32> = page
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.windows(2))
+        .filter(|pair| {
+            pair[0].y == pair[1].y
+                && pair[1].offset == pair[0].offset + 1
+                && text[pair[0].offset] >= '\u{4E00}'
+                && text[pair[1].offset] >= '\u{4E00}'
+        })
+        .map(|pair| pair[1].x - pair[0].x)
+        .collect();
+    assert!(!pitches.is_empty());
+    for pitch in pitches {
+        assert!((pitch - 20.2 * 1.05).abs() < 0.01, "字距 {pitch}");
+    }
+
+    let library = Library::open(&library_path).unwrap();
+    assert_eq!(
+        library.theme_customizations().unwrap(),
+        [("Paper".to_string(), customized)]
+    );
+    library.remove_theme_customization("Paper").unwrap();
+    assert!(library.theme_customizations().unwrap().is_empty());
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// App 的版心：440×956pt 的 Pro Max 屏幕去掉页边（见 app/src/reader.rs）。
 fn spec(font_size: f32) -> PageSpec {
     PageSpec {
@@ -434,6 +532,9 @@ fn spec(font_size: f32) -> PageSpec {
         font_size,
         line_height: 1.617,
         paragraph_spacing: 0.63,
+        letter_spacing: 0.0,
+        word_spacing: 0.0,
+        justify: true,
         body_font: 0,
         heading_font: 1,
     }
