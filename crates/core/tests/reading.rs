@@ -363,7 +363,7 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
     };
     library.save_reader_settings(&defaults).unwrap();
     library.save_reader_settings(&chosen).unwrap();
-    library.save_progress(&id, saved).unwrap();
+    library.save_progress(&id, saved, None).unwrap();
     let bookmarks = [
         // 12-03 23:30 UTC 是北京时间 12-04 07:30：按本地日历是今天。
         (saved, 1_796_340_600),

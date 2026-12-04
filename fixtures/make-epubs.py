@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# 生成书库测试用的三本小 EPUB（自制内容，可再分发）：书名、作者各不相同，用来测排序；各带一张封面。
+# 用法：python3 fixtures/make-epubs.py，输出到本文件旁边。需要 Pillow。
+import io
+import zipfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+BOOKS = [
+    ("lantern-keeper", "The Lantern Keeper", "Mara Quill", (38, 70, 120)),
+    ("small-hours", "Small Hours", "Ben Arlo", (196, 98, 45)),
+    ("notes-on-rain", "Notes on Rain", "Ivy Chen", (60, 120, 80)),
+]
+
+CHAPTERS = [
+    ("One", "The lamp was lit at dusk, as it had been every evening for a hundred years."),
+    ("Two", "By morning the harbour was quiet again, and the keeper went home to sleep."),
+]
+
+
+def cover(title, author, color):
+    image = Image.new("RGB", (600, 900), color)
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=56)
+    small = ImageFont.load_default(size=36)
+    draw.text((300, 360), title, fill="white", font=font, anchor="mm")
+    draw.text((300, 700), author, fill="white", font=small, anchor="mm")
+    data = io.BytesIO()
+    image.save(data, "JPEG", quality=70)
+    return data.getvalue()
+
+
+def chapter(heading, text):
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{heading}</title></head>
+<body><h1>{heading}</h1><p>{text}</p></body></html>
+"""
+
+
+def epub(slug, title, author, color):
+    manifest = "\n".join(
+        f'<item id="ch{i}" href="ch{i}.xhtml" media-type="application/xhtml+xml"/>'
+        for i in range(len(CHAPTERS))
+    )
+    spine = "\n".join(f'<itemref idref="ch{i}"/>' for i in range(len(CHAPTERS)))
+    nav_items = "\n".join(
+        f'<li><a href="ch{i}.xhtml">{heading}</a></li>' for i, (heading, _) in enumerate(CHAPTERS)
+    )
+    opf = f"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="id">lectio-fixture-{slug}</dc:identifier>
+<dc:title>{title}</dc:title>
+<dc:creator>{author}</dc:creator>
+<dc:language>en</dc:language>
+<meta property="dcterms:modified">2026-12-05T00:00:00Z</meta>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="cover" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+{manifest}
+</manifest>
+<spine>
+{spine}
+</spine>
+</package>
+"""
+    nav = f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>{title}</title></head>
+<body><nav epub:type="toc"><ol>
+{nav_items}
+</ol></nav></body></html>
+"""
+    container = """<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>
+"""
+    path = Path(__file__).with_name(f"{slug}.epub")
+    with zipfile.ZipFile(path, "w") as archive:
+        # 固定时间戳，重新生成的文件逐字节不变，书的 id（内容的 SHA-256）也就不变。
+        def put(name, data, compression=zipfile.ZIP_DEFLATED):
+            info = zipfile.ZipInfo(name, date_time=(2026, 12, 5, 0, 0, 0))
+            info.compress_type = compression
+            archive.writestr(info, data)
+
+        # EPUB 规范（OCF 3.3 §4.3）：mimetype 必须是第一项且不压缩。
+        put("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
+        put("META-INF/container.xml", container)
+        put("OEBPS/content.opf", opf)
+        put("OEBPS/nav.xhtml", nav)
+        put("OEBPS/cover.jpg", cover(title, author, color))
+        for i, (heading, text) in enumerate(CHAPTERS):
+            put(f"OEBPS/ch{i}.xhtml", chapter(heading, text))
+
+
+for book in BOOKS:
+    epub(*book)

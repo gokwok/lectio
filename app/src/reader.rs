@@ -368,7 +368,15 @@ impl Reader {
         if self.anchor == self.saved {
             return;
         }
-        match self.library.save_progress(&self.book_id, self.anchor) {
+        // 书库里显示的百分比；全书还没排完时算不出来，留着上次的。
+        let progress = self
+            .page_number(self.at)
+            .zip(self.total_pages())
+            .map(|(page, total)| page as f64 / total as f64);
+        match self
+            .library
+            .save_progress(&self.book_id, self.anchor, progress)
+        {
             Ok(()) => self.saved = self.anchor,
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
         }

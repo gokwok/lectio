@@ -1,0 +1,332 @@
+use std::path::{Path, PathBuf};
+
+use lectio_core::flow::Locator;
+use lectio_core::library::{
+    Bookmark, CollectionKind, Library, LibraryView, PageTurn, ReaderSettings, ShellState, Sort,
+    Tab, book_id,
+};
+use rusqlite::Connection;
+
+// 三本自制小书由 fixtures/make-epubs.py 生成，书名、作者各不相同。
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name)
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lectio-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn titles(library: &Library, sort: Sort, collection: Option<i64>) -> Vec<String> {
+    library
+        .books(sort, collection)
+        .unwrap()
+        .into_iter()
+        .map(|book| book.title)
+        .collect()
+}
+
+fn counts(library: &Library) -> Vec<(String, usize)> {
+    library
+        .collections()
+        .unwrap()
+        .into_iter()
+        .map(|collection| (collection.name, collection.count))
+        .collect()
+}
+
+#[test]
+fn import_sort_collect_and_remove_books() {
+    let dir = temp_dir("library");
+    let library = Library::open(&dir.join("library.sqlite")).unwrap();
+    let now = 1_796_389_200;
+    let lantern = library
+        .import(&fixture("lantern-keeper.epub"), now)
+        .unwrap();
+    let small = library
+        .import(&fixture("small-hours.epub"), now + 1)
+        .unwrap();
+    let rain = library
+        .import(&fixture("notes-on-rain.epub"), now + 2)
+        .unwrap();
+    assert_eq!(
+        library
+            .import(&fixture("lantern-keeper.epub"), now + 3)
+            .unwrap(),
+        lantern,
+        "同一本书再导入还是同一条记录"
+    );
+    assert!(
+        library.import(&fixture("make-epubs.py"), now).is_err(),
+        "不是 EPUB 的文件不进书库"
+    );
+
+    let books = library.books(Sort::Manual, None).unwrap();
+    assert_eq!(books.len(), 3);
+    let first = &books[0];
+    assert_eq!(first.id, rain, "手动排序时新导入的在最前");
+    assert_eq!(first.author.as_deref(), Some("Ivy Chen"));
+    assert_eq!(first.last_opened_at, None, "没打开过的书显示 NEW");
+    assert_eq!(first.added_at, now + 2);
+    assert_eq!(
+        std::fs::read(&first.file).unwrap(),
+        std::fs::read(fixture("notes-on-rain.epub")).unwrap()
+    );
+    assert_eq!(first.file, dir.join(format!("Books/{rain}.epub")));
+    let cover = std::fs::read(first.cover.as_ref().unwrap()).unwrap();
+    assert_eq!(&cover[..3], [0xFF, 0xD8, 0xFF], "封面抽出来是 JPEG");
+
+    assert_eq!(
+        titles(&library, Sort::Title, None),
+        ["Notes on Rain", "Small Hours", "The Lantern Keeper"]
+    );
+    assert_eq!(
+        titles(&library, Sort::Author, None),
+        ["Small Hours", "Notes on Rain", "The Lantern Keeper"]
+    );
+    library
+        .open_book(&lantern, "The Lantern Keeper", now + 10)
+        .unwrap();
+    assert_eq!(
+        titles(&library, Sort::Recent, None),
+        ["The Lantern Keeper", "Notes on Rain", "Small Hours"],
+        "最近打开的在前，没打开过的按导入时间"
+    );
+
+    let chapter_two = Locator {
+        spine_index: 1,
+        char_offset: 3,
+    };
+    library
+        .save_progress(
+            &lantern,
+            Locator {
+                spine_index: 1,
+                char_offset: 0,
+            },
+            Some(0.5),
+        )
+        .unwrap();
+    library.save_progress(&lantern, chapter_two, None).unwrap();
+    library
+        .import(&fixture("lantern-keeper.epub"), now + 20)
+        .unwrap();
+    let reopened = library
+        .open_book(&lantern, "The Lantern Keeper", now + 30)
+        .unwrap();
+    assert_eq!(reopened, chapter_two, "再导入不动读到的位置");
+    let lantern_book = library
+        .books(Sort::Recent, None)
+        .unwrap()
+        .into_iter()
+        .find(|book| book.id == lantern)
+        .unwrap();
+    assert_eq!(lantern_book.progress, 0.5, "算不出百分比时留着上次的");
+    assert_eq!(lantern_book.added_at, now, "再导入不改加入时间");
+
+    assert_eq!(
+        counts(&library),
+        [
+            ("Want to Read".to_string(), 0),
+            ("Finished".to_string(), 0),
+            ("Books".to_string(), 3),
+        ]
+    );
+    let collections = library.collections().unwrap();
+    let want_to_read = collections[0].id;
+    let books_collection = collections[2].id;
+    assert_eq!(collections[0].kind, CollectionKind::WantToRead);
+    let holiday = library.create_collection("Holiday", now).unwrap();
+    library
+        .add_to_collection(holiday, &[lantern.clone(), small.clone()], now)
+        .unwrap();
+    library
+        .add_to_collection(holiday, std::slice::from_ref(&small), now)
+        .unwrap();
+    library
+        .add_to_collection(want_to_read, std::slice::from_ref(&rain), now)
+        .unwrap();
+    assert!(
+        library
+            .add_to_collection(books_collection, std::slice::from_ref(&rain), now)
+            .is_err(),
+        "Books 的成员由书库决定"
+    );
+    assert_eq!(
+        titles(&library, Sort::Title, Some(holiday)),
+        ["Small Hours", "The Lantern Keeper"]
+    );
+    assert_eq!(
+        titles(&library, Sort::Title, Some(books_collection)).len(),
+        3
+    );
+    assert_eq!(
+        counts(&library),
+        [
+            ("Want to Read".to_string(), 1),
+            ("Finished".to_string(), 0),
+            ("Books".to_string(), 3),
+            ("Holiday".to_string(), 2),
+        ]
+    );
+
+    library
+        .add_bookmark(
+            &small,
+            Bookmark {
+                locator: chapter_two,
+                created_at: now,
+            },
+        )
+        .unwrap();
+    let small_files = library
+        .books(Sort::Title, None)
+        .unwrap()
+        .into_iter()
+        .find(|book| book.id == small)
+        .map(|book| (book.file, book.cover.unwrap()))
+        .unwrap();
+    library.remove_books(std::slice::from_ref(&small)).unwrap();
+    assert!(!small_files.0.exists() && !small_files.1.exists());
+    assert_eq!(
+        titles(&library, Sort::Title, None),
+        ["Notes on Rain", "The Lantern Keeper"]
+    );
+    assert_eq!(
+        titles(&library, Sort::Title, Some(holiday)),
+        ["The Lantern Keeper"]
+    );
+    assert!(library.bookmarks(&small).unwrap().is_empty());
+
+    library.remove_collection(want_to_read).unwrap();
+    library.remove_collection(holiday).unwrap();
+    assert_eq!(
+        counts(&library),
+        [("Finished".to_string(), 0), ("Books".to_string(), 2)],
+        "系统分类藏起来，用户分类删掉"
+    );
+    assert_eq!(titles(&library, Sort::Title, None).len(), 2, "书都还在");
+
+    let defaults = ShellState {
+        tab: Tab::Library,
+        view: LibraryView::Grid,
+        sort: Sort::Manual,
+        open_book: None,
+    };
+    assert_eq!(library.shell_state(defaults.clone()).unwrap(), defaults);
+    let chosen = ShellState {
+        tab: Tab::Audiobooks,
+        view: LibraryView::List,
+        sort: Sort::Title,
+        open_book: Some(lantern.clone()),
+    };
+    library.save_shell_state(&chosen).unwrap();
+    drop(library);
+    let library = Library::open(&dir.join("library.sqlite")).unwrap();
+    assert_eq!(library.shell_state(defaults).unwrap(), chosen);
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 升级前的书库：只有阅读进度、书签和设置，书由 LECTIO_BOOK 直接打开，没有文件记录。
+/// 建表语句照抄 user_version 1、2 时的原文。
+fn create_v2_library(path: &Path, id: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE books (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             spine_index INTEGER NOT NULL,
+             char_offset INTEGER NOT NULL,
+             opened_at INTEGER NOT NULL
+         );
+         CREATE TABLE bookmarks (
+             book_id TEXT NOT NULL REFERENCES books(id),
+             spine_index INTEGER NOT NULL,
+             char_offset INTEGER NOT NULL,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (book_id, spine_index, char_offset)
+         );
+         CREATE TABLE settings (
+             id INTEGER PRIMARY KEY CHECK (id = 0),
+             theme TEXT NOT NULL,
+             font_size REAL NOT NULL,
+             page_turn TEXT NOT NULL
+         );
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO books VALUES (?1, 'The Lantern Keeper', 1, 7, 1796000000)",
+        [id],
+    )
+    .unwrap();
+    db.execute("INSERT INTO bookmarks VALUES (?1, 1, 7, 1796000100)", [id])
+        .unwrap();
+    db.execute_batch("INSERT INTO settings VALUES (0, 'Quiet', 22.0, 'scroll');")
+        .unwrap();
+}
+
+#[test]
+fn upgrade_a_v2_library_and_keep_reading() {
+    let dir = temp_dir("upgrade");
+    let path = dir.join("library.sqlite");
+    let source = fixture("lantern-keeper.epub");
+    let id = book_id(&source).unwrap();
+    create_v2_library(&path, &id);
+    let saved = Locator {
+        spine_index: 1,
+        char_offset: 7,
+    };
+
+    let library = Library::open(&path).unwrap();
+    assert!(
+        library.books(Sort::Recent, None).unwrap().is_empty(),
+        "没导入过文件的老记录不在书库里显示"
+    );
+    let defaults = ReaderSettings {
+        theme: "Calm".to_string(),
+        font_size: 20.2,
+        page_turn: PageTurn::Curl,
+    };
+    assert_eq!(
+        library.reader_settings(defaults).unwrap(),
+        ReaderSettings {
+            theme: "Quiet".to_string(),
+            font_size: 22.0,
+            page_turn: PageTurn::Scroll,
+        }
+    );
+
+    // 启动时把包里的书重新导入：同一个 id，补上文件，进度和书签照旧。
+    library.import(&source, 1_796_400_000).unwrap();
+    let books = library.books(Sort::Recent, None).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(
+        books[0].added_at, 1_796_000_000,
+        "加入时间沿用老记录的打开时间"
+    );
+    assert_eq!(books[0].last_opened_at, Some(1_796_000_000));
+    assert_eq!(books[0].author.as_deref(), Some("Mara Quill"));
+    assert_eq!(
+        library
+            .open_book(&id, "The Lantern Keeper", 1_796_400_100)
+            .unwrap(),
+        saved
+    );
+    assert_eq!(
+        library.bookmarks(&id).unwrap(),
+        [Bookmark {
+            locator: saved,
+            created_at: 1_796_000_100,
+        }]
+    );
+    library.remove_books(std::slice::from_ref(&id)).unwrap();
+    assert!(library.bookmarks(&id).unwrap().is_empty());
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
