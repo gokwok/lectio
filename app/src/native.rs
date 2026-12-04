@@ -2114,7 +2114,7 @@ unsafe extern "C" {
 // 顶边在 y=466。iOS 26 的浮动面板按整屏宽 440 排版、再整体缩到 424 宽显示，所以下面的数都是录屏上
 // 量的乘以 440/424，相对面板左上角：
 // ✕ 圆心 (41.5, 40.5)，标题左缘 x=77；
-// A/A 胶囊 x 31–268.5、y 74.5–122.5，刻度点在它下面 8pt、间距 10；
+// A/A 胶囊 x 31–268.5、y 74.5–122.5，刻度点在它下面 8pt、间距 10，第一点左缘 x=71.5（录屏 x 77–212，crops/font_dots_after）；
 // 翻页和外观胶囊 x 281–409.5，两个图标的中心在胶囊里 x=36、88；
 // 亮度条中心 y=149.5，轨道 x 57–381；
 // 主题色块 117.5×90.5、圆角 18.5，三列左缘 31、161、291.5，两行上缘 193、301；
@@ -2129,6 +2129,7 @@ const TURN_PILL: (f64, f64) = (281.0, 128.5);
 const TURN_ICONS: [f64; 2] = [36.0, 88.0];
 const DOT: f64 = 3.5;
 const DOT_GAP: f64 = 6.5;
+const DOTS_LEFT: f64 = 71.5;
 const BRIGHTNESS_Y: f64 = 149.5;
 const TRACK: (f64, f64) = (57.0, 381.0);
 const SUN_X: (f64, f64) = (39.5, 399.5);
@@ -2239,16 +2240,12 @@ pub fn open_settings(settings: Settings, themes: &'static [Theme]) {
             CGSize::new(FONT_PILL.1, DOT),
         ),
     );
-    let row = settings.font_steps as f64 * (DOT + DOT_GAP) - DOT_GAP;
     let dot_views: Vec<Retained<UIView>> = (0..settings.font_steps)
         .map(|step| {
             let dot = UIView::initWithFrame(
                 UIView::alloc(mtm),
                 CGRect::new(
-                    CGPoint::new(
-                        (FONT_PILL.1 - row) / 2.0 + step as f64 * (DOT + DOT_GAP),
-                        0.0,
-                    ),
+                    CGPoint::new(DOTS_LEFT - FONT_PILL.0 + step as f64 * (DOT + DOT_GAP), 0.0),
                     CGSize::new(DOT, DOT),
                 ),
             );
