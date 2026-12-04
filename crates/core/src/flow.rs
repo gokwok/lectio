@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use quick_xml::events::{BytesStart, BytesText, Event};
 
@@ -34,6 +36,7 @@ pub enum BlockKind {
         text: String,
         centered: bool,
         grey: Option<u8>,
+        words: Option<WordParagraph>,
     },
     /// `width`、`height` 是图片的像素尺寸，按 CSS px 理解。
     Image {
@@ -43,6 +46,44 @@ pub enum BlockKind {
         caption: Option<String>,
         caption_centered: bool,
     },
+}
+
+#[derive(Clone)]
+pub struct WordParagraph {
+    pub language: Arc<str>,
+    pub indent: TextIndent,
+    pub justify: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum TextIndent {
+    Em(f32),
+    Px(f32),
+    Fraction(f32),
+}
+
+impl TextIndent {
+    fn parse(value: &str, inherited: Self) -> Option<Self> {
+        let value = value.trim();
+        if matches!(value, "inherit" | "unset") {
+            return Some(inherited);
+        }
+        if value == "initial" || value.parse::<f32>() == Ok(0.0) {
+            return Some(Self::Em(0.0));
+        }
+        let unit_start = value
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+            .len();
+        let (number, unit) = value.split_at(unit_start);
+        let number = number.parse::<f32>().ok().filter(|n| n.is_finite())?;
+        match unit {
+            "em" | "rem" => Some(Self::Em(number)),
+            "px" => Some(Self::Px(number)),
+            "pt" => Some(Self::Px(number * (4.0 / 3.0))),
+            "%" => Some(Self::Fraction(number / 100.0)),
+            _ => None,
+        }
+    }
 }
 
 impl Block {
@@ -61,6 +102,14 @@ impl Block {
 
 /// 读出一个 spine 项的块流，图片尺寸从图片文件头读出。
 pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
+    Ok(load_chapter_with_fonts(book, spine_index)?.0)
+}
+
+pub fn load_chapter_with_fonts(
+    book: &mut Epub,
+    spine_index: usize,
+) -> Result<(Vec<Block>, Vec<String>)> {
+    let language = book.latin_language().map(Arc::<str>::from);
     let href = book.spine[spine_index].href.clone();
     let dir = parent_dir(&href);
     let xhtml = book.read(&href)?;
@@ -69,6 +118,9 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
     let mut stack: Vec<Element> = Vec::new();
     let mut blocks: Vec<Block> = Vec::new();
     let mut building: Option<Building> = None;
+    let mut stylesheet: Option<String> = None;
+    let mut root_font = None;
+    let mut body_font = None;
     // 图片所在容器的栈深：容器关闭之前出现的段落算作图注。
     let mut figure_depth: Option<usize> = None;
     // 容器的上边距等着挂到它里面出现的第一块上。
@@ -80,8 +132,45 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
         let is_empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
-                let element = Element::parse(&e)?;
-                let style = Style::of(&rules, &stack, &element);
+                let mut element = Element::parse(&e)?;
+                let mut style = Style::of(&rules, &stack, &element);
+                if language.is_some() {
+                    let inherited = stack
+                        .last()
+                        .map_or(TextIndent::Em(0.0), |parent| parent.indent);
+                    let mut inline_font = None;
+                    if let Some(inline) = attr(&e, b"style")? {
+                        for (property, value) in inline.split(';').filter_map(|d| d.split_once(':'))
+                        {
+                            let property = property.trim();
+                            let value = value.trim();
+                            if property.eq_ignore_ascii_case("text-indent")
+                                && let Some(indent) = TextIndent::parse(value, inherited)
+                            {
+                                style.indent = indent;
+                            }
+                            if property.eq_ignore_ascii_case("font-family") && !value.is_empty() {
+                                inline_font = Some(value.to_string());
+                            }
+                        }
+                    }
+                    match element.name.as_str() {
+                        "html" => root_font = inline_font,
+                        "body" => {
+                            body_font = inline_font
+                                .or_else(|| css_font_family(&rules, &stack, &element))
+                                .filter(|value| !matches!(value.as_str(), "inherit" | "unset"))
+                                .or(root_font.take())
+                                .or_else(|| {
+                                    stack
+                                        .first()
+                                        .and_then(|root| css_font_family(&rules, &[], root))
+                                });
+                        }
+                        _ => {}
+                    }
+                    element.indent = style.indent;
+                }
                 match element.name.as_str() {
                     "link" if attr(&e, b"rel")?.as_deref() == Some("stylesheet") => {
                         if let Some(css_href) = attr(&e, b"href")? {
@@ -89,6 +178,7 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                             rules.extend(parse_rules(&String::from_utf8_lossy(&css)));
                         }
                     }
+                    "style" if language.is_some() && !is_empty => stylesheet = Some(String::new()),
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         building = Some(Building::Heading {
                             level: element.name.as_bytes()[1] - b'0',
@@ -118,6 +208,15 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                             Building::Paragraph {
                                 text: String::new(),
                                 style,
+                                words: language.as_ref().map(|language| WordParagraph {
+                                    language: language.clone(),
+                                    indent: style.indent,
+                                    justify: element.name != "li"
+                                        && !stack
+                                            .iter()
+                                            .any(|e| matches!(e.name.as_str(), "nav" | "li")),
+                                }),
+                                has_unlinked_text: false,
                             }
                         });
                     }
@@ -133,11 +232,26 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                         };
                         if let Some(source) = source {
                             // 段落里夹的图片：先把已有的文字收成一段，再放图片。
-                            if let Some(Building::Paragraph { text, style }) = building.take() {
-                                push_paragraph(&mut blocks, &mut container_margin_top, text, style);
+                            if let Some(Building::Paragraph {
+                                text,
+                                style,
+                                words,
+                                has_unlinked_text,
+                            }) = building.take()
+                            {
+                                push_paragraph(
+                                    &mut blocks,
+                                    &mut container_margin_top,
+                                    text,
+                                    style,
+                                    words.clone(),
+                                    has_unlinked_text,
+                                );
                                 building = Some(Building::Paragraph {
                                     text: String::new(),
                                     style,
+                                    words,
+                                    has_unlinked_text: false,
                                 });
                             }
                             let path = resolve(&dir, &source);
@@ -169,6 +283,10 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                 }
             }
             Event::Text(t) => {
+                if let Some(css) = &mut stylesheet {
+                    css.push_str(&unescape(&t));
+                    continue;
+                }
                 let Some(target) = building.as_mut() else {
                     continue;
                 };
@@ -179,7 +297,26 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                         in_number: true,
                         ..
                     } => push_collapsed(number, &text),
+                    Building::Paragraph {
+                        text: paragraph,
+                        words: Some(_),
+                        has_unlinked_text,
+                        ..
+                    } => {
+                        if !*has_unlinked_text
+                            && !text.trim().is_empty()
+                            && !stack.iter().any(|e| e.name == "a")
+                        {
+                            *has_unlinked_text = true;
+                        }
+                        push_collapsed(paragraph, &text);
+                    }
                     other => push_collapsed(other.text(), &text),
+                }
+            }
+            Event::CData(data) => {
+                if let Some(css) = &mut stylesheet {
+                    css.push_str(&data.decode()?);
                 }
             }
             Event::End(e) => {
@@ -189,6 +326,12 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                     figure_depth = None;
                 }
                 match (name.as_str(), building.take()) {
+                    ("style", unfinished) => {
+                        if let Some(css) = stylesheet.take() {
+                            rules.extend(parse_rules(&css));
+                        }
+                        building = unfinished;
+                    }
                     (
                         "span",
                         Some(Building::Heading {
@@ -236,8 +379,23 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
                             );
                         }
                     }
-                    ("p" | "li" | "blockquote", Some(Building::Paragraph { text, style })) => {
-                        push_paragraph(&mut blocks, &mut container_margin_top, text, style);
+                    (
+                        "p" | "li" | "blockquote",
+                        Some(Building::Paragraph {
+                            text,
+                            style,
+                            words,
+                            has_unlinked_text,
+                        }),
+                    ) => {
+                        push_paragraph(
+                            &mut blocks,
+                            &mut container_margin_top,
+                            text,
+                            style,
+                            words,
+                            has_unlinked_text,
+                        );
                     }
                     ("p" | "li" | "blockquote", Some(Building::Caption { text, centered })) => {
                         let text = text.trim().to_string();
@@ -270,7 +428,14 @@ pub fn load_chapter(book: &mut Epub, spine_index: usize) -> Result<Vec<Block>> {
         block.offset = offset;
         offset += block.char_len();
     }
-    Ok(blocks)
+    let families = body_font
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().trim_matches(['\'', '"']))
+        .filter(|name| !matches!(*name, "" | "inherit" | "initial" | "unset"))
+        .map(str::to_string)
+        .collect();
+    Ok((blocks, families))
 }
 
 enum Building {
@@ -284,6 +449,8 @@ enum Building {
     Paragraph {
         text: String,
         style: Style,
+        words: Option<WordParagraph>,
+        has_unlinked_text: bool,
     },
     Caption {
         text: String,
@@ -314,11 +481,16 @@ fn push_paragraph(
     container_margin_top: &mut Option<f32>,
     text: String,
     style: Style,
+    mut words: Option<WordParagraph>,
+    has_unlinked_text: bool,
 ) {
     let text = text
         .trim_matches(|c: char| c == ' ' || c == '\n')
         .to_string();
     if !text.is_empty() {
+        if let Some(words) = &mut words {
+            words.justify &= has_unlinked_text && !text.contains('\n');
+        }
         push_block(
             blocks,
             container_margin_top,
@@ -326,6 +498,7 @@ fn push_paragraph(
                 text,
                 centered: style.centered,
                 grey: style.grey,
+                words,
             },
         );
     }
@@ -370,6 +543,7 @@ fn unescape(text: &BytesText) -> String {
 struct Element {
     name: String,
     classes: Vec<String>,
+    indent: TextIndent,
 }
 
 impl Element {
@@ -378,12 +552,15 @@ impl Element {
         let classes = attr(e, b"class")?
             .map(|c| c.split_ascii_whitespace().map(str::to_string).collect())
             .unwrap_or_default();
-        Ok(Element { name, classes })
+        Ok(Element {
+            name,
+            classes,
+            indent: TextIndent::Em(0.0),
+        })
     }
 }
 
-/// 一个元素从出版方 CSS 得到的、排版用得上的几项。不做继承：扉页居中的 `div.tp` 里，
-/// 标题仍然靠左，和 Apple 图书一致（录屏第 2.6 秒）。
+/// 扉页居中的 `div.tp` 里标题仍靠左，和 Apple 图书一致（录屏第 2.6 秒）。
 #[derive(Clone, Copy)]
 struct Style {
     centered: bool,
@@ -391,11 +568,15 @@ struct Style {
     grey: Option<u8>,
     /// 百分比的 `margin-top`，写成比例。
     margin_top: Option<f32>,
+    indent: TextIndent,
 }
 
 impl Style {
     /// 按特指度从低到高叠上匹配的规则，同特指度的按出现顺序，后面的覆盖前面的。
-    fn of(rules: &[Rule], ancestors: &[Element], element: &Element) -> Style {
+    fn of(rules: &[Rule], ancestors: &[Element], element: &Element) -> Self {
+        let inherited = ancestors
+            .last()
+            .map_or(TextIndent::Em(0.0), |parent| parent.indent);
         let mut style = Style {
             centered: false,
             bold: matches!(
@@ -404,6 +585,7 @@ impl Style {
             ),
             grey: None,
             margin_top: None,
+            indent: inherited,
         };
         let mut matching: Vec<&Rule> = rules
             .iter()
@@ -423,6 +605,13 @@ impl Style {
             if let Some(margin_top) = rule.margin_top {
                 style.margin_top = Some(margin_top);
             }
+            if let Some(indent) = rule
+                .text_indent
+                .as_deref()
+                .and_then(|value| TextIndent::parse(value, inherited))
+            {
+                style.indent = indent;
+            }
         }
         style
     }
@@ -435,6 +624,16 @@ struct Rule {
     bold: Option<bool>,
     grey: Option<u8>,
     margin_top: Option<f32>,
+    text_indent: Option<String>,
+    font_family: Option<String>,
+}
+
+fn css_font_family(rules: &[Rule], ancestors: &[Element], element: &Element) -> Option<String> {
+    rules
+        .iter()
+        .filter(|rule| rule.font_family.is_some() && rule.selector.matches(ancestors, element))
+        .max_by_key(|rule| rule.selector.specificity())
+        .and_then(|rule| rule.font_family.clone())
 }
 
 /// 只认类型、类和后代组合（`h1.ct`、`div.tp p`），其余写法跳过。
@@ -477,8 +676,6 @@ impl Selector {
     }
 }
 
-/// 只读扉页和章标题用得上的声明：`text-align`、`font-weight` 的 normal 和 bold、灰色的 `color`、
-/// 百分比的 `margin-top`。
 fn parse_rules(css: &str) -> Vec<Rule> {
     let mut without_comments = String::with_capacity(css.len());
     let mut rest = css;
@@ -496,6 +693,8 @@ fn parse_rules(css: &str) -> Vec<Rule> {
         // `@charset "utf-8";` 之类的语句会粘在下一条规则前面。
         let prelude = prelude.rsplit(';').next().unwrap_or(prelude);
         let (mut centered, mut bold, mut grey, mut margin_top) = (None, None, None, None);
+        let mut text_indent = None;
+        let mut font_family = None;
         for declaration in declarations.split(';') {
             let Some((property, value)) = declaration.split_once(':') else {
                 continue;
@@ -506,6 +705,10 @@ fn parse_rules(css: &str) -> Vec<Rule> {
                 "font-weight" if value == "normal" => bold = Some(false),
                 "font-weight" if value == "bold" => bold = Some(true),
                 "color" => grey = parse_grey(value).or(grey),
+                "text-indent" if TextIndent::parse(value, TextIndent::Em(0.0)).is_some() => {
+                    text_indent = Some(value.to_string());
+                }
+                "font-family" if !value.is_empty() => font_family = Some(value.to_string()),
                 "margin-top" => {
                     let percent = value.strip_suffix('%').and_then(|p| p.parse::<f32>().ok());
                     margin_top = percent.map(|p| p / 100.0).or(margin_top);
@@ -535,6 +738,8 @@ fn parse_rules(css: &str) -> Vec<Rule> {
                     bold,
                     grey,
                     margin_top,
+                    text_indent: text_indent.clone(),
+                    font_family: font_family.clone(),
                 });
             }
         }

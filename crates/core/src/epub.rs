@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use icu_locale::{Locale, LocaleExpander, subtags::script};
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
 
@@ -39,6 +40,16 @@ struct ManifestItem {
 }
 
 impl Epub {
+    pub fn latin_language(&self) -> Option<&str> {
+        let language = self.language.as_deref()?.trim();
+        let mut locale: Locale = language.parse().ok()?;
+        if locale.id.language.is_unknown() && locale.id.script.is_none() {
+            return None;
+        }
+        LocaleExpander::new_extended().maximize(&mut locale.id);
+        (locale.id.script == Some(script!("Latn"))).then_some(language)
+    }
+
     pub fn open(path: &Path) -> Result<Epub> {
         let file = File::open(path).with_context(|| format!("打不开 {}", path.display()))?;
         let mut archive = ZipArchive::new(file).context("不是有效的 zip 文件")?;
