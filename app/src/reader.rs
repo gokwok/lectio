@@ -223,8 +223,9 @@ impl gpui::EventEmitter<CloseBook> for Reader {}
 pub struct Reader {
     library: Library,
     book_id: String,
-    /// 书库里存着的位置，和 `anchor` 不同时才写。
-    saved: Locator,
+    /// 书库里存着的位置和百分比，和现在算出来的不同时才写。打开时还不知道存着的百分比可不可信（None），
+    /// 全书排完、算得出来就写一次。
+    saved: (Locator, Option<f64>),
     title: SharedString,
     /// 目录项的标题和它指向的 spine 项。
     toc: Vec<(SharedString, usize)>,
@@ -364,7 +365,7 @@ impl Reader {
         Ok(Reader {
             library,
             book_id,
-            saved,
+            saved: (saved, None),
             title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
             folios: vec![None; epub.spine.len()],
@@ -682,20 +683,23 @@ impl Reader {
     }
 
     /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
+    /// 排完一章也调一次：全书排完的那一刻补写百分比。排版期间挪了位置时存的是 None，
+    /// 不补写的话书库会一直显示上次存的旧百分比。
     fn save_progress(&mut self) {
-        if self.anchor == self.saved {
-            return;
-        }
         // 书库里显示的百分比；全书还没排完时算不出来，留着上次的。
         let progress = self
             .page_number(self.reading_at())
             .zip(self.total_pages())
             .map(|(page, total)| page as f64 / total as f64);
+        let (saved, saved_progress) = self.saved;
+        if self.anchor == saved && (progress.is_none() || progress == saved_progress) {
+            return;
+        }
         match self
             .library
             .save_progress(&self.book_id, self.anchor, progress)
         {
-            Ok(()) => self.saved = self.anchor,
+            Ok(()) => self.saved = (self.anchor, progress.or(saved_progress)),
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
         }
     }
@@ -867,6 +871,7 @@ impl Reader {
         for forward in std::mem::take(&mut self.waiting) {
             self.turn(forward, false);
         }
+        self.save_progress();
         cx.notify();
     }
 
