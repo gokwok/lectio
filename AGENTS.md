@@ -2,19 +2,21 @@
 
 本地优先、高性能、注重颜值的阅读器。Rust + GPUI（`gpui-pre`）。
 
-## 当前阶段：只做 iPhone
+## 当前阶段：iPhone 打磨，开始 iPad
 
-- 只面向 iOS 的 iPhone。macOS 桌面和 iPadOS 暂不考虑。
-- 不为它们写适配代码、条件编译分支或预留抽象。iPad 的分栏、多窗口，桌面的菜单栏、快捷键都不做。
-- 交互按手机设计：触摸、单手操作、安全区、竖屏优先。
+- 面向 iOS 的 iPhone 和 iPadOS 的 iPad。macOS 桌面暂不考虑。
+- iPad 的开发点和优先级见 `.design/ipad/plan.md`：先做版面跟着窗口走（横屏双页、旋转和改窗口大小后保持阅读位置），再做外壳和面板。
+- 版面按窗口尺寸决定，不按设备型号判断：同一份代码在 iPhone 竖屏、iPad 竖屏、iPad 横屏和分屏窄窗口里各自算出合适的版面。
+- iPhone 交互仍按手机设计：触摸、单手操作、安全区、只支持竖屏。iPad 支持四个方向。
+- 键盘、触控板和多窗口留到 iPad 外壳做完之后。
 - 开发和调试可以在 macOS 上用 GPUI 起窗口，但只为了加快迭代，不追求桌面体验。
 
 ## 默认测试环境
 
-- 机型：iPhone 17 Pro Max、iPhone 16 Pro Max。
-- 系统：只在 iOS 27 上测试。部署目标仍为 iOS 26（`IPHONEOS_DEPLOYMENT_TARGET = 26.0`），但不专门在 iOS 26 上验证。
+- 机型：iPhone 17 Pro Max、iPhone 16 Pro Max、iPad mini（A17 Pro 模拟器，真机是 A20 Pro）。
+- 系统：只在 iOS 27 / iPadOS 27 上测试。部署目标仍为 iOS 26（`IPHONEOS_DEPLOYMENT_TARGET = 26.0`），但不专门在 iOS 26 上验证。
 - iOS 26 起才有的 API（如 Liquid Glass）可以直接使用，不写更低版本的降级分支。
-- 验证界面和性能时，以这两款机型的屏幕尺寸和 120Hz 刷新率为准。
+- 验证界面和性能时，以这些机型的屏幕尺寸和 120Hz 刷新率为准。
 
 ## 编码约定
 
