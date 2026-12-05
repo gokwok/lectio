@@ -370,12 +370,22 @@ impl Store {
         self.account_changed();
     }
 
+    /// 缓存里存的是已经做好圆角和书脊的封面，按网址和格子大小分开存：主线程上只剩贴图。
     fn cover(self: &Rc<Self>, book: &BookSummary, view: &UIImageView) {
         let Some(url) = book.cover_url.as_ref() else {
             return;
         };
-        if let Some(image) = unsafe { self.covers.objectForKey(&NSString::from_str(url)) } {
-            show_cover(view, &image);
+        let slot = view.bounds().size;
+        let key = finished_key(url, slot);
+        if let Some(finished) = unsafe { self.covers.objectForKey(&key) } {
+            show_cover(view, &finished);
+            return;
+        }
+        // 下载过、只是没按这个大小做过（比如点开商品页）：当场做，免得过渡时封面先空一下。
+        if let Some(art) = unsafe { self.covers.objectForKey(&NSString::from_str(url)) } {
+            let finished = finished_cover(&art, fitted(&art, slot));
+            unsafe { self.covers.setObject_forKey(&finished, &key) };
+            show_cover(view, &finished);
             return;
         }
         let mut waiters = self.cover_waiters.borrow_mut();
@@ -391,6 +401,7 @@ impl Store {
         }
     }
 
+    /// 读文件、解码、缩小和画书脊都在后台线程做：启动时书店一下要摆几十本封面，放在主线程上一本 1–5ms。
     fn load_covers(self: &Rc<Self>) {
         while self.covers_in_flight.get() < 5 {
             let Some(url) = self.cover_queue.borrow_mut().pop_front() else {
@@ -405,29 +416,63 @@ impl Store {
                 pending.remove(&url);
                 continue;
             }
+            let mut slots: Vec<CGSize> = Vec::new();
+            for view in waiters.iter().filter_map(|view| view.load()) {
+                let slot = view.bounds().size;
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
             drop(pending);
             self.covers_in_flight.set(self.covers_in_flight.get() + 1);
             let remote = url.clone();
             let dir = self.cache_dir.clone();
             let store = Rc::downgrade(self);
             self.run(
-                move || cover_bytes(&dir, &remote),
-                move |bytes| {
+                move || {
+                    let bytes = cover_bytes(&dir, &remote).ok()?;
+                    let art = UIImage::imageWithData(&NSData::with_bytes(&bytes))?;
+                    let finished: Vec<(CGSize, Retained<UIImage>)> = slots
+                        .into_iter()
+                        .map(|slot| (slot, finished_cover(&art, fitted(&art, slot))))
+                        .collect();
+                    Some((art, finished))
+                },
+                move |finished| {
                     let Some(store) = store.upgrade() else {
                         return;
                     };
                     store.covers_in_flight.set(store.covers_in_flight.get() - 1);
                     let waiters = store.cover_waiters.borrow_mut().remove(&url);
-                    if let (Ok(bytes), Some(waiters)) = (bytes, waiters)
-                        && let Some(image) = UIImage::imageWithData(&NSData::with_bytes(&bytes))
-                    {
+                    if let (Some((art, finished)), Some(waiters)) = (finished, waiters) {
                         unsafe {
                             store
                                 .covers
-                                .setObject_forKey(&image, &NSString::from_str(&url))
+                                .setObject_forKey(&art, &NSString::from_str(&url))
                         };
-                        for view in waiters.into_iter().filter_map(|view| view.load()) {
-                            show_cover(&view, &image);
+                        for (slot, image) in &finished {
+                            unsafe {
+                                store
+                                    .covers
+                                    .setObject_forKey(image, &finished_key(&url, *slot))
+                            };
+                        }
+                        // 后台开工以后才排进来、格子大小又不一样的（同一本书出现在另一排），再排一轮按它的大小做：
+                        // 这时它们还没有封面，晚一点出来不算跳。
+                        let mut late = Vec::new();
+                        for view in waiters {
+                            let Some(loaded) = view.load() else {
+                                continue;
+                            };
+                            let slot = loaded.bounds().size;
+                            match finished.iter().find(|(size, _)| *size == slot) {
+                                Some((_, image)) => show_cover(&loaded, image),
+                                None => late.push(view),
+                            }
+                        }
+                        if !late.is_empty() {
+                            store.cover_waiters.borrow_mut().insert(url.clone(), late);
+                            store.cover_queue.borrow_mut().push_back(url);
                         }
                     }
                     store.load_covers();
@@ -836,13 +881,24 @@ fn cover_view(
     view
 }
 
-fn show_cover(view: &UIImageView, art: &UIImage) {
-    let slot = view.bounds().size;
+fn finished_key(url: &str, slot: CGSize) -> Retained<NSString> {
+    NSString::from_str(&format!("{}x{} {url}", slot.width, slot.height))
+}
+
+/// 封面在格子里按比例放得下的最大尺寸。
+fn fitted(art: &UIImage, slot: CGSize) -> CGSize {
     // SAFETY: 解码好的图片，尺寸随时可读。
     let natural = unsafe { art.size() };
     let scale = (slot.width / natural.width).min(slot.height / natural.height);
-    let size = CGSize::new(natural.width * scale, natural.height * scale);
-    view.setImage(Some(&finished_cover(art, size)));
+    CGSize::new(natural.width * scale, natural.height * scale)
+}
+
+/// `finished` 是 `finished_cover` 按格子做好的封面，底边对齐格子底边、左右居中。
+fn show_cover(view: &UIImageView, finished: &UIImage) {
+    let slot = view.bounds().size;
+    // SAFETY: 同上。
+    let size = unsafe { finished.size() };
+    view.setImage(Some(finished));
     view.setContentMode(UIViewContentMode::Bottom);
     view.setBackgroundColor(None);
     shade_cover(
