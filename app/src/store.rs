@@ -10,6 +10,7 @@ use lectio_core::library::{Book, StoreEdition};
 use lectio_core::store::{self, BookSummary, Session};
 use objc2::rc::{Retained, Weak};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCache, NSData, NSDictionary, NSString};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSLayoutConstraint, NSObjectUIAccessibility,
@@ -26,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, styled, symbol};
+use crate::shelf::{finished_cover, press_feedback, shade_cover};
 use crate::shell::{ShellEvent, appearance_color, localized_decimal, localized_fields};
 use crate::tabs;
 
@@ -373,8 +375,7 @@ impl Store {
             return;
         };
         if let Some(image) = unsafe { self.covers.objectForKey(&NSString::from_str(url)) } {
-            view.setImage(Some(&image));
-            view.setBackgroundColor(None);
+            show_cover(view, &image);
             return;
         }
         let mut waiters = self.cover_waiters.borrow_mut();
@@ -426,8 +427,7 @@ impl Store {
                                 .setObject_forKey(&image, &NSString::from_str(&url))
                         };
                         for view in waiters.into_iter().filter_map(|view| view.load()) {
-                            view.setImage(Some(&image));
-                            view.setBackgroundColor(None);
+                            show_cover(&view, &image);
                         }
                     }
                     store.load_covers();
@@ -809,33 +809,22 @@ fn page_loading(scroll: &UIScrollView, content: &UIStackView) -> Retained<UIView
     holder
 }
 
-#[derive(Clone, Copy)]
-enum CoverStyle {
-    Fit,
-    Fill,
-}
-
+/// 一本书的封面格子，`width`×`height` 是格子；封面到了以后按原比例底边对齐、左右居中，
+/// 和书库用同一套做法（`shelf::finished_cover`）。
 fn cover_view(
     store: &Rc<Store>,
     book: &BookSummary,
     width: f64,
     height: f64,
-    style: CoverStyle,
     mtm: MainThreadMarker,
 ) -> Retained<UIImageView> {
-    let (placeholder, mode) = match style {
-        CoverStyle::Fit => (
-            symbol("book.closed.fill", width.min(28.0) * 0.7),
-            UIViewContentMode::ScaleAspectFit,
-        ),
-        CoverStyle::Fill => (None, UIViewContentMode::ScaleAspectFill),
-    };
-    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), placeholder.as_deref());
-    unsafe { view.setTintColor(Some(&UIColor::tertiaryLabelColor())) };
+    // 先给出格子大小：缓存里有封面时马上就要按它排，等不到 Auto Layout。
+    let view = UIImageView::initWithFrame(
+        UIImageView::alloc(mtm),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height)),
+    );
     view.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
-    view.setContentMode(mode);
-    view.setClipsToBounds(true);
-    view.layer().setCornerRadius(3.0);
+    view.layer().setCornerRadius(2.0);
     activate(
         &[
             view.widthAnchor().constraintEqualToConstant(width),
@@ -845,6 +834,24 @@ fn cover_view(
     );
     store.cover(book, &view);
     view
+}
+
+fn show_cover(view: &UIImageView, art: &UIImage) {
+    let slot = view.bounds().size;
+    // SAFETY: 解码好的图片，尺寸随时可读。
+    let natural = unsafe { art.size() };
+    let scale = (slot.width / natural.width).min(slot.height / natural.height);
+    let size = CGSize::new(natural.width * scale, natural.height * scale);
+    view.setImage(Some(&finished_cover(art, size)));
+    view.setContentMode(UIViewContentMode::Bottom);
+    view.setBackgroundColor(None);
+    shade_cover(
+        view,
+        CGRect::new(
+            CGPoint::new((slot.width - size.width) / 2.0, slot.height - size.height),
+            size,
+        ),
+    );
 }
 
 fn book_button(
@@ -954,7 +961,7 @@ fn book_row(
     book: &BookSummary,
 ) -> Retained<UIStackView> {
     let mtm = controller.mtm();
-    let cover = cover_view(store, book, 52.0, 76.0, CoverStyle::Fit, mtm);
+    let cover = cover_view(store, book, 52.0, 76.0, mtm);
     let text_block = vertical(2.0, mtm);
     let title = label(
         &book.title,
@@ -1019,6 +1026,7 @@ fn book_hit_area(
         },
         mtm,
     );
+    press_feedback(&tap, cover);
     tap.setTranslatesAutoresizingMaskIntoConstraints(false);
     tile.addSubview(&tap);
     activate(
@@ -1047,7 +1055,7 @@ fn shelf(
     for book in books {
         let tile = vertical(5.0, mtm);
         tile.setAlignment(UIStackViewAlignment::Leading);
-        let cover = cover_view(store, book, width, height, CoverStyle::Fit, mtm);
+        let cover = cover_view(store, book, width, height, mtm);
         let info = vertical(6.0, mtm);
         info.addArrangedSubview(&cover);
         let labels = vertical(2.0, mtm);

@@ -8,17 +8,19 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use lectio_core::library::{Book, ReadingGoalSettings, ReadingGoals};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, class, define_class,
     msg_send,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGInterpolationQuality};
 use objc2_foundation::{
     NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
 };
-use objc2_quartz_core::{CABasicAnimation, CAMediaTiming, CAShapeLayer, kCALineCapRound};
+use objc2_quartz_core::{
+    CABasicAnimation, CAMediaTiming, CAShapeLayer, CATransition, kCALineCapRound,
+};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSObjectUIAccessibility,
     NSTextAlignment, UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle,
@@ -30,7 +32,8 @@ use objc2_ui_kit::{
     UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate,
     UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
     UISheetPresentationControllerDetent, UIStackView, UITraitCollection, UITraitEnvironment,
-    UITraitUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController,
+    UITraitUserInterfaceStyle, UIView, UIViewAnimationOptions, UIViewAutoresizing,
+    UIViewController,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNCalendarNotificationTrigger, UNMutableNotificationContent,
@@ -40,7 +43,7 @@ use objc2_user_notifications::{
 use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, styled, symbol};
 use crate::reader::unix_now;
-use crate::shelf::{book_menu, cover_image, cover_view};
+use crate::shelf::{book_menu, cover_image, cover_view, press_feedback};
 use crate::shell::{Shelf, ShellEvent, appearance_color, local_calendar, localized_fields};
 use crate::store::Store;
 use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
@@ -109,7 +112,7 @@ pub(crate) struct HomeState {
     goals_y: Cell<f64>,
     clock: RefCell<Option<Clock>>,
     goal_visible: Cell<bool>,
-    rails: RefCell<Vec<Retained<UIScrollView>>>,
+    rails: RefCell<Vec<Rail>>,
     covers: RefCell<Vec<(String, Weak<UIView>)>>,
     store: Rc<Store>,
     catalog: RefCell<Option<Retained<UIStackView>>>,
@@ -341,6 +344,20 @@ impl HomeController {
             ),
         );
 
+        let animate = scroll.window().is_some()
+            && !old_rails.is_empty()
+            && !UIAccessibilityIsReduceMotionEnabled();
+        let headings: Vec<&str> = [("Continue", &home.continuing), ("Previous", &home.previous)]
+            .into_iter()
+            .filter(|(_, books)| !books.is_empty())
+            .map(|(heading, _)| heading)
+            .collect();
+        // 一整排出现或清空时，下面的内容要整体挪 169pt，卡片级的弹簧接不上，整页交叉淡入淡出。
+        if animate && old_rails.iter().map(|rail| rail.heading).ne(headings) {
+            let fade = CATransition::animation();
+            fade.setDuration(0.3);
+            scroll.layer().addAnimation_forKey(&fade, None);
+        }
         let mut y = 24.0;
         for (index, (heading, books)) in
             [("Continue", &home.continuing), ("Previous", &home.previous)]
@@ -367,6 +384,7 @@ impl HomeController {
             }
             let rail = horizontal(rect(0.0, y + 43.0, width, RAIL_HEIGHT), mtm);
             let card_width = (width * 0.67).clamp(220.0, 310.0);
+            let mut cards = Vec::new();
             for (index, book) in books.iter().enumerate() {
                 let x = INSET + index as f64 * (card_width + RAIL_GAP);
                 let (card, cover) = book_card(
@@ -380,19 +398,29 @@ impl HomeController {
                     .borrow_mut()
                     .push((book.id.clone(), Weak::from_retained(&cover)));
                 rail.addSubview(&card);
+                cards.push((book.id.clone(), card));
             }
             let rail_width = 2.0 * INSET + books.len() as f64 * (card_width + RAIL_GAP) - RAIL_GAP;
             rail.setContentSize(CGSize::new(rail_width, RAIL_HEIGHT));
-            if let Some(old) = old_rails.get(index) {
+            let old = old_rails.iter().find(|old| old.heading == heading);
+            if let Some(old) = old {
                 rail.setContentOffset(CGPoint::new(
-                    old.contentOffset()
+                    old.view
+                        .contentOffset()
                         .x
                         .clamp(0.0, (rail_width - width).max(0.0)),
                     0.0,
                 ));
             }
             scroll.addSubview(&rail);
-            state.rails.borrow_mut().push(rail);
+            if let Some(old) = old.filter(|_| animate) {
+                settle_cards(&rail, &old.cards, &cards);
+            }
+            state.rails.borrow_mut().push(Rail {
+                heading,
+                view: rail,
+                cards,
+            });
             y += 169.0;
         }
 
@@ -885,6 +913,86 @@ fn goal_colors() -> (Retained<UIColor>, Retained<UIColor>) {
     )
 }
 
+struct Rail {
+    heading: &'static str,
+    view: Retained<UIScrollView>,
+    cards: Vec<(String, Retained<UIView>)>,
+}
+
+/// 一排卡片重排时不整排闪换：留下的卡从旧位置滑到新位置，移走的缩小淡出，新来的放大淡入。
+/// 弹簧取系统默认的 0.5 秒、不回弹，与 `UICollectionView` 增删格子的手感一致。
+fn settle_cards(
+    rail: &UIScrollView,
+    before: &[(String, Retained<UIView>)],
+    after: &[(String, Retained<UIView>)],
+) {
+    let mtm = rail.mtm();
+    let shrunk = |scale: CGFloat| CGAffineTransform {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: scale,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let mut moving = Vec::new();
+    let mut arriving = Vec::new();
+    for (id, card) in after {
+        let Some((_, old)) = before.iter().find(|(old_id, _)| old_id == id) else {
+            card.setAlpha(0.0);
+            card.setTransform(shrunk(0.8));
+            arriving.push(card.clone());
+            continue;
+        };
+        moving.push((card.clone(), card.frame()));
+        card.setFrame(old.frame());
+    }
+    let leaving: Vec<Retained<UIView>> = before
+        .iter()
+        .filter(|(id, _)| !after.iter().any(|(new_id, _)| new_id == id))
+        .map(|(_, card)| card.clone())
+        .collect();
+    if leaving.is_empty()
+        && arriving.is_empty()
+        && moving.iter().all(|(card, frame)| card.frame() == *frame)
+    {
+        return;
+    }
+    for card in &leaving {
+        card.setUserInteractionEnabled(false);
+        rail.addSubview(card);
+    }
+    let gone = leaving.clone();
+    let animations = RcBlock::new(move || {
+        for (card, frame) in &moving {
+            card.setFrame(*frame);
+        }
+        for card in &arriving {
+            card.setAlpha(1.0);
+            card.setTransform(shrunk(1.0));
+        }
+        for card in &leaving {
+            card.setAlpha(0.0);
+            card.setTransform(shrunk(0.8));
+        }
+    });
+    let finish = RcBlock::new(move |_: Bool| {
+        for card in &gone {
+            card.removeFromSuperview();
+        }
+    });
+    UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+        UIViewAnimationOptions::AllowUserInteraction,
+        &animations,
+        Some(&finish),
+        mtm,
+    );
+}
+
 fn horizontal(frame: CGRect, mtm: MainThreadMarker) -> Retained<UIScrollView> {
     let rail = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), frame);
     rail.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
@@ -1004,6 +1112,7 @@ fn book_card(
         mtm,
     );
     open.addSubview(&cover);
+    press_feedback(&open, &cover);
 
     let byline = book.author.as_deref().unwrap_or("");
     let progress = if book.finished_at.is_some() {

@@ -519,7 +519,7 @@ impl SearchScreen {
                 covers.setDistribution(objc2_ui_kit::UIStackViewDistribution::FillEqually);
                 for book in books.iter().take(3) {
                     let tile = vertical(0.0, mtm);
-                    let cover = cover_view(&self.store, book, 99.0, 119.0, CoverStyle::Fit, mtm);
+                    let cover = cover_view(&self.store, book, 99.0, 119.0, mtm);
                     tile.setAlignment(UIStackViewAlignment::Center);
                     tile.addArrangedSubview(&cover);
                     book_hit_area(&self.store, &owner, book, &cover, &tile);
