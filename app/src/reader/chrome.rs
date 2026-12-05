@@ -134,10 +134,9 @@ impl Reader {
         let position = self
             .scrub_page
             .or_else(|| self.page_number(reading))
-            .zip(self.total_pages())
-            .map(|(number, total)| (number, total, format!("{number} of {total}")));
-        let progress = position.as_ref().map_or(0.0, |(number, total, _)| {
-            (*number as f32 - 1.0) / (*total as f32 - 1.0).max(1.0)
+            .zip(self.total_pages());
+        let progress = position.map_or(0.0, |(number, total)| {
+            (number as f32 - 1.0) / (total as f32 - 1.0).max(1.0)
         });
         let track = PROGRESS_X.1 - PROGRESS_X.0;
         let bottom = height - 956.0;
@@ -177,11 +176,14 @@ impl Reader {
                             .bg(with_alpha(theme.text, 0.75)),
                     ),
             )
-            .children(position.map(|(_, _, label)| {
+            .children(position.map(|(number, total)| {
                 centered_line(bottom + POSITION_Y, 15.0)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted())
-                    .child(label)
+                    .child(crate::localization::tr_numbers(
+                        "{0} of {1}",
+                        &[number, total],
+                    ))
             }))
     }
 }

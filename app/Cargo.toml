@@ -38,7 +38,7 @@ objc2-ui-kit = { workspace = true, features = [
     "UIViewControllerTransition",
     "UIZoomTransitionOptions",
 ] }
-objc2-foundation = { workspace = true, features = ["NSCache", "NSData", "NSObjCRuntime"] }
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSCache", "NSData", "NSObjCRuntime"] }
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 objc2-quartz-core.workspace = true
 objc2-uniform-type-identifiers.workspace = true
