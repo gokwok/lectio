@@ -73,10 +73,10 @@ fn import_sort_collect_and_remove_books() {
     assert_eq!(first.last_opened_at, None, "没打开过的书显示 NEW");
     assert_eq!(first.added_at, now + 2);
     assert_eq!(
-        std::fs::read(&first.file).unwrap(),
+        std::fs::read(first.file.as_ref().unwrap()).unwrap(),
         std::fs::read(fixture("notes-on-rain.epub")).unwrap()
     );
-    assert_eq!(first.file, dir.join(format!("Books/{rain}.epub")));
+    assert_eq!(first.file, Some(dir.join(format!("Books/{rain}.epub"))));
     let cover = std::fs::read(first.cover.as_ref().unwrap()).unwrap();
     assert_eq!(&cover[..3], [0xFF, 0xD8, 0xFF], "封面抽出来是 JPEG");
 
@@ -134,6 +134,7 @@ fn import_sort_collect_and_remove_books() {
             ("Want to Read".to_string(), 0),
             ("Finished".to_string(), 0),
             ("Books".to_string(), 3),
+            ("Downloaded".to_string(), 3),
         ]
     );
     let collections = library.collections().unwrap();
@@ -170,6 +171,7 @@ fn import_sort_collect_and_remove_books() {
             ("Want to Read".to_string(), 1),
             ("Finished".to_string(), 0),
             ("Books".to_string(), 3),
+            ("Downloaded".to_string(), 3),
             ("Holiday".to_string(), 2),
         ]
     );
@@ -188,7 +190,7 @@ fn import_sort_collect_and_remove_books() {
         .unwrap()
         .into_iter()
         .find(|book| book.id == small)
-        .map(|book| (book.file, book.cover.unwrap()))
+        .map(|book| (book.file.unwrap(), book.cover.unwrap()))
         .unwrap();
     library.remove_books(std::slice::from_ref(&small)).unwrap();
     assert!(!small_files.0.exists() && !small_files.1.exists());
@@ -206,7 +208,11 @@ fn import_sort_collect_and_remove_books() {
     library.remove_collection(holiday).unwrap();
     assert_eq!(
         counts(&library),
-        [("Finished".to_string(), 0), ("Books".to_string(), 2)],
+        [
+            ("Finished".to_string(), 0),
+            ("Books".to_string(), 2),
+            ("Downloaded".to_string(), 2),
+        ],
         "系统分类藏起来，用户分类删掉"
     );
     assert_eq!(titles(&library, Sort::Title, None).len(), 2, "书都还在");
@@ -357,7 +363,10 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
 
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX books_store_edition;
+        "DROP TABLE download_settings;
+         DELETE FROM collections WHERE system = 'downloaded';
+         ALTER TABLE books DROP COLUMN managed_download;
+         DROP INDEX books_store_edition;
          ALTER TABLE books DROP COLUMN store_id;
          ALTER TABLE books DROP COLUMN store_hash;
          PRAGMA user_version = 4;",
@@ -393,6 +402,44 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     assert_eq!(books[0].title, "Evening reading");
     assert_eq!(books[0].store_edition.as_ref(), Some(&edition));
     assert_eq!(books[1].store_edition.as_ref(), Some(&other));
+    let other_file = books[1].file.as_ref().unwrap();
+    let other_cover = books[1].cover.as_ref().unwrap();
+    library
+        .save_progress(&other_id, progress, Some(0.5))
+        .unwrap();
+    let downloaded = library
+        .collections()
+        .unwrap()
+        .into_iter()
+        .find(|collection| collection.kind == CollectionKind::Downloaded)
+        .unwrap();
+    assert_eq!(downloaded.count, 2);
+    library.set_remove_downloads_when_finished(true).unwrap();
+    library
+        .set_finished(&[id.clone(), other_id.clone()], Some(5))
+        .unwrap();
+    assert!(!other_file.exists());
+    assert!(other_cover.exists());
+    assert_eq!(
+        titles(&library, Sort::Title, Some(downloaded.id)),
+        ["Evening reading"]
+    );
+    assert_eq!(
+        titles(&library, Sort::Title, None),
+        ["Evening reading", "Small Hours"]
+    );
+    library.set_remove_downloads_when_finished(false).unwrap();
+    assert_eq!(
+        library
+            .import_store(&fixture("small-hours.epub"), 6, &other)
+            .unwrap(),
+        other_id,
+    );
+    assert!(other_file.exists());
+    assert_eq!(
+        library.open_book(&other_id, "Small Hours", 7).unwrap(),
+        progress
+    );
     assert_eq!(
         library.open_book(&id, "Evening reading", 5).unwrap(),
         progress
@@ -408,7 +455,7 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     drop(db);
     drop(library);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -442,7 +489,10 @@ fn continue_reading_and_finish_a_book_this_year() {
     // A v3 library can already contain reading sessions.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX books_store_edition;
+        "DROP TABLE download_settings;
+         DELETE FROM collections WHERE system = 'downloaded';
+         ALTER TABLE books DROP COLUMN managed_download;
+         DROP INDEX books_store_edition;
          ALTER TABLE books DROP COLUMN store_id;
          ALTER TABLE books DROP COLUMN store_hash;
          ALTER TABLE books DROP COLUMN display_title;

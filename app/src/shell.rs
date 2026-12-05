@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, PlatformTextSystem, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, px, rgb,
+    Subscription, Task, Window, WindowAppearance, div, prelude::*, px, rgb,
 };
 use lectio_core::library::{
     Book, Collection, CollectionKind, Library, LibraryView, ReadingDay, ReadingGoalSettings,
@@ -25,6 +25,7 @@ pub struct Shelf {
     pub tab: Tab,
     pub view: LibraryView,
     pub sort: Sort,
+    pub remove_downloads_when_finished: bool,
     pub books: Vec<Book>,
     pub collections: Vec<Collection>,
     /// 在 Want to Read 里的书。
@@ -46,7 +47,7 @@ impl Shelf {
     pub fn want_to_read_id(&self) -> Option<i64> {
         self.collections
             .iter()
-            .find(|collection| collection.kind == CollectionKind::WantToRead && !collection.hidden)
+            .find(|collection| collection.kind == CollectionKind::WantToRead)
             .map(|collection| collection.id)
     }
 }
@@ -66,6 +67,8 @@ pub enum ShellEvent {
     SetView(LibraryView),
     SetSort(Sort),
     RemoveBooks(Vec<String>),
+    RemoveDownloads(Vec<String>),
+    SetRemoveDownloadsWhenFinished(bool),
     AddToCollection(i64, Vec<String>),
     RemoveFromCollection(i64, Vec<String>),
     /// 新建分类，把这些书放进去（可以没有书）。
@@ -74,6 +77,7 @@ pub enum ShellEvent {
     RemoveCollection(i64),
     /// 藏起来的系统分类放回来。
     ShowCollection(i64),
+    ReorderCollections(Vec<i64>),
     OpenCollection(i64),
     /// 从分类页返回了书库。
     CloseCollection,
@@ -140,6 +144,7 @@ impl Shell {
                 tab: Tab::Library,
                 view: LibraryView::Grid,
                 sort: Sort::Recent,
+                remove_downloads_when_finished: false,
                 books: Vec::new(),
                 collections: Vec::new(),
                 want_to_read: Vec::new(),
@@ -180,6 +185,10 @@ impl Shell {
             }
             ShellEvent::OpenBook(id) => {
                 self.open_book(&id, cx);
+                #[cfg(target_os = "ios")]
+                if self.reader.is_none() {
+                    crate::tabs::cancel_cover_open();
+                }
                 Ok(())
             }
             ShellEvent::Import(paths) => {
@@ -203,6 +212,10 @@ impl Shell {
                 self.save_state()
             }
             ShellEvent::RemoveBooks(ids) => self.library.remove_books(&ids),
+            ShellEvent::RemoveDownloads(ids) => self.library.remove_downloads(&ids),
+            ShellEvent::SetRemoveDownloadsWhenFinished(on) => {
+                self.library.set_remove_downloads_when_finished(on)
+            }
             ShellEvent::AddToCollection(collection, ids) => {
                 self.library.add_to_collection(collection, &ids, unix_now())
             }
@@ -215,6 +228,7 @@ impl Shell {
                 .and_then(|id| self.library.add_to_collection(id, &ids, unix_now())),
             ShellEvent::RemoveCollection(id) => self.library.remove_collection(id),
             ShellEvent::ShowCollection(id) => self.library.show_collection(id),
+            ShellEvent::ReorderCollections(ids) => self.library.set_collection_order(&ids),
             ShellEvent::OpenCollection(id) => {
                 self.collection = Some(id);
                 Ok(())
@@ -305,8 +319,15 @@ impl Shell {
             let _ = self.save_state();
             return;
         };
+        let Some(file) = book.file.as_ref() else {
+            #[cfg(target_os = "ios")]
+            if let Some(edition) = book.store_edition {
+                crate::tabs::redownload(edition);
+            }
+            return;
+        };
         let reader = match Reader::open(
-            &book.file,
+            file,
             &book.title,
             &self.library_path,
             self.text_system.clone(),
@@ -469,6 +490,7 @@ impl Shell {
                 tab: self.state.tab,
                 view: self.state.view,
                 sort: self.state.sort,
+                remove_downloads_when_finished: self.library.remove_downloads_when_finished()?,
                 books: self.library.books(self.state.sort, None)?,
                 collections,
                 want_to_read,
@@ -548,7 +570,14 @@ fn local_reading_day(time: i64) -> ReadingDay {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
-        crate::tabs::sync(window, self.reader.is_some(), &self.shelf);
+        crate::tabs::sync(
+            window,
+            self.state
+                .open_book
+                .as_deref()
+                .filter(|_| self.reader.is_some()),
+            &self.shelf,
+        );
         if let Some((reader, _)) = &self.reader {
             return div().size_full().child(reader.clone());
         }
@@ -560,9 +589,13 @@ impl Render for Shell {
                 "书库里没有书：用 LECTIO_BOOK 指定一本 EPUB".into()
             }
         });
+        let background = match window.appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => 0x000000,
+            _ => 0xFFFFFF,
+        };
         div()
             .size_full()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(background))
             .pt(window.insets().safe_area.top + px(24.))
             .px(px(24.))
             .text_color(rgb(0x8A8174))

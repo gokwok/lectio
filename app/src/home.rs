@@ -35,7 +35,7 @@ use crate::reader::unix_now;
 use crate::shelf::{book_menu, cover_image, cover_view};
 use crate::shell::{Shelf, ShellEvent, local_calendar};
 use crate::store::Store;
-use crate::tabs::{emit, navigation, top_controller};
+use crate::tabs::{emit, navigation, open_book_from_cover, top_controller};
 
 const INSET: f64 = 28.0;
 const RAIL_HEIGHT: f64 = 92.0;
@@ -94,6 +94,7 @@ pub(crate) struct HomeState {
     clock: RefCell<Option<Clock>>,
     goal_visible: Cell<bool>,
     rails: RefCell<Vec<Retained<UIScrollView>>>,
+    covers: RefCell<Vec<(String, Weak<UIView>)>>,
     store: Rc<Store>,
     catalog: RefCell<Option<Retained<UIStackView>>>,
     catalog_y: Cell<f64>,
@@ -150,6 +151,7 @@ impl HomeController {
             clock: RefCell::new(None),
             goal_visible: Cell::new(false),
             rails: RefCell::new(Vec::new()),
+            covers: RefCell::new(Vec::new()),
             store,
             catalog: RefCell::new(None),
             catalog_y: Cell::new(0.0),
@@ -184,6 +186,16 @@ impl HomeController {
         self.layout_home();
     }
 
+    pub(crate) fn cover_views(&self, id: &str) -> Vec<Retained<UIView>> {
+        self.ivars()
+            .covers
+            .borrow()
+            .iter()
+            .filter(|(book, _)| book == id)
+            .filter_map(|(_, view)| view.load())
+            .collect()
+    }
+
     fn animate_goal_if_visible(&self, scroll: &UIScrollView) {
         let distance = self.ivars().goals_y.get() - scroll.contentOffset().y;
         let visible = (-170.0..143.0).contains(&distance);
@@ -215,6 +227,7 @@ impl HomeController {
         let was_visible = state.goal_visible.replace(false);
         state.goals_y.set(f64::INFINITY);
         state.clock.take();
+        state.covers.borrow_mut().clear();
         for view in scroll.subviews().iter() {
             view.removeFromSuperview();
         }
@@ -338,13 +351,16 @@ impl HomeController {
             let card_width = (width * 0.67).clamp(220.0, 310.0);
             for (index, book) in books.iter().enumerate() {
                 let x = INSET + index as f64 * (card_width + RAIL_GAP);
-                let card = book_card(
+                let (card, cover) = book_card(
                     book,
-                    Some(&shelf),
+                    Some((&shelf, heading == "Continue")),
                     rect(x, 0.0, card_width, RAIL_HEIGHT),
-                    open_action(book),
                     mtm,
                 );
+                state
+                    .covers
+                    .borrow_mut()
+                    .push((book.id.clone(), Weak::from_retained(&cover)));
                 rail.addSubview(&card);
             }
             let rail_width = 2.0 * INSET + books.len() as f64 * (card_width + RAIL_GAP) - RAIL_GAP;
@@ -619,20 +635,25 @@ impl HomeController {
         let rail = horizontal(rect(0.0, y + 48.0, width, book_height + 4.0), mtm);
         for index in 0..slots {
             let x = INSET + index as f64 * (book_width + RAIL_GAP);
-            let slot = button(
-                rect(x, 0.0, book_width, book_height),
-                move || {
-                    show_picker(settings, GoalField::Yearly, mtm);
-                },
-                mtm,
-            );
-            if let Some(book) = home.finished.get(index) {
+            let frame = rect(x, 0.0, book_width, book_height);
+            let slot = if let Some(book) = home.finished.get(index) {
                 let cover = cover_view(book, rect(0.0, 0.0, book_width, book_height), mtm);
                 center_cover(&cover, book_width);
                 cover.setUserInteractionEnabled(false);
+                let slot = button(frame, open_cover_action(book, &cover), mtm);
                 slot.addSubview(&cover);
                 accessible(&slot, &format!("{}, finished", book.title));
+                state
+                    .covers
+                    .borrow_mut()
+                    .push((book.id.clone(), Weak::from_retained(&cover)));
+                slot
             } else {
+                let slot = button(
+                    frame,
+                    move || show_picker(settings, GoalField::Yearly, mtm),
+                    mtm,
+                );
                 slot.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
                 slot.layer().setCornerRadius(7.0);
                 let number = serif(&(index + 1).to_string(), 33.0, regular, mtm);
@@ -640,7 +661,8 @@ impl HomeController {
                 number.setTextAlignment(center);
                 place(&slot, &number, rect(0.0, 0.0, book_width, book_height));
                 accessible(&slot, &format!("Book {}, adjust yearly goal", index + 1));
-            }
+                slot
+            };
             rail.addSubview(&slot);
         }
         rail.setContentSize(CGSize::new(
@@ -833,6 +855,16 @@ fn open_action(book: &Book) -> impl Fn() + 'static {
     move || emit(ShellEvent::OpenBook(id.clone()))
 }
 
+fn open_cover_action(book: &Book, cover: &UIView) -> impl Fn() + 'static {
+    let id = book.id.clone();
+    let cover = Weak::from(cover);
+    move || {
+        if let Some(cover) = cover.load() {
+            open_book_from_cover(&id, &cover);
+        }
+    }
+}
+
 fn center_cover(cover: &UIView, width: f64) {
     let mut frame = cover.frame();
     frame.origin.x += (width - frame.size.width) / 2.0;
@@ -841,11 +873,10 @@ fn center_cover(cover: &UIView, width: f64) {
 
 fn book_card(
     book: &Book,
-    shelf: Option<&Shelf>,
+    menu_source: Option<(&Shelf, bool)>,
     frame: CGRect,
-    handler: impl Fn() + 'static,
     mtm: MainThreadMarker,
-) -> Retained<UIView> {
+) -> (Retained<UIView>, Retained<UIView>) {
     let card = rounded(frame, 15.0, &UIColor::secondarySystemBackgroundColor(), mtm);
     if let Some(image) = book.cover.as_ref().and_then(cover_image)
         && let Some(cg) = unsafe { image.CGImage() }
@@ -873,11 +904,15 @@ fn book_card(
         }
     }
     let width = frame.size.width;
-    let reserved = if shelf.is_some() { 43.0 } else { 0.0 };
-    let open = button(rect(0.0, 0.0, width - reserved, RAIL_HEIGHT), handler, mtm);
+    let reserved = if menu_source.is_some() { 43.0 } else { 0.0 };
     let cover = cover_view(book, rect(11.0, 11.0, 47.0, 70.0), mtm);
     center_cover(&cover, 47.0);
     cover.setUserInteractionEnabled(false);
+    let open = button(
+        rect(0.0, 0.0, width - reserved, RAIL_HEIGHT),
+        open_cover_action(book, &cover),
+        mtm,
+    );
     open.addSubview(&cover);
 
     let byline = book.author.as_deref().unwrap_or("");
@@ -919,8 +954,10 @@ fn book_card(
     accessible(&open, &format!("{}, {byline}, {progress}", book.title));
     card.addSubview(&open);
 
-    let Some(shelf) = shelf else { return card };
-    let menu = book_menu(book, shelf, None, true, mtm);
+    let Some((shelf, in_continue)) = menu_source else {
+        return (card, cover);
+    };
+    let menu = book_menu(book, shelf, None, in_continue, mtm);
     open.setContextMenuInteractionEnabled(true);
     open.setMenu(Some(&menu));
     open.setShowsMenuAsPrimaryAction(false);
@@ -931,7 +968,7 @@ fn book_card(
     more.setShowsMenuAsPrimaryAction(true);
     accessible(&more, &format!("More for {}", book.title));
     place(&card, &more, rect(width - 46.0, 22.0, 44.0, 48.0));
-    card
+    (card, cover)
 }
 
 fn show_previous(books: &[Book], mtm: MainThreadMarker) {
@@ -948,9 +985,7 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
     root.addSubview(&scroll);
     let width = top.view().map_or(390.0, |view| view.bounds().size.width);
     for (index, book) in books.iter().enumerate() {
-        let id = book.id.clone();
-        let sheet = Weak::from_retained(&sheet);
-        let card = book_card(
+        let (card, _) = book_card(
             book,
             None,
             rect(
@@ -959,13 +994,6 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
                 width - 2.0 * INSET,
                 RAIL_HEIGHT,
             ),
-            move || {
-                if let Some(sheet) = sheet.load() {
-                    let id = id.clone();
-                    let done = RcBlock::new(move || emit(ShellEvent::OpenBook(id.clone())));
-                    sheet.dismissViewControllerAnimated_completion(true, Some(&done));
-                }
-            },
             mtm,
         );
         scroll.addSubview(&card);

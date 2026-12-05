@@ -26,6 +26,7 @@ objc2-ui-kit = { workspace = true, features = [
     "UIInteraction",
     "UIBarCommon",
     "UIAlertController",
+    "UIGraphicsRenderer",
     "UINavigationBar",
     "UINavigationController",
     "UINavigationItem",

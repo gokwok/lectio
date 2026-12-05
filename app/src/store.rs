@@ -176,6 +176,7 @@ impl Store {
     pub(crate) fn update_library(&self, books: &[Book]) {
         let editions: HashMap<_, _> = books
             .iter()
+            .filter(|book| book.file.is_some())
             .filter_map(|book| Some((book.store_edition.clone()?, book.id.clone())))
             .collect();
         let mut previous = self.library_books.borrow_mut();
@@ -243,10 +244,20 @@ impl Store {
     }
 
     fn request_download(self: &Rc<Self>, owner: &UIViewController, book: &BookSummary) {
-        let edition = StoreEdition {
-            id: book.id,
-            hash: book.hash.clone(),
-        };
+        self.download_edition(
+            owner,
+            StoreEdition {
+                id: book.id,
+                hash: book.hash.clone(),
+            },
+        );
+    }
+
+    pub(crate) fn download_edition(
+        self: &Rc<Self>,
+        owner: &UIViewController,
+        edition: StoreEdition,
+    ) {
         if self.downloads.borrow().contains_key(&edition)
             || self.library_books.borrow().contains_key(&edition)
         {
@@ -267,12 +278,11 @@ impl Store {
             } else {
                 let source = Weak::from(owner);
                 let store = self.clone();
-                let book = book.clone();
                 self.present_sign_in(
                     owner,
                     Some(Rc::new(move || {
                         if let Some(owner) = source.load() {
-                            store.request_download(&owner, &book);
+                            store.download_edition(&owner, edition.clone());
                         }
                     })),
                 );
