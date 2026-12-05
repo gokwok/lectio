@@ -1056,9 +1056,12 @@ pub fn share(text: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some(root) = root_controller() else {
+    let Some(mut presenter) = root_controller() else {
         return;
     };
+    while let Some(presented) = presenter.presentedViewController() {
+        presenter = presented;
+    }
     let items: Retained<NSArray<AnyObject>> =
         NSArray::from_retained_slice(&[Retained::into_super(Retained::into_super(
             NSString::from_str(text),
@@ -1070,7 +1073,7 @@ pub fn share(text: &str) {
             None,
         )
     };
-    root.presentViewController_animated_completion(&sheet, true, None);
+    presenter.presentViewController_animated_completion(&sheet, true, None);
 }
 
 // 目录面板，量自录屏第 30、34 秒（t030、t034）。面板顶边在 y≈63，以下坐标都相对面板左上角：
@@ -1079,7 +1082,7 @@ pub fn share(text: &str) {
 // 书签卡片高 71、左右缩进 8、彼此隔 8、圆角 20；标题 17pt、中心离卡片顶 27；日期 15pt、中心离卡片顶 49；
 // 页码右缘离卡片右边 19。
 const SHEET_TOP: f64 = 63.0;
-const SHEET_CLOSE: f64 = 41.0;
+const SHEET_CLOSE: (f64, f64) = (42.0, 41.0);
 const SHEET_TITLE_Y: f64 = 34.0;
 const SHEET_POSITION_Y: f64 = 50.0;
 const LIST_INSET: f64 = 25.0;
@@ -1131,6 +1134,7 @@ struct ListState {
     tab: Cell<Tab>,
     multiselect: Weak<UIButton>,
     delete: Weak<UIButton>,
+    share: Weak<UIButton>,
 }
 
 define_class!(
@@ -1198,7 +1202,7 @@ define_class!(
         #[unsafe(method(tableView:didSelectRowAtIndexPath:))]
         fn select(&self, table: &UITableView, index_path: &NSIndexPath) {
             if table.isEditing() {
-                update_contents_delete(self, table);
+                update_contents_actions(self, table);
                 return;
             }
             table.deselectRowAtIndexPath_animated(index_path, true);
@@ -1221,7 +1225,7 @@ define_class!(
 
         #[unsafe(method(tableView:didDeselectRowAtIndexPath:))]
         fn deselect(&self, table: &UITableView, _index_path: &NSIndexPath) {
-            update_contents_delete(self, table);
+            update_contents_actions(self, table);
         }
     }
 );
@@ -1303,11 +1307,13 @@ pub fn open_contents(contents: Contents) {
     let position = contents.position;
     let multiselect = UIButton::new(mtm);
     let delete = UIButton::new(mtm);
+    let share_selected = UIButton::new(mtm);
     let list = ContentsList::alloc(mtm).set_ivars(ListState {
         contents: RefCell::new(contents),
         tab: Cell::new(Tab::Chapters),
         multiselect: Weak::new(&multiselect),
         delete: Weak::new(&delete),
+        share: Weak::new(&share_selected),
     });
     let list: Retained<ContentsList> = unsafe { msg_send![super(list), init] };
     table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
@@ -1326,13 +1332,13 @@ pub fn open_contents(contents: Contents) {
         Some(&action(|| emit(Event::CloseSheet), mtm)),
     );
     close.setFrame(CGRect::new(
-        CGPoint::new(SHEET_CLOSE - 22.0, SHEET_CLOSE - 22.0),
+        CGPoint::new(SHEET_CLOSE.0 - 22.0, SHEET_CLOSE.1 - 22.0),
         CGSize::new(44.0, 44.0),
     ));
     header.addSubview(&close);
 
     multiselect.setFrame(CGRect::new(
-        CGPoint::new(width - 42.0 - 22.0, SHEET_CLOSE - 22.0),
+        CGPoint::new(width - SHEET_CLOSE.0 - 22.0, SHEET_CLOSE.1 - 22.0),
         CGSize::new(44.0, 44.0),
     ));
     multiselect.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
@@ -1367,6 +1373,25 @@ pub fn open_contents(contents: Contents) {
         let (list, table) = (list.clone(), table.clone());
         delete.addAction_forControlEvents(
             &action(move || delete_contents_selection(&list, &table), mtm),
+            UIControlEvents::TouchUpInside,
+        );
+    }
+    share_selected.setConfiguration(Some(&glass_configuration(
+        symbol("square.and.arrow.up", BUTTON_SYMBOL).as_deref(),
+        mtm,
+    )));
+    highlights::accessibility_label(&share_selected, "Share Selected");
+    share_selected.setFrame(CGRect::new(
+        CGPoint::new(width - 116.0, view.bounds().size.height - 78.0),
+        CGSize::new(44.0, 44.0),
+    ));
+    share_selected.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleLeftMargin | UIViewAutoresizing::FlexibleTopMargin,
+    );
+    {
+        let (list, table) = (list.clone(), table.clone());
+        share_selected.addAction_forControlEvents(
+            &action(move || share_contents_selection(&list, &table), mtm),
             UIControlEvents::TouchUpInside,
         );
     }
@@ -1434,6 +1459,7 @@ pub fn open_contents(contents: Contents) {
     header.addSubview(&segments);
     view.addSubview(&header);
     view.addSubview(&delete);
+    view.addSubview(&share_selected);
 
     set_contents_editing(&list, &table, false);
     scroll_home(&list, &table);
@@ -2307,7 +2333,7 @@ unsafe extern "C" {
 // 亮度条中心 y=149.5，轨道 x 57–381；
 // 主题色块 117.5×90.5、圆角 18.5，三列左缘 31、161、291.5，两行上缘 193、301；
 // Customize y 408–454.5。
-const SETTINGS_HEIGHT: f64 = 500.0;
+const SETTINGS_HEIGHT: f64 = 480.0;
 const SETTINGS_CLOSE: (f64, f64) = (41.5, 40.5);
 const SETTINGS_TITLE_X: f64 = 77.0;
 const PILL_TOP: f64 = 74.5;
@@ -2322,8 +2348,8 @@ const BRIGHTNESS_Y: f64 = 149.5;
 const TRACK: (f64, f64) = (57.0, 381.0);
 const SUN_X: (f64, f64) = (39.5, 399.5);
 const TILE: (f64, f64) = (117.5, 90.5);
-const TILE_X: [f64; 3] = [31.0, 161.0, 291.5];
-const TILE_Y: [f64; 2] = [193.0, 301.0];
+const TILE_X: [f64; 3] = [31.0, 160.5, 291.5];
+const TILE_Y: [f64; 2] = [192.0, 300.0];
 const STAR_INSET: f64 = 14.5;
 const CUSTOMIZE_TOP: f64 = 408.0;
 const CUSTOMIZE_HEIGHT: f64 = 46.5;
@@ -2357,9 +2383,11 @@ pub fn open_settings(settings: Settings) {
         return;
     };
     let width = root_view.bounds().size.width;
+    // UIKit scales the floating sheet into 8pt side insets. The detent is in unscaled points.
+    let height = SETTINGS_HEIGHT * width / (width - 16.0);
     view.setFrame(CGRect::new(
         CGPoint::new(0.0, 0.0),
-        CGSize::new(width, SETTINGS_HEIGHT),
+        CGSize::new(width, height),
     ));
 
     let close = UIButton::buttonWithConfiguration_primaryAction(
@@ -2572,7 +2600,7 @@ pub fn open_settings(settings: Settings) {
     if let Some(sheet) = controller.sheetPresentationController() {
         // detent 量的是底部安全区以上的那段，面板自己会往下再伸出安全区那么高。
         let bottom = root_view.safeAreaInsets().bottom;
-        let height = RcBlock::new(move |_| SETTINGS_HEIGHT - bottom);
+        let height = RcBlock::new(move |_| height - bottom);
         let detent = UISheetPresentationControllerDetent::customDetentWithIdentifier_resolver(
             None, &height, mtm,
         );
@@ -2701,19 +2729,15 @@ fn tile_configuration(
 ) -> Retained<UIButtonConfiguration> {
     let text = rgb(theme.text);
     let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-    let glyphs = styled(
-        "大小",
-        &UIFont::systemFontOfSize_weight(28.0, ui_weight(theme.heading_weight)),
-        &text,
-    );
-    // SAFETY: 字体属性的值就是 UIFont。
-    unsafe {
-        glyphs.addAttribute_value_range(
-            NSFontAttributeName,
-            &UIFont::systemFontOfSize_weight(14.0, ui_weight(theme.heading_weight)),
-            NSRange::new(1, 1),
-        );
-    }
+    let weight = ui_weight(theme.heading_weight);
+    let face = |size| {
+        if theme.serif && customize::font_installed("Songti SC") {
+            customize::family_font("Songti SC", size, weight)
+        } else {
+            UIFont::systemFontOfSize_weight(size, weight)
+        }
+    };
+    let glyphs = customize::glyph_pair(&face(28.0), &face(14.0), &text);
     configuration.setAttributedTitle(Some(&glyphs));
     let name_weight = if theme.weight.0 <= FontWeight::NORMAL.0 {
         unsafe { UIFontWeightMedium }
@@ -3012,8 +3036,10 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
             Tab::Highlights if contents.highlights.is_empty() => {
                 Some(Retained::into_super(empty_state(
                     "No Highlights or Notes",
-                    "Touch and hold a word to start a selection, drag to take in a whole passage, \
-                     then choose Highlight or Note. You can add a note to any highlight later.",
+                    "Tap and hold on a word. You can extend the selection\n\
+                     to include an entire passage. Then tap “Highlight” or\n\
+                     “Note”. You can add notes to highlighted passages\n\
+                     later by tapping the highlight and then “Note”.",
                     mtm,
                 )))
             }
@@ -3049,7 +3075,7 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
             }
         }
     }
-    update_contents_delete(list, table);
+    update_contents_actions(list, table);
 }
 
 fn set_contents_editing(list: &ContentsList, table: &UITableView, editing: bool) {
@@ -3075,16 +3101,54 @@ fn set_contents_editing(list: &ContentsList, table: &UITableView, editing: bool)
     reload(list, table, mtm);
 }
 
-fn update_contents_delete(list: &ContentsList, table: &UITableView) {
-    if let Some(delete) = list.ivars().delete.load() {
-        let editing = table.isEditing();
-        delete.setHidden(!editing);
-        delete.setEnabled(
-            editing
-                && table
-                    .indexPathsForSelectedRows()
-                    .is_some_and(|paths| paths.count() > 0),
-        );
+fn update_contents_actions(list: &ContentsList, table: &UITableView) {
+    let editing = table.isEditing();
+    let selected = table
+        .indexPathsForSelectedRows()
+        .is_some_and(|paths| paths.count() > 0);
+    for button in [&list.ivars().delete, &list.ivars().share] {
+        if let Some(button) = button.load() {
+            button.setHidden(!editing);
+            button.setEnabled(editing && selected);
+        }
+    }
+}
+
+fn share_contents_selection(list: &ContentsList, table: &UITableView) {
+    let Some(paths) = table.indexPathsForSelectedRows() else {
+        return;
+    };
+    let mut rows: Vec<_> = paths.iter().map(|path| path.row() as usize).collect();
+    rows.sort_unstable();
+    let contents = list.ivars().contents.borrow();
+    let items: Vec<_> = match list.ivars().tab.get() {
+        Tab::Chapters => return,
+        Tab::Bookmarks => rows
+            .iter()
+            .filter_map(|&row| contents.bookmarks.get(row))
+            .map(|card| {
+                let location = card.page.map_or_else(
+                    || card.title.to_string(),
+                    |page| format!("{} (Page {page})", card.title),
+                );
+                format!("{location}\n{}", card.date)
+            })
+            .collect(),
+        Tab::Highlights => rows
+            .iter()
+            .filter_map(|&row| contents.highlights.get(row))
+            .map(|card| {
+                let mut excerpt = format!("{}\n{}", card.location.title, card.text);
+                if let Some(note) = &card.note {
+                    excerpt.push_str("\n\n");
+                    excerpt.push_str(note);
+                }
+                excerpt
+            })
+            .collect(),
+    };
+    if !items.is_empty() {
+        share(&format!("{}\n\n{}", contents.title, items.join("\n\n")));
     }
 }
 
@@ -3264,9 +3328,9 @@ fn empty_state(
     configuration.setSecondaryText(Some(&NSString::from_str(detail)));
     configuration.setDirectionalLayoutMargins(NSDirectionalEdgeInsets {
         top: 0.0,
-        leading: 38.0,
+        leading: 32.0,
         bottom: 0.0,
-        trailing: 38.0,
+        trailing: 32.0,
     });
     let secondary = configuration.secondaryTextProperties();
     secondary.setFont(&UIFont::systemFontOfSize_weight(15.0, unsafe {

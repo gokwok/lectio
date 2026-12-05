@@ -27,9 +27,9 @@ use objc2_ui_kit::{
     NSTextAlignment, UIAction, UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath, UIButton,
     UIButtonConfiguration, UIColor, UIControlEvents, UICornerConfiguration, UICornerRadius, UIFont,
     UIFontDescriptor, UIFontDescriptorFamilyAttribute, UIFontDescriptorTraitsAttribute,
-    UIFontWeightBold, UIFontWeightRegular, UIFontWeightTrait, UIGraphicsImageRenderer,
-    UIGraphicsImageRendererContext, UIImageView, UILabel, UIMenu, UIMenuElement,
-    UIMenuElementState, UIMutableTraits, UINavigationController,
+    UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold, UIFontWeightTrait,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel, UIMenu,
+    UIMenuElement, UIMenuElementState, UIMutableTraits, UINavigationController,
     UINavigationItemLargeTitleDisplayMode, UIScrollView, UISlider, UISwitch, UIView,
     UIViewController,
 };
@@ -291,7 +291,7 @@ pub fn open_customize(customize: Customize) {
         let header = label(
             text,
             20.0,
-            unsafe { UIFontWeightBold },
+            unsafe { UIFontWeightSemibold },
             &UIColor::labelColor(),
             mtm,
         );
@@ -775,7 +775,7 @@ fn rounded(radius: CGFloat) -> Retained<UICornerConfiguration> {
 }
 
 /// 一个大“大”配一个小“小”。
-fn glyph_pair(
+pub(super) fn glyph_pair(
     large: &UIFont,
     small: &UIFont,
     color: &UIColor,
@@ -793,7 +793,7 @@ fn glyph_pair(
 }
 
 /// `family` 这个字体族里最接近 `weight` 的字体。
-fn family_font(
+pub(super) fn family_font(
     family: &str,
     size: CGFloat,
     weight: objc2_ui_kit::UIFontWeight,
@@ -976,7 +976,7 @@ fn push_fonts() {
     controller.pushViewController_animated(&list, true);
 }
 
-fn font_installed(family: &str) -> bool {
+pub(super) fn font_installed(family: &str) -> bool {
     UIFont::fontNamesForFamilyName(&NSString::from_str(family)).count() > 0
 }
 
