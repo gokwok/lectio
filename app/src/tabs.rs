@@ -277,19 +277,10 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
                 return;
             };
             let zoom = cover.map(|cover| {
-                let screen = window.bounds();
-                let size = cover.bounds().size;
-                let scale = (screen.size.width / size.width)
-                    .min((screen.size.height - window.safeAreaInsets().top) / size.height);
-                let size = CGSize::new(size.width * scale, size.height * scale);
-                let center = screen.mid();
-                let destination = CGRect::new(
-                    CGPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
-                    size,
-                );
+                let destination = screen_cover_rect(&window, cover.bounds().size);
                 (cover, destination)
             });
-            animate_cover(&window, snapshot, zoom);
+            animate_cover(&window, snapshot, zoom, None);
         }
         (None, false) => {
             let origin = VIEWS
@@ -311,6 +302,8 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
             let snapshot = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
             snapshot.setFrame(frame);
             snapshot.setUserInteractionEnabled(false);
+            // 下面无动画地弹出标签页时，系统把它的过渡视图加在窗口最上面；不压住的话书库会先露出几帧。
+            snapshot.layer().setZPosition(1.0);
             window.addSubview(&snapshot);
             let tab = shelf.tab;
             let shown = RcBlock::new(move || {
@@ -318,13 +311,16 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
                 let destination = VIEWS.with(|views| {
                     let views = views.borrow();
                     let views = views.as_ref()?;
-                    match tab {
+                    let cover = match tab {
                         Tab::Home => views
                             .home
                             .cover_views(&origin.book)
-                            .iter()
-                            .filter_map(|cover| visible_cover_frame(cover, &window))
-                            .min_by(|a, b| {
+                            .into_iter()
+                            .filter_map(|cover| {
+                                let frame = visible_cover_frame(&cover, &window)?;
+                                Some((cover, frame))
+                            })
+                            .min_by(|(_, a), (_, b)| {
                                 let previous = origin.frame.mid();
                                 let distance = |frame: &CGRect| {
                                     let center = frame.mid();
@@ -337,18 +333,28 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
                             .as_ref()
                             .unwrap_or(&views.library)
                             .cover(&origin.book)
-                            .and_then(|cover| visible_cover_frame(&cover, &window)),
+                            .and_then(|cover| {
+                                let frame = visible_cover_frame(&cover, &window)?;
+                                Some((cover, frame))
+                            }),
                         _ => None,
-                    }
+                    }?;
+                    Some(cover)
                 });
-                if let Some(destination) = destination {
-                    animate_cover(
-                        &window,
-                        None,
-                        Some((Retained::into_super(snapshot.clone()), destination)),
-                    );
-                } else {
-                    animate_cover(&window, Some(Retained::into_super(snapshot.clone())), None);
+                // 关书是开书倒放：封面从铺满屏幕缩回书架上的位置，阅读页的快照同时淡出。
+                // 压扁整页快照塞进封面框会变形，所以缩回去的是封面自己的快照。
+                let moving = destination.and_then(|(cover, frame)| {
+                    let moving = cover.snapshotViewAfterScreenUpdates(true)?;
+                    moving.setFrame(screen_cover_rect(&window, frame.size));
+                    Some((moving, frame, cover))
+                });
+                let backdrop = Retained::into_super(snapshot.clone());
+                backdrop.layer().setZPosition(0.0);
+                match moving {
+                    Some((moving, frame, cover)) => {
+                        animate_cover(&window, Some(backdrop), Some((moving, frame)), Some(cover))
+                    }
+                    None => animate_cover(&window, Some(backdrop), None, None),
                 }
             });
             root.presentViewController_animated_completion(&tabs, false, Some(&shown));
@@ -379,22 +385,47 @@ fn visible_cover_frame(cover: &UIView, window: &UIWindow) -> Option<CGRect> {
     cover.window().map(|_| frame)
 }
 
+/// 封面在屏幕中间按比例铺满时的位置（让开状态栏），开书放大到这里，关书从这里缩回。
+fn screen_cover_rect(window: &UIWindow, size: CGSize) -> CGRect {
+    let screen = window.bounds();
+    let scale = (screen.size.width / size.width)
+        .min((screen.size.height - window.safeAreaInsets().top) / size.height);
+    let size = CGSize::new(size.width * scale, size.height * scale);
+    let center = screen.mid();
+    CGRect::new(
+        CGPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
+        size,
+    )
+}
+
+/// 开书和关书的封面过渡。`backdrop` 是要淡出的整屏快照，`zoom` 是移动的封面和它的终点，
+/// `landing` 是关书时终点上那本真封面：过渡期间先藏起来，免得书架上同时有两本。
+/// 开书时封面放大后才淡出，露出阅读页；关书时封面一直不透明，落到书架上正好接上。
+/// 录屏里没有开书，时长参照书店封面放大成商品页（新录屏 78.08–78.3 秒，约 250–350ms），用系统弹簧。
 fn animate_cover(
     window: &UIWindow,
     backdrop: Option<Retained<UIView>>,
     zoom: Option<(Retained<UIView>, CGRect)>,
+    landing: Option<Retained<UIView>>,
 ) {
     if backdrop.is_none() && zoom.is_none() {
         return;
     }
     let mtm = window.mtm();
+    let reduced = UIAccessibilityIsReduceMotionEnabled();
     let overlay = UIView::initWithFrame(UIView::alloc(mtm), window.bounds());
     overlay.setUserInteractionEnabled(false);
     if let Some(backdrop) = &backdrop {
         overlay.addSubview(backdrop);
     }
-    if let Some((moving, _)) = &zoom {
+    let opening = landing.is_none();
+    let moving = zoom.as_ref().map(|(moving, _)| moving.clone());
+    if let Some(moving) = &moving {
         overlay.addSubview(moving);
+    }
+    let landing_alpha = landing.as_ref().map_or(1.0, |cover| cover.alpha());
+    if let Some(cover) = &landing {
+        cover.setAlpha(0.0);
     }
     window.addSubview(&overlay);
     let transition = RcBlock::new(move || {
@@ -403,22 +434,36 @@ fn animate_cover(
         }
         if let Some((moving, destination)) = &zoom {
             moving.setFrame(*destination);
-            moving.setAlpha(0.0);
         }
     });
-    let finish = RcBlock::new(move |_: Bool| overlay.removeFromSuperview());
-    UIView::animateWithDuration_delay_options_animations_completion(
-        if UIAccessibilityIsReduceMotionEnabled() {
-            0.15
-        } else {
-            0.35
-        },
+    let finish = RcBlock::new(move |_: Bool| {
+        overlay.removeFromSuperview();
+        if let Some(cover) = &landing {
+            cover.setAlpha(landing_alpha);
+        }
+    });
+    let options = UIViewAnimationOptions::AllowUserInteraction;
+    UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+        if reduced { 0.15 } else { 0.45 },
         0.0,
-        UIViewAnimationOptions::CurveEaseInOut | UIViewAnimationOptions::AllowUserInteraction,
+        0.0,
+        0.0,
+        options,
         &transition,
         Some(&finish),
         mtm,
     );
+    if let Some(moving) = moving.filter(|_| opening) {
+        let fade = RcBlock::new(move || moving.setAlpha(0.0));
+        UIView::animateWithDuration_delay_options_animations_completion(
+            0.18,
+            if reduced { 0.0 } else { 0.25 },
+            options | UIViewAnimationOptions::CurveEaseOut,
+            &fade,
+            None,
+            mtm,
+        );
+    }
 }
 
 fn root_controller(window: &Window) -> Option<Retained<UIViewController>> {
