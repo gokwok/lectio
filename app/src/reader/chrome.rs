@@ -368,6 +368,7 @@ impl Reader {
                 self.set_overlay(Overlay::Chrome);
             }
             Event::CloseBook => {
+                crate::native::hold_page_until_next_book();
                 crate::native::restore_shell_appearance();
                 cx.emit(super::CloseBook);
             }
