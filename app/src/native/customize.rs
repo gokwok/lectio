@@ -4,33 +4,45 @@
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 use block2::RcBlock;
 use gpui::{FontWeight, SharedString};
 use lectio_core::library::{Columns, ThemeCustomization};
+use lectio_core::typeset::word_spacing_after;
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSMutableAttributedString, NSNumber, NSRange, NSString};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFSet, CFString, CFType, CGFloat,
+    CGPoint, CGRect, CGSize,
+};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSMutableAttributedString, NSNumber, NSRange, NSString,
+};
 use objc2_ui_kit::{
     NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
     NSTextAlignment, UIAction, UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath, UIButton,
     UIButtonConfiguration, UIColor, UIControlEvents, UICornerConfiguration, UICornerRadius, UIFont,
-    UIFontWeightBold, UIFontWeightRegular, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
-    UIImageView, UILabel, UIMenu, UIMenuElement, UIMenuElementState, UIMutableTraits,
-    UINavigationController, UINavigationItemLargeTitleDisplayMode, UIScrollView, UISlider,
-    UISwitch, UIView, UIViewController,
+    UIFontDescriptor, UIFontDescriptorFamilyAttribute, UIFontDescriptorTraitsAttribute,
+    UIFontWeightBold, UIFontWeightRegular, UIFontWeightTrait, UIGraphicsImageRenderer,
+    UIGraphicsImageRendererContext, UIImageView, UILabel, UIMenu, UIMenuElement,
+    UIMenuElementState, UIMutableTraits, UINavigationController,
+    UINavigationItemLargeTitleDisplayMode, UIScrollView, UISlider, UISwitch, UIView,
+    UIViewController,
 };
 
-use super::{Event, SHEET, action, emit, interface_style, label, rgb, styled, symbol, ui_weight};
+use super::{
+    Event, SHEET, SINK, action, emit, interface_style, label, rgb, styled, symbol, ui_weight,
+};
 
 /// Customize Theme 要显示的全部内容。
 #[derive(Clone, PartialEq)]
 pub struct Customize {
     /// 当前主题改成的样子，开关和滑块显示的就是它。
     pub values: ThemeCustomization,
-    /// 设备上有的字体：(名字, 字体族)。
-    pub fonts: Vec<(SharedString, SharedString)>,
     pub preview: Preview,
     pub dark: bool,
 }
@@ -40,11 +52,13 @@ pub struct Customize {
 pub struct Preview {
     pub family: SharedString,
     pub weight: FontWeight,
+    pub latin: bool,
     pub text: u32,
     pub background: u32,
     /// 正文字号的倍数。
     pub line_height: f32,
     pub letter_spacing: f32,
+    pub word_spacing: f32,
     /// 阅读页左右的页边距，pt。
     pub margin: f32,
     pub justify: bool,
@@ -154,6 +168,17 @@ const RESET_CARD: (f64, f64) = (780.0, 50.0);
 const CONTENT_HEIGHT: f64 = 964.0;
 
 const SAMPLE: &str = "夜色渐深，我在窗边坐下，翻开那本读了一半的书，想趁着安静把它读完。窗外的风停了，灯下只剩书页翻动的声音。";
+const SAMPLE_LATIN: &str = "At dusk I took a book to the window and settled in to read. The wind had dropped outside, and the room was quiet enough to hear each page turn.";
+const FONT_CHOICES: [(&str, &str, bool); 8] = [
+    ("苹方", "PingFang SC", false),
+    ("宋体", "Songti SC", true),
+    ("楷体", "Kaiti SC", true),
+    ("圆体", "Yuanti SC", true),
+    ("冬青黑体", "Hiragino Sans GB", false),
+    ("黑体", "Heiti SC", false),
+    ("Palatino", "Palatino", false),
+    ("Georgia", "Georgia", false),
+];
 
 struct CustomizeSheet {
     controller: Retained<UINavigationController>,
@@ -169,7 +194,7 @@ struct CustomizeViews {
     font: Retained<UIButton>,
     bold: Retained<UISwitch>,
     layout: Retained<UISwitch>,
-    sliders: Vec<(Retained<UISlider>, Retained<UILabel>, Retained<UIImageView>)>,
+    sliders: Vec<(Retained<UISlider>, Retained<UILabel>, Retained<UIView>)>,
     columns: Retained<UIButton>,
     justify: Retained<UISwitch>,
 }
@@ -402,12 +427,27 @@ pub fn open_customize(customize: Customize) {
                 CGSize::new(300.0, 20.0),
             ));
             scroll.addSubview(&title);
-            let icon = UIImageView::initWithImage(
-                UIImageView::alloc(mtm),
-                symbol(spacing.symbol(), 17.0).as_deref(),
-            );
-            // SAFETY: 颜色是系统给的现成对象。
-            unsafe { icon.setTintColor(Some(&UIColor::labelColor())) };
+            let icon: Retained<UIView> = if matches!(spacing, Spacing::Character) {
+                let icon = label(
+                    "Abc\n↔",
+                    13.0,
+                    unsafe { UIFontWeightRegular },
+                    &UIColor::labelColor(),
+                    mtm,
+                );
+                icon.setNumberOfLines(2);
+                icon.setTextAlignment(NSTextAlignment::Center);
+                icon.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(32.0, 32.0)));
+                Retained::into_super(icon)
+            } else {
+                let icon = UIImageView::initWithImage(
+                    UIImageView::alloc(mtm),
+                    symbol(spacing.symbol(), 17.0).as_deref(),
+                );
+                // SAFETY: 颜色是系统给的现成对象。
+                unsafe { icon.setTintColor(Some(&UIColor::labelColor())) };
+                Retained::into_super(icon)
+            };
             icon.setCenter(CGPoint::new(ROW_TEXT_X + 16.0, top + SPACING_SLIDER_Y));
             scroll.addSubview(&icon);
             let (low, high, step) = spacing.range();
@@ -575,14 +615,11 @@ fn apply(
     if differs(&|previous| previous.preview != customize.preview) {
         draw_preview(views, &customize.preview);
     }
-    if differs(&|previous| {
-        previous.preview.family != customize.preview.family || previous.fonts != customize.fonts
-    }) {
-        let name = customize
-            .fonts
+    if differs(&|previous| previous.preview.family != customize.preview.family) {
+        let name = FONT_CHOICES
             .iter()
-            .find(|(_, family)| *family == customize.preview.family)
-            .map_or(customize.preview.family.as_ref(), |(name, _)| name.as_ref());
+            .find(|(_, family, _)| *family == customize.preview.family.as_ref())
+            .map_or(customize.preview.family.as_ref(), |(name, _, _)| *name);
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         configuration.setAttributedTitle(Some(&styled(
             name,
@@ -650,8 +687,9 @@ fn draw_preview(views: &CustomizeViews, preview: &Preview) {
 
     let sample = &views.sample;
     let line = SAMPLE_SIZE * f64::from(preview.line_height);
+    let passage = if preview.latin { SAMPLE_LATIN } else { SAMPLE };
     let text = styled(
-        SAMPLE,
+        passage,
         &family_font(&preview.family, SAMPLE_SIZE, weight),
         &color,
     );
@@ -669,6 +707,27 @@ fn draw_preview(views: &CustomizeViews, preview: &Preview) {
     unsafe {
         text.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, range);
         text.addAttribute_value_range(NSKernAttributeName, &kern, range);
+    }
+    if preview.word_spacing != 0.0 {
+        let mut slots = word_spacing_after(passage).into_iter().peekable();
+        let kern = NSNumber::numberWithDouble(
+            SAMPLE_SIZE * f64::from(preview.letter_spacing + preview.word_spacing),
+        );
+        let mut start = 0;
+        for (index, c) in passage.chars().enumerate() {
+            let len = c.len_utf16();
+            if slots.next_if_eq(&index).is_some() {
+                // SAFETY: the range covers one complete character and kerning takes an NSNumber.
+                unsafe {
+                    text.addAttribute_value_range(
+                        NSKernAttributeName,
+                        &kern,
+                        NSRange::new(start, len),
+                    );
+                }
+            }
+            start += len;
+        }
     }
     sample.setAttributedText(Some(&text));
     // 折行模式只截掉第三行之后的字，不加省略号。
@@ -739,9 +798,22 @@ fn family_font(
     size: CGFloat,
     weight: objc2_ui_kit::UIFontWeight,
 ) -> Retained<UIFont> {
-    let system = UIFont::systemFontOfSize_weight(size, weight);
-    let descriptor =
-        unsafe { system.fontDescriptor() }.fontDescriptorWithFamily(&NSString::from_str(family));
+    let family = NSString::from_str(family);
+    let number = NSNumber::numberWithDouble(weight);
+    // SAFETY: UIKit expects a family name and a weight-trait dictionary.
+    let descriptor = unsafe {
+        let traits =
+            NSDictionary::<NSString, NSNumber>::from_slices(&[UIFontWeightTrait], &[&*number]);
+        UIFontDescriptor::fontDescriptorWithFontAttributes(
+            &NSDictionary::<NSString, AnyObject>::from_slices(
+                &[
+                    UIFontDescriptorFamilyAttribute,
+                    UIFontDescriptorTraitsAttribute,
+                ],
+                &[&*family, &*traits],
+            ),
+        )
+    };
     UIFont::fontWithDescriptor_size(&descriptor, size)
 }
 
@@ -774,7 +846,7 @@ fn columns_menu(current: Columns, mtm: MainThreadMarker) -> Retained<UIMenu> {
     UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
 }
 
-/// 推入字体列表：设备上有的字体各一行，用它自己的字体写名字，当前那个打勾。点一行就换上，退回 Customize Theme。
+/// 推入字体列表。点已装字体即应用，下载字体等系统激活后再应用。
 fn push_fonts() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -794,7 +866,17 @@ fn push_fonts() {
     };
     view.setBackgroundColor(Some(&UIColor::systemGroupedBackgroundColor()));
     let top = 72.0;
-    let count = customize.fonts.len() as f64;
+    let choices: Vec<_> = std::iter::once(("Original", None, true))
+        .chain(
+            FONT_CHOICES
+                .into_iter()
+                .filter_map(|(name, family, downloadable)| {
+                    let installed = font_installed(family);
+                    (installed || downloadable).then_some((name, Some(family), installed))
+                }),
+        )
+        .collect();
+    let count = choices.len() as f64;
     let card = UIView::initWithFrame(
         UIView::alloc(mtm),
         CGRect::new(
@@ -805,36 +887,77 @@ fn push_fonts() {
     card.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
     card.setCornerConfiguration(&rounded(CARD_RADIUS));
     view.addSubview(&card);
-    for (index, (name, family)) in customize.fonts.iter().enumerate() {
+    let downloading = std::rc::Rc::new(std::cell::Cell::new(false));
+    for (index, (name, family, installed)) in choices.into_iter().enumerate() {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        configuration.setAttributedTitle(Some(&styled(
-            name,
-            &family_font(family, 17.0, unsafe { UIFontWeightRegular }),
-            &UIColor::labelColor(),
-        )));
-        if *family == customize.preview.family {
-            configuration.setImage(symbol("checkmark", 15.0).as_deref());
-            configuration.setImagePlacement(objc2_ui_kit::NSDirectionalRectEdge::Trailing);
+        let face = if let Some(family) = family.filter(|_| installed) {
+            family_font(family, 17.0, unsafe { UIFontWeightRegular })
+        } else {
+            UIFont::systemFontOfSize(17.0)
+        };
+        configuration.setAttributedTitle(Some(&styled(name, &face, &UIColor::labelColor())));
+        let selected = family == customize.values.font.as_deref();
+        let y = top + index as f64 * ROW;
+        if selected || !installed {
+            let icon = if selected {
+                "checkmark"
+            } else {
+                "arrow.down.circle"
+            };
+            let accessory =
+                UIImageView::initWithImage(UIImageView::alloc(mtm), symbol(icon, 15.0).as_deref());
+            // SAFETY: the tint is a UIKit system color.
+            unsafe { accessory.setTintColor(Some(&UIColor::labelColor())) };
+            accessory.setCenter(CGPoint::new(389.0, y + ROW / 2.0));
+            view.addSubview(&accessory);
         }
         configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
-        let family = family.clone();
         let weak = objc2::rc::Weak::from_retained(&controller);
+        let weak_list = objc2::rc::Weak::from_retained(&list);
+        let downloading = downloading.clone();
+        let progress = label(
+            "",
+            14.0,
+            unsafe { UIFontWeightRegular },
+            &UIColor::secondaryLabelColor(),
+            mtm,
+        );
+        progress.setTextAlignment(NSTextAlignment::Right);
+        progress.setFrame(CGRect::new(
+            CGPoint::new(CARD_X.1 - 180.0, y),
+            CGSize::new(143.0, ROW),
+        ));
+        view.addSubview(&progress);
         let row = UIButton::buttonWithConfiguration_primaryAction(
             &configuration,
             Some(&action(
                 move || {
-                    let family = family.to_string();
-                    change(|values| values.font = Some(family));
-                    if let Some(controller) = weak.load() {
-                        controller.popViewControllerAnimated(true);
+                    let (Some(controller), Some(list)) = (weak.load(), weak_list.load()) else {
+                        return;
+                    };
+                    if let Some(family) = family.filter(|family| !font_installed(family)) {
+                        if !downloading.replace(true) {
+                            download_font(
+                                family,
+                                &controller,
+                                &list,
+                                progress.clone(),
+                                downloading.clone(),
+                            );
+                        }
+                        return;
                     }
+                    change(|values| values.font = family.map(str::to_owned));
+                    controller.popViewControllerAnimated(true);
                 },
                 mtm,
             )),
         );
-        row.setContentHorizontalAlignment(objc2_ui_kit::UIControlContentHorizontalAlignment::Fill);
+        row.setContentHorizontalAlignment(
+            objc2_ui_kit::UIControlContentHorizontalAlignment::Leading,
+        );
         row.setFrame(CGRect::new(
-            CGPoint::new(CARD_X.0 + 8.0, top + index as f64 * ROW),
+            CGPoint::new(CARD_X.0 + 8.0, y),
             CGSize::new(CARD_X.1 - CARD_X.0 - 16.0, ROW),
         ));
         view.addSubview(&row);
@@ -851,4 +974,114 @@ fn push_fonts() {
         }
     }
     controller.pushViewController_animated(&list, true);
+}
+
+fn font_installed(family: &str) -> bool {
+    UIFont::fontNamesForFamilyName(&NSString::from_str(family)).count() > 0
+}
+
+type FontProgress = block2::Block<dyn Fn(u32, NonNull<CFDictionary<CFString, CFType>>) -> Bool>;
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C-unwind" {
+    static kCTFontFamilyNameAttribute: &'static CFString;
+    static kCTFontDownloadableAttribute: &'static CFString;
+    static kCTFontDescriptorMatchingPercentage: &'static CFString;
+
+    fn CTFontDescriptorCreateWithAttributes(
+        attributes: &CFDictionary<CFString, CFType>,
+    ) -> NonNull<CFType>;
+
+    fn CTFontDescriptorMatchFontDescriptorsWithProgressHandler(
+        descriptors: &CFArray<CFType>,
+        mandatory: Option<&CFSet<CFString>>,
+        progress: *mut FontProgress,
+    ) -> bool;
+}
+
+fn download_font(
+    family: &'static str,
+    controller: &Retained<UINavigationController>,
+    list: &Retained<UIViewController>,
+    label: Retained<UILabel>,
+    downloading: std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    let Some(cx) = SINK.with(|sink| Some(sink.borrow().as_ref()?.cx.clone())) else {
+        downloading.set(false);
+        return;
+    };
+    let progress = Arc::new(AtomicI32::new(0));
+    let report = progress.clone();
+    let block = RcBlock::new(
+        move |state: u32, info: NonNull<CFDictionary<CFString, CFType>>| {
+            match state {
+                1 => report.store(101, Ordering::Relaxed),
+                5 => {
+                    // SAFETY: the CoreText download callback supplies the percentage key in this state.
+                    let percent = unsafe { info.as_ref().get(kCTFontDescriptorMatchingPercentage) }
+                        .and_then(|number| number.downcast::<CFNumber>().ok())
+                        .and_then(|number| number.as_f64())
+                        .unwrap_or(0.0);
+                    report.store(percent.round().clamp(0.0, 100.0) as i32, Ordering::Relaxed);
+                }
+                8 => {
+                    report.store(-1, Ordering::Relaxed);
+                    return Bool::NO;
+                }
+                _ => {}
+            }
+            Bool::YES
+        },
+    );
+    let name = CFString::from_str(family);
+    // SAFETY: CoreText takes a family string and a Boolean. The descriptor follows the Create Rule
+    // and CoreText copies the progress block before invoking it on its private queue.
+    let started = unsafe {
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCTFontFamilyNameAttribute, kCTFontDownloadableAttribute],
+            &[&name, CFBoolean::new(true)],
+        );
+        let descriptor = CFRetained::from_raw(CTFontDescriptorCreateWithAttributes(&attributes));
+        CTFontDescriptorMatchFontDescriptorsWithProgressHandler(
+            &CFArray::from_objects(&[&*descriptor]),
+            None,
+            RcBlock::as_ptr(&block),
+        )
+    };
+    if !started {
+        label.setText(Some(&NSString::from_str("Tap to retry")));
+        downloading.set(false);
+        return;
+    }
+    label.setText(Some(&NSString::from_str("Downloading…")));
+    let controller = objc2::rc::Weak::from_retained(controller);
+    let list = objc2::rc::Weak::from_retained(list);
+    let timer = cx.background_executor().clone();
+    cx.foreground_executor()
+        .spawn(async move {
+            loop {
+                timer.timer(Duration::from_millis(100)).await;
+                let (Some(controller), Some(list)) = (controller.load(), list.load()) else {
+                    break;
+                };
+                if controller.topViewController().as_deref() != Some(&*list) {
+                    break;
+                }
+                match progress.load(Ordering::Relaxed) {
+                    101 if font_installed(family) => {
+                        change(|values| values.font = Some(family.to_string()));
+                        controller.popViewControllerAnimated(true);
+                        break;
+                    }
+                    -1 | 101 => {
+                        label.setText(Some(&NSString::from_str("Tap to retry")));
+                        break;
+                    }
+                    0 => {}
+                    percent => label.setText(Some(&NSString::from_str(&format!("{percent}%")))),
+                }
+            }
+            downloading.set(false);
+        })
+        .detach();
 }

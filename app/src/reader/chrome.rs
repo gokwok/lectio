@@ -242,13 +242,7 @@ impl Reader {
                     self.native_customize(self.page_width, self.page_height),
                 );
             }
-            Event::Customize(mut values) => {
-                // 选回主题自己的字体等于没改字体。
-                if values.font.as_deref() == Some(self.theme_family().as_ref()) {
-                    values.font = None;
-                }
-                self.customizations[self.theme] = values;
-            }
+            Event::Customize(values) => self.customizations[self.theme] = values,
             Event::ResetTheme => self.customizations[self.theme] = super::plain_customization(),
             // ✓ 存下这次的改动，✕ 回到打开时的样子。
             Event::CloseCustomize { keep } => {
@@ -468,14 +462,15 @@ impl Reader {
         let layout = self.layout_for(width, height);
         crate::native::Customize {
             values: self.customization().clone(),
-            fonts: self.fonts.clone(),
             preview: crate::native::Preview {
                 family: layout.family,
                 weight: layout.weight,
+                latin: self.latin_layout,
                 text: theme.text,
                 background: theme.background,
                 line_height: layout.line_height,
                 letter_spacing: layout.letter_spacing,
+                word_spacing: layout.word_spacing,
                 margin: layout.margin,
                 justify: layout.justify,
             },

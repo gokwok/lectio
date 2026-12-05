@@ -54,15 +54,6 @@ const LINE_HEIGHT: f32 = 1.617;
 const PARAGRAPH_SPACING: f32 = 0.63;
 /// 页眉（书名）和页码的垂直中心，与界面栏按钮同一行。
 const HEADER_Y: f32 = 84.0;
-/// Customize Theme 的字体列表只列这台设备上装着的：宋体、楷体、圆体在 iOS 上要另行下载，没下载时不出现。
-const FONT_CHOICES: [(&str, &str); 6] = [
-    ("苹方", "PingFang SC"),
-    ("宋体", "Songti SC"),
-    ("楷体", "Kaiti SC"),
-    ("圆体", "Yuanti SC"),
-    ("冬青黑体", "Hiragino Sans GB"),
-    ("黑体", "Heiti SC"),
-];
 const FOLIO_Y: f32 = 906.0;
 
 /// Fast Fade 一次翻页的淡变时长。录屏没有演示 Fast Fade，按 Apple 图书的实际手感取 100–150ms 的中间。
@@ -215,8 +206,6 @@ pub struct Reader {
     epub: Arc<Mutex<Epub>>,
     latin_layout: bool,
     serif_family: SharedString,
-    /// 设备上有的字体：(名字, 字体族)。
-    fonts: Vec<(SharedString, SharedString)>,
     chapters: Vec<Option<Arc<Vec<Page>>>>,
     /// 每章照翻页排法的各页起始偏移，页码都照它数：Scroll 时同一处的页码和翻页时一样。
     folios: Vec<Option<Vec<usize>>>,
@@ -344,11 +333,6 @@ impl Reader {
         } else {
             "PingFang SC"
         };
-        let fonts = FONT_CHOICES
-            .iter()
-            .filter(|(_, family)| has(family))
-            .map(|&(name, family)| (name.into(), family.into()))
-            .collect();
         let now = Instant::now();
         let anchor = saved;
         Ok(Reader {
@@ -363,7 +347,6 @@ impl Reader {
             latin_layout: epub.latin_language().is_some(),
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
-            fonts,
             images: HashMap::new(),
             layout_key: None,
             generation: 0,
