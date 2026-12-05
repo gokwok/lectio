@@ -128,7 +128,7 @@
 "PingFang SC" = "苹方"; /* unverified */
 "Songti SC" = "宋体"; /* unverified */
 "Kaiti SC" = "楷体"; /* unverified */
-"Yuanti SC" = "圆体"; /* unverified */
+"Yuanti SC" = "圆体-简"; /* macOS/iOS localized family name */
 "Hiragino Sans GB" = "冬青黑体"; /* unverified */
 "Heiti SC" = "黑体"; /* unverified */
 "Bookmark: Added" = "已添加书签"; /* unverified */
