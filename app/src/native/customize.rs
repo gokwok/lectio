@@ -31,7 +31,7 @@ use objc2_ui_kit::{
     UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel, UIMenu,
     UIMenuElement, UIMenuElementState, UINavigationController,
     UINavigationItemLargeTitleDisplayMode, UIScrollView, UISlider, UISwitch, UIView,
-    UIViewController,
+    UIViewAutoresizing, UIViewController,
 };
 
 use crate::localization::{tr, tr_numbers};
@@ -171,15 +171,24 @@ const CONTENT_HEIGHT: f64 = 964.0;
 
 const SAMPLE: &str = "As night fell, I sat by the window and opened the book I had left half-read. I hoped to finish it in the quiet. Outside, the wind had stopped, and under the lamp I could hear only the turning of pages.";
 const SAMPLE_LATIN: &str = "At dusk I took a book to the window and settled in to read. The wind had dropped outside, and the room was quiet enough to hear each page turn.";
-const FONT_CHOICES: [(&str, bool); 8] = [
-    ("PingFang SC", false),
-    ("Songti SC", true),
-    ("Kaiti SC", true),
-    ("Yuanti SC", true),
-    ("Hiragino Sans GB", false),
-    ("Heiti SC", false),
-    ("Palatino", false),
-    ("Georgia", false),
+const FONT_CHOICES: &[(&str, &str, bool)] = &[
+    (".AppleSystemUIFont", "System", false),
+    (".AppleSystemUIFontSerif", "Serif", false),
+    (".AppleSystemUIFontMonospaced", "Mono", false),
+    (".AppleSystemUIFontRounded", "Rounded", false),
+    ("PingFang SC", "PingFang SC", false),
+    ("Songti SC", "Songti SC", true),
+    ("Kaiti SC", "Kaiti SC", true),
+    ("Yuanti SC", "Yuanti SC", true),
+    ("Hiragino Sans GB", "Hiragino Sans GB", false),
+    ("Heiti SC", "Heiti SC", false),
+    ("Athelas", "Athelas", false),
+    ("Charter", "Charter", false),
+    ("Georgia", "Georgia", false),
+    ("Iowan Old Style", "Iowan Old Style", false),
+    ("Palatino", "Palatino", false),
+    ("Seravek", "Seravek", false),
+    ("Times New Roman", "Times New Roman", false),
 ];
 
 struct CustomizeSheet {
@@ -607,10 +616,14 @@ fn apply(
         draw_preview(views, &customize.preview);
     }
     if differs(&|previous| previous.preview.family != customize.preview.family) {
-        let name = tr(&customize.preview.family);
+        let family = customize.preview.family.as_str();
+        let name = FONT_CHOICES
+            .iter()
+            .find(|&&(choice, _, _)| choice == family)
+            .map_or(family, |&(_, name, _)| name);
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         configuration.setAttributedTitle(Some(&styled(
-            &name,
+            &tr(name),
             &UIFont::systemFontOfSize(17.0),
             &UIColor::secondaryLabelColor(),
         )));
@@ -862,18 +875,26 @@ fn push_fonts() {
         return;
     };
     view.setBackgroundColor(Some(&UIColor::systemGroupedBackgroundColor()));
-    let top = 72.0;
-    let choices: Vec<_> = std::iter::once((None, true))
+    // Apple 图书的中文字体列表也将默认选项写作 Original。
+    let choices: Vec<_> = std::iter::once((None, "Original", true))
         .chain(
             FONT_CHOICES
-                .into_iter()
-                .filter_map(|(family, downloadable)| {
+                .iter()
+                .filter_map(|&(family, name, downloadable)| {
                     let installed = font_installed(family);
-                    (installed || downloadable).then_some((Some(family), installed))
+                    (installed || downloadable).then_some((Some(family), name, installed))
                 }),
         )
         .collect();
+    let top = 16.0;
     let count = choices.len() as f64;
+    let bounds = view.bounds();
+    let scroll = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), bounds);
+    scroll.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    scroll.setContentSize(CGSize::new(bounds.size.width, count * ROW + 2.0 * top));
+    view.addSubview(&scroll);
     let card = UIView::initWithFrame(
         UIView::alloc(mtm),
         CGRect::new(
@@ -883,18 +904,26 @@ fn push_fonts() {
     );
     card.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
     card.setCornerConfiguration(&rounded(CARD_RADIUS));
-    view.addSubview(&card);
+    scroll.addSubview(&card);
     let downloading = std::rc::Rc::new(std::cell::Cell::new(false));
-    for (index, (family, installed)) in choices.into_iter().enumerate() {
+    for (index, (family, name, installed)) in choices.into_iter().enumerate() {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         let face = if let Some(family) = family.filter(|_| installed) {
             family_font(family, 17.0, unsafe { UIFontWeightRegular })
         } else {
             UIFont::systemFontOfSize(17.0)
         };
-        // Apple 图书的中文字体列表也将默认选项写作 Original。
-        let name = family.map_or_else(|| "Original".to_owned(), tr);
-        configuration.setAttributedTitle(Some(&styled(&name, &face, &UIColor::labelColor())));
+        let localized = if family.is_some() {
+            tr(name)
+        } else {
+            name.to_owned()
+        };
+        let title = styled(&localized, &face, &UIColor::labelColor());
+        // 系统字体的汉字由苹方补齐，用拉丁字母展示不同的字形。
+        if localized != name && family.is_some_and(|name| name.starts_with(".AppleSystemUIFont")) {
+            title.appendAttributedString(&styled("  Aa", &face, &UIColor::secondaryLabelColor()));
+        }
+        configuration.setAttributedTitle(Some(&title));
         let selected = family == customize.values.font.as_deref();
         let y = top + index as f64 * ROW;
         if selected || !installed {
@@ -908,7 +937,7 @@ fn push_fonts() {
             // SAFETY: the tint is a UIKit system color.
             unsafe { accessory.setTintColor(Some(&UIColor::labelColor())) };
             accessory.setCenter(CGPoint::new(389.0, y + ROW / 2.0));
-            view.addSubview(&accessory);
+            scroll.addSubview(&accessory);
         }
         configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
         let weak = objc2::rc::Weak::from_retained(&controller);
@@ -926,7 +955,7 @@ fn push_fonts() {
             CGPoint::new(CARD_X.1 - 180.0, y),
             CGSize::new(143.0, ROW),
         ));
-        view.addSubview(&progress);
+        scroll.addSubview(&progress);
         let row = UIButton::buttonWithConfiguration_primaryAction(
             &configuration,
             Some(&action(
@@ -959,7 +988,7 @@ fn push_fonts() {
             CGPoint::new(CARD_X.0 + 8.0, y),
             CGSize::new(CARD_X.1 - CARD_X.0 - 16.0, ROW),
         ));
-        view.addSubview(&row);
+        scroll.addSubview(&row);
         if index > 0 {
             let line = UIView::initWithFrame(
                 UIView::alloc(mtm),
@@ -969,7 +998,7 @@ fn push_fonts() {
                 ),
             );
             line.setBackgroundColor(Some(&UIColor::separatorColor()));
-            view.addSubview(&line);
+            scroll.addSubview(&line);
         }
     }
     controller.pushViewController_animated(&list, true);
@@ -1051,7 +1080,7 @@ pub async fn activate_reader_font(
 ) {
     if !FONT_CHOICES
         .iter()
-        .any(|&(name, downloadable)| downloadable && name == family.as_ref())
+        .any(|&(name, _, downloadable)| downloadable && name == family.as_ref())
     {
         return;
     }
