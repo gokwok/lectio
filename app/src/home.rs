@@ -439,7 +439,7 @@ impl HomeController {
         let caption = serif("Today’s Reading", 20.0, semibold, mtm);
         caption.setTextAlignment(center);
         place(&timer, &caption, rect(0.0, 69.0, timer_width, 28.0));
-        let display = format!("{}:{:02}", today / 60, today % 60);
+        let display = format!("{}:{:02}", today / 3600, today / 60 % 60);
         let digit_width: f64 = 38.0;
         let colon_width = 19.0;
         let display_width = (display.len() - 1) as f64 * digit_width + colon_width;
