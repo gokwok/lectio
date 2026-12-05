@@ -9,6 +9,7 @@ mod collections;
 mod home;
 #[cfg(target_os = "ios")]
 mod ios;
+mod localization;
 #[cfg(target_os = "ios")]
 mod native;
 #[cfg(target_os = "ios")]

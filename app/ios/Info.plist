@@ -3,7 +3,12 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>zh_CN</string>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>Lectio</string>
 	<!-- 在"文件"等 App 里"用 Lectio 打开" EPUB。系统把文件拷进 Documents/Inbox 再交给 Lectio（不就地打开），

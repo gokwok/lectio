@@ -490,6 +490,7 @@ fn build(
             // SAFETY: 标签项是刚建的，交给控制器持有。
             unsafe { navigation.setTabBarItem(Some(&item)) };
             if tab == Tab::Library {
+                item.setTitle(Some(&NSString::from_str(&crate::localization::tr(title))));
                 library_navigation = Some(navigation.clone());
             }
             Retained::into_super(navigation)

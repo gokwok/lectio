@@ -35,6 +35,7 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$target_dir/aarch64-apple-ios-sim/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
+cp -R "$root/app/ios/"*.lproj "$app/"
 xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone \
     --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
 codesign --force --sign - "$app"
