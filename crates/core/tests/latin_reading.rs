@@ -64,6 +64,11 @@ fn main() {
     };
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     anonymous_blocks(&fixtures.join("anonymous-blocks.epub"), &spec, &mut shape);
+    undetermined_language(
+        &fixtures.join("undetermined-language.epub"),
+        &spec,
+        &mut shape,
+    );
     wuthering_heights(
         &fixtures.join("local/wuthering-heights.epub"),
         spec,
@@ -129,12 +134,38 @@ fn anonymous_blocks(
     assert_eq!(end.char_offset, page.lines.last().unwrap().start);
 }
 
+fn undetermined_language(
+    path: &Path,
+    spec: &PageSpec,
+    shape: &mut impl FnMut(&str, usize, f32) -> Shaped,
+) {
+    let mut book = Epub::open(path).unwrap();
+    assert_eq!(book.language.as_deref(), Some("und"));
+    assert_eq!(book.latin_language(), Some("en"));
+    let blocks = load_chapter(&mut book, 1).unwrap();
+    let paragraph = blocks
+        .iter()
+        .find(|block| {
+            matches!(&block.kind, BlockKind::Paragraph { words: Some(words), .. }
+            if words.language.as_ref() == "en")
+        })
+        .expect("English prose should use Latin word layout");
+    let pages = layout_chapter(&blocks, spec, shape);
+    let first_line = pages[0]
+        .lines
+        .iter()
+        .find(|line| line.start == paragraph.offset)
+        .unwrap();
+    assert!((first_line.carets[0] - (spec.content.x + spec.font_size)).abs() < 0.01);
+}
+
 fn jane_eyre(path: &Path, spec: &PageSpec, shape: &mut impl FnMut(&str, usize, f32) -> Shaped) {
     if !path.is_file() {
         eprintln!("latin_reading: optional local Jane Eyre sample is absent");
         return;
     }
     let mut book = Epub::open(path).unwrap();
+    assert!(book.latin_language().is_some());
     let phrase = "THE NEXT THING I remember is";
     let mut found = false;
     let mut total = 0;
@@ -143,9 +174,10 @@ fn jane_eyre(path: &Path, spec: &PageSpec, shape: &mut impl FnMut(&str, usize, f
         let pages = layout_chapter(&blocks, spec, shape);
         total += pages.len();
         for block in &blocks {
-            if let BlockKind::Paragraph { text, .. } = &block.kind
+            if let BlockKind::Paragraph { text, words, .. } = &block.kind
                 && let Some(byte) = text.find(phrase)
             {
+                assert!(words.is_some(), "Jane Eyre should use Latin word layout");
                 let start = block.offset + text[..byte].chars().count();
                 let end = start + phrase.chars().count();
                 found |= pages.iter().any(|page| {
@@ -324,4 +356,14 @@ fn wuthering_heights(
         hyphen_count > 0,
         "English body text should use the system hyphenation dictionary"
     );
+
+    let total: usize = (0..book.spine.len())
+        .map(|spine| {
+            load_chapter(&mut book, spine).map_or(1, |chapter| {
+                layout_chapter(&chapter, &spec, shape).len().max(1)
+            })
+        })
+        .sum();
+    eprintln!("latin_reading: Wuthering Heights ({total} pages)");
+    assert_eq!(total, 917);
 }

@@ -143,6 +143,24 @@ pub fn resolve_link(book: &mut Epub, link: &Link) -> Result<Option<Locator>> {
 }
 
 pub fn read_chapter(book: &mut Epub, spine_index: usize) -> Result<Chapter> {
+    parse_chapter(book, spine_index, None)
+}
+
+pub(crate) fn sample_chapter_letters(
+    book: &mut Epub,
+    spine_index: usize,
+    limit: usize,
+) -> Result<String> {
+    let mut letters = String::with_capacity(limit);
+    parse_chapter(book, spine_index, Some((&mut letters, limit)))?;
+    Ok(letters)
+}
+
+fn parse_chapter(
+    book: &mut Epub,
+    spine_index: usize,
+    mut sample: Option<(&mut String, usize)>,
+) -> Result<Chapter> {
     let language = book.latin_language().map(Arc::<str>::from);
     let href = book.spine[spine_index].href.clone();
     let dir = parent_dir(&href);
@@ -292,21 +310,23 @@ pub fn read_chapter(book: &mut Epub, spine_index: usize) -> Result<Chapter> {
                             {
                                 paragraph.finish(&mut blocks, &mut stack);
                             }
-                            let path = resolve(&dir, &source);
-                            let bytes = book.read(&path)?;
-                            let size = imagesize::blob_size(&bytes)
-                                .with_context(|| format!("读不出图片尺寸 {path}"))?;
-                            push_block(
-                                &mut blocks,
-                                &mut stack,
-                                BlockKind::Image {
-                                    href: path,
-                                    width: size.width as u32,
-                                    height: size.height as u32,
-                                    caption: None,
-                                    caption_centered: false,
-                                },
-                            );
+                            if sample.is_none() {
+                                let path = resolve(&dir, &source);
+                                let bytes = book.read(&path)?;
+                                let size = imagesize::blob_size(&bytes)
+                                    .with_context(|| format!("读不出图片尺寸 {path}"))?;
+                                push_block(
+                                    &mut blocks,
+                                    &mut stack,
+                                    BlockKind::Image {
+                                        href: path,
+                                        width: size.width as u32,
+                                        height: size.height as u32,
+                                        caption: None,
+                                        caption_centered: false,
+                                    },
+                                );
+                            }
                             figure_depth = Some(stack.len());
                         }
                     }
@@ -339,6 +359,22 @@ pub fn read_chapter(book: &mut Epub, spine_index: usize) -> Result<Chapter> {
                 let Some(target) = building.as_mut() else {
                     continue;
                 };
+                if let Some((letters, remaining)) = &mut sample {
+                    if matches!(target, Building::Paragraph { .. })
+                        && !stack
+                            .iter()
+                            .any(|element| matches!(element.name.as_str(), "a" | "nav"))
+                    {
+                        for letter in text.chars().filter(|c| c.is_alphabetic()).take(*remaining) {
+                            letters.push(letter);
+                            *remaining -= 1;
+                        }
+                        if *remaining == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 match target {
                     Building::Heading {
                         number: Some(number),

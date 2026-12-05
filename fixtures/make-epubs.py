@@ -52,7 +52,7 @@ def cover(title, author, color):
     return data.getvalue()
 
 
-def epub(slug, title, author, color, chapters, stylesheet):
+def epub(slug, title, author, color, chapters, stylesheet, language):
     stylesheet_item = (
         '<item id="style" href="stylesheet.css" media-type="text/css"/>\n'
         if stylesheet else ""
@@ -72,7 +72,7 @@ def epub(slug, title, author, color, chapters, stylesheet):
 <dc:identifier id="id">lectio-fixture-{slug}</dc:identifier>
 <dc:title>{title}</dc:title>
 <dc:creator>{author}</dc:creator>
-<dc:language>en</dc:language>
+<dc:language>{language}</dc:language>
 <meta property="dcterms:modified">2026-12-05T00:00:00Z</meta>
 </metadata>
 <manifest>
@@ -121,7 +121,17 @@ def epub(slug, title, author, color, chapters, stylesheet):
 
 
 for book in BOOKS:
-    epub(*book, [(heading, f"<h1>{heading}</h1><p>{text}</p>") for heading, text in CHAPTERS], "")
+    epub(*book, [(heading, f"<h1>{heading}</h1><p>{text}</p>") for heading, text in CHAPTERS],
+         "", "en")
 
 epub("anonymous-blocks", "The Harbour Light", "Mara Quill", (38, 70, 120),
-     [("The Harbour Light", ANONYMOUS_BODY)], ANONYMOUS_CSS)
+     [("The Harbour Light", ANONYMOUS_BODY)], ANONYMOUS_CSS, "en")
+
+epub("undetermined-language", "A Light Across the Harbour", "Mara Quill", (52, 75, 94), [
+    ("扉頁", "<p>燈塔守夜人的故事，獻給從海上回家的人，也獻給在岸邊等候的人。"
+     "願天黑之後，港灣依然留著一盞明燈，照亮漁船回家的路。</p>"),
+    ("Chapter I", '<h1>Chapter I</h1><p style="text-indent: 1em">'
+     "At the café, the keeper watched a little boat turn towards the harbour. "
+     "He fetched his coat and went down to the quay, where the fishermen were "
+     "already tying their lines in the fading light.</p>"),
+], "", "und")
