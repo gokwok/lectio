@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
 use lectio_core::epub::Epub;
-use lectio_core::flow::{BlockKind, load_chapter};
+use lectio_core::flow::{BlockKind, load_chapter, read_chapter, resolve_link};
 use lectio_core::typeset::{PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 fn main() {
@@ -70,8 +70,35 @@ fn main() {
         heading_font: 1,
     };
 
-    let contents = load_chapter(&mut book, 2).unwrap();
+    let contents = read_chapter(&mut book, 2).unwrap();
+    let chapter_one = contents
+        .links
+        .iter()
+        .find(|link| {
+            contents.blocks.iter().any(|block| {
+                matches!(&block.kind,
+                BlockKind::Paragraph { text, .. } if text == "Chapter I"
+                    && link.range == (block.offset..block.offset + block.char_len()))
+            })
+        })
+        .expect("the contents entry for Chapter I should be a link");
+    let target = resolve_link(&mut book, chapter_one).unwrap().unwrap();
+    assert_eq!(target.spine_index, 13);
+    let heading = load_chapter(&mut book, 13)
+        .unwrap()
+        .into_iter()
+        .find(|block| block.offset + block.char_len() > target.char_offset)
+        .unwrap();
+    assert!(
+        matches!(&heading.kind, BlockKind::Heading { title, .. } | BlockKind::Paragraph { text: title, .. } if title == "Chapter I")
+    );
+    let contents = contents.blocks;
     let pages = layout_chapter(&contents, &spec, &mut shape);
+    assert!(
+        contents.iter().any(|block| matches!(&block.kind,
+            BlockKind::Paragraph { text, .. } if text == "Comments & Questions")),
+        "contents entries should decode XML entities"
+    );
     for phrase in ["Brontë", "EDITOR’S", "[1850]", "‘WUTHERING"] {
         let mut seen = false;
         for block in &contents {
@@ -144,32 +171,19 @@ fn main() {
         assert!((line.carets[0] - (spec.content.x + indent)).abs() < 0.01);
     }
     let right = spec.content.x + spec.content.width;
-    assert!(
-        lines.iter().any(|line| {
-            opening.offset <= line.start
-                && line.end < dialogue.offset
-                && (line.carets.last().unwrap() - right).abs() < 0.01
-        }),
-        "prose should still justify when the words fit"
-    );
-    let BlockKind::Paragraph { text, .. } = &opening.kind else {
-        unreachable!();
-    };
-    let chars: Vec<_> = text.chars().collect();
-    let max_space = shape(" ", spec.body_font, spec.font_size).width + spec.font_size * 0.25;
-    for line in lines
+    let opening_end = opening.offset + opening.char_len();
+    let opening_lines: Vec<_> = lines
         .iter()
-        .filter(|line| (opening.offset..dialogue.offset).contains(&line.start))
-    {
-        for (index, c) in chars[line.start - opening.offset..line.end - opening.offset]
-            .iter()
-            .enumerate()
-        {
-            if *c == ' ' {
-                assert!(line.carets[index + 1] - line.carets[index] <= max_space + 0.1);
-            }
-        }
+        .filter(|line| (opening.offset..opening_end).contains(&line.start))
+        .collect();
+    assert!(opening_lines.len() > 3);
+    for line in &opening_lines[..opening_lines.len() - 1] {
+        assert!(
+            (line.carets.last().unwrap() - right).abs() < 0.01,
+            "every line but the last of a justified paragraph should reach the right margin"
+        );
     }
+    assert!(*opening_lines.last().unwrap().carets.last().unwrap() < right - 1.0);
 
     let mark = &shape("‐", spec.body_font, spec.font_size).glyphs[0];
     let mut hyphen_count = 0;
