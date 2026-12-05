@@ -32,9 +32,11 @@ use super::*;
 use crate::appearance::Interface;
 use crate::native::{field_text, set_text_input_trait};
 
-fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
-    let service = CFString::from_str("com.gokwok.lectio.store.session");
-    let account = CFString::from_str(domain);
+const SESSION_SERVICE: &str = "com.gokwok.lectio.store.session";
+
+fn item_query(service: &str, account: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
+    let service = CFString::from_str(service);
+    let account = CFString::from_str(account);
     let query = CFMutableDictionary::<CFString, CFType>::with_capacity(5);
     unsafe {
         query.set(kSecClass, kSecClassGenericPassword);
@@ -44,9 +46,8 @@ fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>>
     query
 }
 
-/// 钥匙串里存的是 `[user_id, user_key]`，后来登录的还多一个登录邮箱：接口不一定给邮箱。
-fn read_item(domain: &str) -> anyhow::Result<Option<Vec<String>>> {
-    let query = item_query(domain);
+pub(crate) fn read_secret(service: &str, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let query = item_query(service, account);
     query.set(unsafe { kSecReturnData }, CFBoolean::new(true));
     let mut result = null();
     let status = unsafe { SecItemCopyMatching(query.as_opaque(), &mut result) };
@@ -59,9 +60,46 @@ fn read_item(domain: &str) -> anyhow::Result<Option<Vec<String>>> {
     let data = data
         .downcast::<CFData>()
         .map_err(|_| anyhow::anyhow!("Invalid Keychain item"))?;
-    Ok(Some(serde_json::from_slice(unsafe {
-        data.as_bytes_unchecked()
-    })?))
+    Ok(Some(unsafe { data.as_bytes_unchecked() }.to_vec()))
+}
+
+pub(crate) fn write_secret(service: &str, account: &str, secret: &[u8]) -> anyhow::Result<()> {
+    let data = CFData::from_bytes(secret);
+    let query = item_query(service, account);
+    let add = item_query(service, account);
+    unsafe {
+        add.set(kSecValueData, &data);
+        add.set(
+            kSecAttrAccessible,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        );
+    }
+    let mut status = unsafe { SecItemAdd(add.as_opaque(), null_mut()) };
+    if status == errSecDuplicateItem {
+        let changes =
+            unsafe { CFDictionary::<CFString, CFType>::from_slices(&[kSecValueData], &[&data]) };
+        status = unsafe { SecItemUpdate(query.as_opaque(), changes.as_opaque()) };
+    }
+    anyhow::ensure!(status == errSecSuccess, "Keychain write failed ({status})");
+    Ok(())
+}
+
+pub(crate) fn remove_secret(service: &str, account: &str) -> anyhow::Result<()> {
+    let query = item_query(service, account);
+    let status = unsafe { SecItemDelete(query.as_opaque()) };
+    anyhow::ensure!(
+        status == errSecSuccess || status == errSecItemNotFound,
+        "Keychain delete failed ({status})"
+    );
+    Ok(())
+}
+
+/// 钥匙串里存的是 `[user_id, user_key]`，后来登录的还多一个登录邮箱：接口不一定给邮箱。
+fn read_item(domain: &str) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(data) = read_secret(SESSION_SERVICE, domain)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&data)?))
 }
 
 pub(super) fn read_session(domain: &str) -> anyhow::Result<Option<Session>> {
@@ -82,28 +120,8 @@ fn read_sign_in_email(domain: &str) -> Option<String> {
 }
 
 fn write_session(domain: &str, session: &Session, email: &str) -> anyhow::Result<()> {
-    let data = CFData::from_bytes(&serde_json::to_vec(&(
-        &session.user_id,
-        &session.user_key,
-        email,
-    ))?);
-    let query = item_query(domain);
-    let add = item_query(domain);
-    unsafe {
-        add.set(kSecValueData, &data);
-        add.set(
-            kSecAttrAccessible,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        );
-    }
-    let mut status = unsafe { SecItemAdd(add.as_opaque(), null_mut()) };
-    if status == errSecDuplicateItem {
-        let changes =
-            unsafe { CFDictionary::<CFString, CFType>::from_slices(&[kSecValueData], &[&data]) };
-        status = unsafe { SecItemUpdate(query.as_opaque(), changes.as_opaque()) };
-    }
-    anyhow::ensure!(status == errSecSuccess, "Keychain write failed ({status})");
-    Ok(())
+    let data = serde_json::to_vec(&(&session.user_id, &session.user_key, email))?;
+    write_secret(SESSION_SERVICE, domain, &data)
 }
 
 /// 账户页。资料（名字、头像）存在本机书库里，和书店账号分开：不登录书店也有自己的名字。
@@ -506,9 +524,7 @@ fn render(page: &AccountController) {
         let store = store.clone();
         let owner = Weak::from(page);
         let sign_out = action_row(&tr("Sign Out"), Tone::Danger, mtm, move || {
-            let query = item_query(&store.domain);
-            let status = unsafe { SecItemDelete(query.as_opaque()) };
-            if status == errSecSuccess || status == errSecItemNotFound {
+            if remove_secret(SESSION_SERVICE, &store.domain).is_ok() {
                 store.update_session(Ok(None));
             } else if let Some(owner) = owner.load() {
                 alert(
@@ -547,6 +563,18 @@ fn render(page: &AccountController) {
         }
     });
     content.addArrangedSubview(&section(&tr("General"), &[appearance, language], mtm));
+    let owner = Weak::from(page);
+    let pages = Rc::new(crate::dubbing::Pages {
+        library: store.library.clone(),
+        background: store.background.clone(),
+        foreground: store.foreground.clone(),
+        changed: Rc::new(move || {
+            if let Some(owner) = owner.load() {
+                render(&owner);
+            }
+        }),
+    });
+    content.addArrangedSubview(&crate::dubbing::account_section(page, pages));
     if let Some(sign_out) = signed_in_footer {
         content.addArrangedSubview(&section("", &[sign_out], mtm));
     }

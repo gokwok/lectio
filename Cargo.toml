@@ -33,7 +33,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
 gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVSpeechSynthesis"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVAudioPlayer", "AVAudioSession", "AVAudioSessionTypes", "AVSpeechSynthesis"] }
 block2 = "0.6.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPath"] }

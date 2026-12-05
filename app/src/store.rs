@@ -40,6 +40,10 @@ mod catalog;
 mod product;
 mod search;
 
+pub(crate) use account::{
+    Tone, action_row, caption, ink, menu_item, nav_row, read_secret, remove_secret, rgb, section,
+    subpage, value_row, write_secret,
+};
 pub(crate) use catalog::{HERO_BAND_HEIGHT, HomeShelf, band_backdrop};
 use product::Siblings;
 
@@ -706,21 +710,21 @@ impl RecentBook {
     }
 }
 
-fn vertical(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
+pub(crate) fn vertical(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
     let stack = UIStackView::new(mtm);
     stack.setAxis(UILayoutConstraintAxis::Vertical);
     stack.setSpacing(spacing);
     stack
 }
 
-fn horizontal(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
+pub(crate) fn horizontal(spacing: f64, mtm: MainThreadMarker) -> Retained<UIStackView> {
     let stack = UIStackView::new(mtm);
     stack.setAlignment(UIStackViewAlignment::Center);
     stack.setSpacing(spacing);
     stack
 }
 
-fn insets(top: f64, left: f64, bottom: f64, right: f64) -> NSDirectionalEdgeInsets {
+pub(crate) fn insets(top: f64, left: f64, bottom: f64, right: f64) -> NSDirectionalEdgeInsets {
     NSDirectionalEdgeInsets {
         top,
         leading: left,
@@ -729,11 +733,11 @@ fn insets(top: f64, left: f64, bottom: f64, right: f64) -> NSDirectionalEdgeInse
     }
 }
 
-fn activate(constraints: &[Retained<NSLayoutConstraint>], mtm: MainThreadMarker) {
+pub(crate) fn activate(constraints: &[Retained<NSLayoutConstraint>], mtm: MainThreadMarker) {
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(constraints), mtm);
 }
 
-fn page(
+pub(crate) fn page(
     controller: &UIViewController,
     title: &str,
     spacing: f64,
@@ -793,7 +797,7 @@ fn page(
     (scroll, stack)
 }
 
-fn navigation(
+pub(crate) fn navigation(
     controller: &UIViewController,
     large_titles: bool,
 ) -> Retained<UINavigationController> {
@@ -824,7 +828,7 @@ fn tab_title(controller: &UIViewController, title: &str) {
         .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
 }
 
-fn remove_content(stack: &UIStackView) {
+pub(crate) fn remove_content(stack: &UIStackView) {
     for view in stack.arrangedSubviews().iter() {
         stack.removeArrangedSubview(&view);
         view.removeFromSuperview();
@@ -861,7 +865,7 @@ fn heading(title: &str, size: f64, mtm: MainThreadMarker) -> Retained<UILabel> {
     title
 }
 
-fn padded(view: &UIView, padding: NSDirectionalEdgeInsets) -> Retained<UIStackView> {
+pub(crate) fn padded(view: &UIView, padding: NSDirectionalEdgeInsets) -> Retained<UIStackView> {
     let wrapper = vertical(0.0, view.mtm());
     wrapper.setDirectionalLayoutMargins(padding);
     wrapper.setLayoutMarginsRelativeArrangement(true);
@@ -904,7 +908,7 @@ fn bar_item(
     item
 }
 
-fn close_item(controller: &UIViewController) -> Retained<UIBarButtonItem> {
+pub(crate) fn close_item(controller: &UIViewController) -> Retained<UIBarButtonItem> {
     let weak = Weak::from(controller);
     bar_item(
         &tr("Close"),
@@ -918,7 +922,7 @@ fn close_item(controller: &UIViewController) -> Retained<UIBarButtonItem> {
     )
 }
 
-fn modal(
+pub(crate) fn modal(
     presenter: &UIViewController,
     sheet: &UIViewController,
     completion: Option<&block2::DynBlock<dyn Fn()>>,
@@ -937,7 +941,7 @@ fn modal(
     true
 }
 
-fn alert(controller: &UIViewController, title: &str, message: &str) {
+pub(crate) fn alert(controller: &UIViewController, title: &str, message: &str) {
     let mtm = controller.mtm();
     let dialog = UIAlertController::alertControllerWithTitle_message_preferredStyle(
         Some(&NSString::from_str(title)),

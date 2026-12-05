@@ -1,3 +1,4 @@
+pub mod dubbing;
 pub mod epub;
 pub mod flow;
 pub mod library;

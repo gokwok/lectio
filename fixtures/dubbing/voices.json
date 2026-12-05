@@ -1,0 +1,20 @@
+{
+  "voices": [
+    {
+      "voice_id": "voice-narrator-01",
+      "name": "Lantern",
+      "category": "premade",
+      "labels": {"accent": "british", "gender": "female", "age": "middle_aged", "use_case": "narrative_story"},
+      "preview_url": "https://storage.example.invalid/previews/lantern.mp3"
+    },
+    {
+      "voice_id": "voice-plain-02",
+      "name": "",
+      "labels": {},
+      "preview_url": "http://insecure.example.invalid/plain.mp3"
+    },
+    {"voice_id": "", "name": "Broken"}
+  ],
+  "has_more": true,
+  "next_page_token": "page-2"
+}

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
+use crate::dubbing::{DEFAULT_VOICE_MODEL, DubbingSettings};
 use crate::epub::Epub;
 use crate::flow::Locator;
 use crate::mobi;
@@ -655,6 +656,16 @@ impl Library {
                  id INTEGER PRIMARY KEY CHECK (id = 0),
                  name TEXT,
                  avatar TEXT
+             );",
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dubbing_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 0),
+                 text_base TEXT,
+                 text_model TEXT,
+                 voice_model TEXT NOT NULL,
+                 voice_id TEXT,
+                 voice_name TEXT
              );",
         )?;
         db.execute_batch(
@@ -1409,6 +1420,51 @@ impl Library {
         if let Some(old) = old {
             let _ = std::fs::remove_file(old);
         }
+        Ok(())
+    }
+
+    pub fn dubbing_settings(&self) -> Result<DubbingSettings> {
+        let stored = self
+            .db
+            .query_row(
+                "SELECT text_base, text_model, voice_model, voice_id, voice_name
+                 FROM dubbing_settings WHERE id = 0",
+                [],
+                |row| {
+                    Ok(DubbingSettings {
+                        text_base: row.get(0)?,
+                        text_model: row.get(1)?,
+                        voice_model: row.get(2)?,
+                        voice_id: row.get(3)?,
+                        voice_name: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(stored.unwrap_or_else(|| DubbingSettings {
+            text_base: None,
+            text_model: None,
+            voice_model: DEFAULT_VOICE_MODEL.to_owned(),
+            voice_id: None,
+            voice_name: None,
+        }))
+    }
+
+    pub fn save_dubbing_settings(&self, settings: &DubbingSettings) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO dubbing_settings (id, text_base, text_model, voice_model, voice_id, voice_name)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET text_base = excluded.text_base,
+                 text_model = excluded.text_model, voice_model = excluded.voice_model,
+                 voice_id = excluded.voice_id, voice_name = excluded.voice_name",
+            params![
+                settings.text_base,
+                settings.text_model,
+                settings.voice_model,
+                settings.voice_id,
+                settings.voice_name,
+            ],
+        )?;
         Ok(())
     }
 

@@ -1,0 +1,256 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+use ureq::Agent;
+use url::Url;
+
+/// 配音的设置里不是秘密的部分；两把 API Key 只在钥匙串里。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DubbingSettings {
+    /// 文本模型服务的接口地址（OpenAI 兼容），不带末尾的 /。
+    pub text_base: Option<String>,
+    pub text_model: Option<String>,
+    pub voice_model: String,
+    pub voice_id: Option<String>,
+    pub voice_name: Option<String>,
+}
+
+pub const DEFAULT_VOICE_MODEL: &str = "eleven_v3";
+
+/// 只有 Eleven v3 会演方括号里的语气标签，别的模型会把标签念出来，所以只有它要台本。
+pub fn performs_tags(voice_model: &str) -> bool {
+    voice_model == "eleven_v3"
+}
+
+/// (名称, 接口地址)：常用的几家，选了就填好地址；别的服务自己填。
+pub const TEXT_PROVIDERS: [(&str, &str); 4] = [
+    ("OpenAI", "https://api.openai.com/v1"),
+    ("DeepSeek", "https://api.deepseek.com"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("SiliconFlow", "https://api.siliconflow.cn/v1"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    pub id: String,
+    pub name: String,
+    /// 口音、性别、年龄这些标签接成的一行。
+    pub description: Option<String>,
+    pub preview_url: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct VoicePage {
+    pub voices: Vec<Voice>,
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    InvalidKey,
+    Busy,
+    Unreachable,
+    Rejected(String),
+    Malformed,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidKey => write!(f, "the API key is invalid"),
+            Self::Busy => write!(f, "the service is busy"),
+            Self::Unreachable => write!(f, "the service is unreachable"),
+            Self::Rejected(message) => write!(f, "the service refused: {message}"),
+            Self::Malformed => write!(f, "the service sent an unexpected reply"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// 接口地址只认 https，不带账号密码、查询和锚点；返回去掉末尾 / 的样子。
+pub fn text_base(base: &str) -> Option<String> {
+    let url = Url::parse(base.trim()).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.as_str().trim_end_matches('/').to_owned())
+}
+
+pub fn models(base: &str, key: &str) -> Result<Vec<String>, Failure> {
+    let base = text_base(base).ok_or(Failure::Malformed)?;
+    let (status, body) = call(
+        agent(Duration::from_secs(20))
+            .get(format!("{base}/models"))
+            .header("authorization", format!("Bearer {key}"))
+            .call(),
+    )?;
+    parse_models(status, &body)
+}
+
+pub fn parse_models(status: u16, body: &[u8]) -> Result<Vec<String>, Failure> {
+    #[derive(Deserialize)]
+    struct List {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+    }
+
+    check(status, body)?;
+    let list: List = serde_json::from_slice(body).map_err(|_| Failure::Malformed)?;
+    let mut ids: Vec<String> = list
+        .data
+        .into_iter()
+        .map(|model| model.id)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// 音色一页 100 个；翻页的令牌重复了就停，免得接口出错时一直转。
+pub fn voices(key: &str) -> Result<Vec<Voice>, Failure> {
+    let mut voices: Vec<Voice> = Vec::new();
+    let mut token: Option<String> = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut url = Url::parse("https://api.elevenlabs.io/v2/voices?page_size=100")
+            .expect("ElevenLabs voices URL");
+        if let Some(token) = &token {
+            url.query_pairs_mut().append_pair("next_page_token", token);
+        }
+        let (status, body) = call(
+            agent(Duration::from_secs(20))
+                .get(url.as_str())
+                .header("xi-api-key", key)
+                .call(),
+        )?;
+        let page = parse_voices(status, &body)?;
+        for voice in page.voices {
+            if !voices.iter().any(|known| known.id == voice.id) {
+                voices.push(voice);
+            }
+        }
+        match page.next_page_token {
+            Some(next) if !seen.contains(&next) => {
+                seen.push(next.clone());
+                token = Some(next);
+            }
+            _ => return Ok(voices),
+        }
+    }
+}
+
+pub fn parse_voices(status: u16, body: &[u8]) -> Result<VoicePage, Failure> {
+    #[derive(Deserialize)]
+    struct Page {
+        voices: Vec<Item>,
+        #[serde(default)]
+        has_more: bool,
+        next_page_token: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        voice_id: String,
+        name: Option<String>,
+        preview_url: Option<String>,
+        #[serde(default)]
+        labels: serde_json::Map<String, Value>,
+    }
+
+    check(status, body)?;
+    let page: Page = serde_json::from_slice(body).map_err(|_| Failure::Malformed)?;
+    let voices = page
+        .voices
+        .into_iter()
+        .filter(|item| !item.voice_id.trim().is_empty())
+        .map(|item| {
+            let description = ["accent", "gender", "age", "descriptive", "use_case"]
+                .iter()
+                .filter_map(|label| item.labels.get(*label)?.as_str())
+                .map(|label| label.trim().replace('_', " "))
+                .filter(|label| !label.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Voice {
+                name: item
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| item.voice_id.clone()),
+                id: item.voice_id,
+                description: (!description.is_empty()).then_some(description),
+                preview_url: item.preview_url.filter(|url| url.starts_with("https://")),
+            }
+        })
+        .collect();
+    Ok(VoicePage {
+        voices,
+        next_page_token: page
+            .next_page_token
+            .filter(|token| page.has_more && !token.is_empty()),
+    })
+}
+
+/// 试听的样音放在 ElevenLabs 的存储上，不带 Key。
+pub fn preview(url: &str) -> Result<Vec<u8>, Failure> {
+    let url = Url::parse(url).map_err(|_| Failure::Malformed)?;
+    if url.scheme() != "https" {
+        return Err(Failure::Malformed);
+    }
+    let (status, body) = call(agent(Duration::from_secs(30)).get(url.as_str()).call())?;
+    check(status, &body)?;
+    Ok(body)
+}
+
+fn agent(timeout: Duration) -> Agent {
+    Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
+        // 重定向会把 Key 带到别的地址去。
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+fn call(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(u16, Vec<u8>), Failure> {
+    let mut response = response.map_err(|_| Failure::Unreachable)?;
+    let status = response.status().as_u16();
+    // 带时间戳的配音是 base64 的整段音频，几分钟的选段能过 10MB，ureq 默认的上限不够。
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| Failure::Unreachable)?;
+    Ok((status, body))
+}
+
+/// 401 是 Key 不对，429 是同时请求太多；别的错误用服务自己的说法：
+/// ElevenLabs 是 `{"detail": {"message": …}}` 或 `{"detail": "…"}`，OpenAI 兼容的是 `{"error": {"message": …}}`。
+fn check(status: u16, body: &[u8]) -> Result<(), Failure> {
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(Failure::InvalidKey),
+        429 => Err(Failure::Busy),
+        _ => {
+            let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let message = ["/detail/message", "/detail", "/error/message", "/message"]
+                .iter()
+                .find_map(|pointer| value.pointer(pointer)?.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            Err(Failure::Rejected(message))
+        }
+    }
+}

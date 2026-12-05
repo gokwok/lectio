@@ -8,6 +8,8 @@ mod appearance;
 #[cfg(target_os = "ios")]
 mod collections;
 #[cfg(target_os = "ios")]
+mod dubbing;
+#[cfg(target_os = "ios")]
 mod home;
 #[cfg(target_os = "ios")]
 mod ios;
