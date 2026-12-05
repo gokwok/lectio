@@ -138,7 +138,25 @@ fn main() {
             return;
         }
         #[cfg(target_os = "ios")]
-        gpui_ios::ios::set_status_bar_style(gpui_ios::StatusBarContentStyle::Dark);
+        {
+            use gpui_ios::StatusBarContentStyle;
+            use objc2::MainThreadMarker;
+            use objc2_ui_kit::{UIApplication, UIUserInterfaceStyle, UIWindowScene};
+
+            let app =
+                UIApplication::sharedApplication(MainThreadMarker::new().expect("main thread"));
+            let scenes = app.connectedScenes().allObjects();
+            let dark = scenes.iter().find_map(|scene| {
+                let scene = scene.downcast_ref::<UIWindowScene>()?;
+                let appearance = unsafe { scene.traitCollection().userInterfaceStyle() };
+                Some(appearance == UIUserInterfaceStyle::Dark)
+            });
+            let style = match dark {
+                Some(true) => StatusBarContentStyle::Light,
+                _ => StatusBarContentStyle::Dark,
+            };
+            ios::set_status_bar(true, style);
+        }
         open_main_window(&home, library, imports, text_system, probe_log, cx);
         #[cfg(target_os = "ios")]
         ios::install();

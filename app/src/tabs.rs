@@ -36,8 +36,9 @@ use objc2_ui_kit::{
 use objc2_uniform_type_identifiers::UTType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::collections::CollectionsSheet;
+use crate::collections::{CollectionsSheet, collection_title};
 use crate::home::HomeController;
+use crate::localization::tr;
 use crate::native::{serif_font, symbol};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
@@ -444,6 +445,7 @@ fn build(
     let controllers: Vec<Retained<UIViewController>> = TABS
         .iter()
         .map(|&(title, image, tab)| {
+            let title = NSString::from_str(&tr(title));
             // 书店和搜索自带导航控制器和大标题（store/catalog.rs、store/search.rs）。
             let ready = match tab {
                 Tab::BookStore => Some(store.storefront(mtm)),
@@ -453,7 +455,7 @@ fn build(
             if let Some(controller) = ready {
                 let item = UITabBarItem::initWithTitle_image_tag(
                     UITabBarItem::alloc(mtm),
-                    Some(&NSString::from_str(title)),
+                    Some(&title),
                     symbol(image, 0.0).as_deref(),
                     0,
                 );
@@ -466,27 +468,26 @@ fn build(
                 Tab::Library => library.controller.clone(),
                 Tab::Audiobooks => unavailable(
                     "headphones",
-                    "Audiobooks",
-                    "Audiobooks are coming in a later version of Lectio.",
+                    &tr("Audiobooks"),
+                    &tr("Audiobooks are coming in a later version of Lectio."),
                     mtm,
                 ),
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
-            content.setTitle(Some(&NSString::from_str(title)));
+            content.setTitle(Some(&title));
             content
                 .navigationItem()
                 .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
             let navigation = navigation(&content, mtm);
             let item = UITabBarItem::initWithTitle_image_tag(
                 UITabBarItem::alloc(mtm),
-                Some(&NSString::from_str(title)),
+                Some(&title),
                 symbol(image, 0.0).as_deref(),
                 0,
             );
             // SAFETY: 标签项是刚建的，交给控制器持有。
             unsafe { navigation.setTabBarItem(Some(&item)) };
             if tab == Tab::Library {
-                item.setTitle(Some(&NSString::from_str(&crate::localization::tr(title))));
                 library_navigation = Some(navigation.clone());
             }
             Retained::into_super(navigation)
@@ -661,7 +662,7 @@ pub(crate) fn open_collection(collection: &Collection) {
     };
     let page = LibraryList::new(Some(collection.id), mtm);
     page.controller
-        .setTitle(Some(&NSString::from_str(&collection.name)));
+        .setTitle(Some(&NSString::from_str(&collection_title(collection))));
     page.controller
         .navigationItem()
         .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
@@ -699,7 +700,7 @@ pub fn alert(title: &str, message: &str) {
         mtm,
     );
     alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
-        Some(&NSString::from_str("OK")),
+        Some(&NSString::from_str(&tr("OK"))),
         UIAlertActionStyle::Default,
         None,
         mtm,

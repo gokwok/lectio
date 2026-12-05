@@ -24,8 +24,9 @@ use objc2_ui_kit::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, styled, symbol};
-use crate::shell::ShellEvent;
+use crate::shell::{ShellEvent, appearance_color, localized_decimal, localized_fields};
 use crate::tabs;
 
 mod account;
@@ -215,27 +216,29 @@ impl Store {
             let Some(config) = button.configuration() else {
                 return false;
             };
-            let title = match (reading, downloading, watcher.compact) {
+            let title_key = match (reading, downloading, watcher.compact) {
                 (true, _, _) => "Read",
                 (false, true, _) => "",
                 (false, false, true) => "GET",
                 (false, false, false) => "Get",
             };
+            let title = tr(title_key);
             let color = UIColor::labelColor();
             if watcher.compact {
                 let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
-                config.setAttributedTitle(Some(&styled(title, &font, &color)));
+                config.setAttributedTitle(Some(&styled(&title, &font, &color)));
             } else {
-                config.setTitle(Some(&NSString::from_str(title)));
+                config.setTitle(Some(&NSString::from_str(&title)));
             }
             config.setShowsActivityIndicator(downloading);
             button.setConfiguration(Some(&config));
+            let accessibility_title = if downloading {
+                tr("Downloading")
+            } else {
+                title
+            };
             button.setAccessibilityLabel(
-                Some(&NSString::from_str(if downloading {
-                    "Downloading"
-                } else {
-                    title
-                })),
+                Some(&NSString::from_str(&accessibility_title)),
                 button.mtm(),
             );
             button.setEnabled(!downloading);
@@ -276,8 +279,8 @@ impl Store {
             if self.session.borrow().is_err() {
                 alert(
                     owner,
-                    "Account Unavailable",
-                    "Open Account to retry loading your session from Keychain.",
+                    &tr("Account Unavailable"),
+                    &tr("Open Account to retry loading your session from Keychain."),
                 );
             } else {
                 let source = Weak::from(owner);
@@ -698,7 +701,7 @@ fn bar_item(
 fn close_item(controller: &UIViewController) -> Retained<UIBarButtonItem> {
     let weak = Weak::from(controller);
     bar_item(
-        "Close",
+        &tr("Close"),
         "xmark",
         move || {
             if let Some(controller) = weak.load() {
@@ -737,7 +740,7 @@ fn alert(controller: &UIViewController, title: &str, message: &str) {
         mtm,
     );
     let ok = UIAlertAction::actionWithTitle_style_handler(
-        Some(&NSString::from_str("OK")),
+        Some(&NSString::from_str(&tr("OK"))),
         UIAlertActionStyle::Default,
         None,
         mtm,
@@ -755,7 +758,7 @@ fn loading(mtm: MainThreadMarker) -> Retained<UIStackView> {
     );
     spinner.startAnimating();
     view.addArrangedSubview(&spinner);
-    view.addArrangedSubview(&secondary("Loading…", 15.0, mtm));
+    view.addArrangedSubview(&secondary(&tr("Loading…"), 15.0, mtm));
     view
 }
 
@@ -829,8 +832,10 @@ fn book_button(
 ) -> Retained<UIButton> {
     let button = UIButton::new(mtm);
     let title = match &book.author {
-        Some(author) => format!("{} by {author}", book.title),
-        None => book.title.clone(),
+        Some(author) if !author.is_empty() => {
+            localized_fields("{0} by {1}", &[&book.title, author])
+        }
+        _ => book.title.clone(),
     };
     button.setAccessibilityLabel(Some(&NSString::from_str(&title)), mtm);
     button.addAction_forControlEvents(
@@ -862,8 +867,14 @@ fn book_action(
         background.setStrokeColor(Some(&color));
         configuration.setBackground(&background);
     } else {
-        configuration.setBaseBackgroundColor(Some(&UIColor::whiteColor()));
-        configuration.setBaseForegroundColor(Some(&UIColor::blackColor()));
+        configuration.setBaseBackgroundColor(Some(&appearance_color(
+            UIColor::whiteColor(),
+            UIColor::colorWithWhite_alpha(0.33, 1.0),
+        )));
+        configuration.setBaseForegroundColor(Some(&appearance_color(
+            UIColor::blackColor(),
+            UIColor::whiteColor(),
+        )));
     }
     let from = Weak::from(controller);
     let screen_store = store.clone();
@@ -911,6 +922,10 @@ fn book_action(
     get
 }
 
+fn rating_text(rating: f32) -> String {
+    localized_fields("★ {0}", &[&localized_decimal(rating.into(), 1, 1)])
+}
+
 fn book_row(
     store: &Rc<Store>,
     controller: &UIViewController,
@@ -934,12 +949,16 @@ fn book_row(
         text_block.addArrangedSubview(&author);
     }
     let caption = match (book.extension.as_deref(), book.rating) {
-        (Some(extension), Some(rating)) => {
-            format!("{} · ★ {rating:.1}", extension.to_ascii_uppercase())
-        }
+        (Some(extension), Some(rating)) => localized_fields(
+            "{0} · ★ {1}",
+            &[
+                &extension.to_ascii_uppercase(),
+                &localized_decimal(rating.into(), 1, 1),
+            ],
+        ),
         (Some(extension), None) => extension.to_ascii_uppercase(),
-        (None, Some(rating)) => format!("★ {rating:.1}"),
-        (None, None) => "Book".to_owned(),
+        (None, Some(rating)) => rating_text(rating),
+        (None, None) => tr("Book"),
     };
     text_block.addArrangedSubview(&secondary(&caption, 11.0, mtm));
     let info = horizontal(16.0, mtm);
@@ -1082,5 +1101,5 @@ fn download_error(owner: &UIViewController, failure: DownloadFailure) {
         }
         DownloadFailure::Import => "The downloaded file couldn’t be added to your EPUB library.",
     };
-    alert(owner, "Couldn’t Download", message);
+    alert(owner, &tr("Couldn’t Download"), &tr(message));
 }

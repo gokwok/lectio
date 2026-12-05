@@ -21,14 +21,26 @@ use objc2_ui_kit::{
     UITableViewDelegate, UITableViewStyle, UIViewController,
 };
 
+use crate::localization::tr;
 use crate::native::{action, serif_font, symbol};
 use crate::shelf::prompt_collection_name;
-use crate::shell::{Shelf, ShellEvent};
+use crate::shell::{Shelf, ShellEvent, localized_decimal};
 use crate::tabs::{emit, open_collection};
 
 /// 面板标题：居中的衬线粗体（新录屏 `crops/collections.png`）。
 const TITLE: f64 = 19.0;
 const CELL: &str = "collection";
+
+pub(crate) fn collection_title(collection: &Collection) -> String {
+    let key = match collection.kind {
+        CollectionKind::WantToRead => "Want to Read",
+        CollectionKind::Finished => "Finished",
+        CollectionKind::Books => "Books",
+        CollectionKind::Downloaded => "Downloaded",
+        CollectionKind::User => return collection.name.clone(),
+    };
+    tr(key)
+}
 
 pub struct CollectionsSheet {
     pub navigation: Retained<UINavigationController>,
@@ -53,10 +65,10 @@ enum Row {
 impl CollectionsSheet {
     pub fn new(shelf: Rc<Shelf>, mtm: MainThreadMarker) -> CollectionsSheet {
         let controller = UIViewController::new(mtm);
-        controller.setTitle(Some(&NSString::from_str("Collections")));
+        controller.setTitle(Some(&NSString::from_str(&tr("Collections"))));
         let edit = UIBarButtonItem::initWithTitle_menu(
             UIBarButtonItem::alloc(mtm),
-            Some(&NSString::from_str("Edit")),
+            Some(&NSString::from_str(&tr("Edit"))),
             None,
         );
         let close = UIBarButtonItem::initWithBarButtonSystemItem_menu(
@@ -194,7 +206,8 @@ define_class!(
                     cell.setShowsReorderControl(collection.kind == CollectionKind::User);
                     configuration.setImage(symbol(image, 0.0).as_deref());
                     configuration.imageProperties().setTintColor(Some(&tint));
-                    configuration.setText(Some(&NSString::from_str(&collection.name)));
+                    configuration
+                        .setText(Some(&NSString::from_str(&collection_title(&collection))));
                     if collection.hidden {
                         configuration
                             .textProperties()
@@ -202,7 +215,7 @@ define_class!(
                     }
                     if collection.count > 0 {
                         configuration.setSecondaryText(Some(&NSString::from_str(
-                            &collection.count.to_string(),
+                            &localized_decimal(collection.count as f64, 0, 0),
                         )));
                     }
                     cell.setAccessoryType(UITableViewCellAccessoryType::DisclosureIndicator);
@@ -212,7 +225,7 @@ define_class!(
                     configuration
                         .imageProperties()
                         .setTintColor(Some(&UIColor::tertiaryLabelColor()));
-                    configuration.setText(Some(&NSString::from_str("New Collection…")));
+                    configuration.setText(Some(&NSString::from_str(&tr("New Collection…"))));
                     // 编辑态里 New Collection… 变灰（O6）。
                     if editing {
                         configuration
@@ -314,7 +327,7 @@ define_class!(
                 }
                 _ => "Delete",
             };
-            Some(NSString::from_str(title))
+            Some(NSString::from_str(&tr(title)))
         }
 
         #[unsafe(method(tableView:didSelectRowAtIndexPath:))]

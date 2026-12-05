@@ -30,8 +30,10 @@ use objc2_ui_kit::{
     UIViewController,
 };
 
+use crate::collections::collection_title;
+use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, symbol};
-use crate::shell::{Shelf, ShellEvent};
+use crate::shell::{Shelf, ShellEvent, localized_fields};
 use crate::tabs::{
     collapse_inline_title, emit, open_book_from_cover, pick_books, show_collections, top_controller,
 };
@@ -103,7 +105,7 @@ impl LibraryList {
         // 多选态的右上角（新录屏 `crops/select_header.png`）：玻璃胶囊 Select All 和深色实心 ✓ 圆钮。
         let select_all = UIBarButtonItem::initWithTitle_menu(
             UIBarButtonItem::alloc(mtm),
-            Some(&NSString::from_str("Select All")),
+            Some(&NSString::from_str(&tr("Select All"))),
             None,
         );
         let done = UIBarButtonItem::initWithBarButtonSystemItem_menu(
@@ -113,10 +115,10 @@ impl LibraryList {
         );
         done.setStyle(UIBarButtonItemStyle::Prominent);
         done.setTintColor(Some(&UIColor::labelColor()));
-        // 多选工具栏（新录屏 `crops/select_toolbar.png`）：左删除圆钮，中间带图标的"Add to…"胶囊，右分享圆钮。
+        // 多选工具栏（新录屏 `crops/select_toolbar.png`）：左删除圆钮，中间带图标的&tr("Add to…")胶囊，右分享圆钮。
         let add_to_configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         add_to_configuration.setImage(symbol("text.badge.plus", 0.0).as_deref());
-        add_to_configuration.setTitle(Some(&NSString::from_str("Add to…")));
+        add_to_configuration.setTitle(Some(&NSString::from_str(&tr("Add to…"))));
         add_to_configuration.setImagePadding(10.0);
         add_to_configuration.setBaseForegroundColor(Some(&UIColor::labelColor()));
         let add_to = UIButton::buttonWithConfiguration_primaryAction(&add_to_configuration, None);
@@ -215,17 +217,17 @@ impl LibraryList {
 
         let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
         configuration.setImage(symbol("books.vertical", 0.0).as_deref());
-        configuration.setText(Some(&NSString::from_str("No Books")));
+        configuration.setText(Some(&NSString::from_str(&tr("No Books"))));
         if collection.is_some() {
-            configuration.setSecondaryText(Some(&NSString::from_str(
+            configuration.setSecondaryText(Some(&NSString::from_str(&tr(
                 "Books you add to this collection appear here.",
-            )));
+            ))));
         } else {
-            configuration.setSecondaryText(Some(&NSString::from_str(
+            configuration.setSecondaryText(Some(&NSString::from_str(&tr(
                 "EPUB books you import or open in Lectio appear here.",
-            )));
+            ))));
             let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
-            button.setTitle(Some(&NSString::from_str("Import Books")));
+            button.setTitle(Some(&NSString::from_str(&tr("Import Books"))));
             configuration.setButton(&button);
             configuration
                 .buttonProperties()
@@ -686,13 +688,13 @@ impl BookSource {
         };
         let total = self.with_books(|books| books.len());
         let chrome = &self.ivars().chrome;
-        chrome
-            .select_all
-            .setTitle(Some(&NSString::from_str(if total > 0 && count == total {
+        chrome.select_all.setTitle(Some(&NSString::from_str(&tr(
+            if total > 0 && count == total {
                 "Deselect All"
             } else {
                 "Select All"
-            })));
+            },
+        ))));
         for item in [&chrome.remove, &chrome.add_to_item, &chrome.share] {
             item.setEnabled(count > 0);
         }
@@ -741,7 +743,12 @@ fn library_menu(
     ]
     .map(|(title, image, view)| {
         checked(
-            menu_action(title, image, move || emit(ShellEvent::SetView(view)), mtm),
+            menu_action(
+                &tr(title),
+                image,
+                move || emit(ShellEvent::SetView(view)),
+                mtm,
+            ),
             shelf.view == view,
         )
     });
@@ -753,17 +760,17 @@ fn library_menu(
     ]
     .map(|(title, sort)| {
         checked(
-            menu_action(title, "", move || emit(ShellEvent::SetSort(sort)), mtm),
+            menu_action(&tr(title), "", move || emit(ShellEvent::SetSort(sort)), mtm),
             shelf.sort == sort,
         )
     });
-    let select = menu_action("Select", "checkmark.circle", select, mtm);
-    let import = menu_action("Import Books…", "plus", pick_books, mtm);
+    let select = menu_action(&tr("Select"), "checkmark.circle", select, mtm);
+    let import = menu_action(&tr("Import Books…"), "plus", pick_books, mtm);
     let removal =
         [("Automatically When Finished", true), ("Manually", false)].map(|(title, on)| {
             checked(
                 menu_action(
-                    title,
+                    &tr(title),
                     "",
                     move || emit(ShellEvent::SetRemoveDownloadsWhenFinished(on)),
                     mtm,
@@ -772,7 +779,7 @@ fn library_menu(
             )
         });
     let downloads = UIMenu::menuWithTitle_image_identifier_options_children(
-        &NSString::from_str("Remove Downloads"),
+        &NSString::from_str(&tr("Remove Downloads")),
         symbol("trash", 0.0).as_deref(),
         None,
         UIMenuOptions::SingleSelection,
@@ -784,7 +791,7 @@ fn library_menu(
         &[
             Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
             Retained::into_super(inline_menu("", &views, mtm)),
-            Retained::into_super(inline_menu("Sort by…", &sorts, mtm)),
+            Retained::into_super(inline_menu(&tr("Sort by…"), &sorts, mtm)),
             Retained::into_super(inline_menu("", &[Retained::into_super(downloads)], mtm)),
             Retained::into_super(inline_menu("", &[Retained::into_super(import)], mtm)),
         ],
@@ -804,7 +811,7 @@ pub(crate) fn book_menu(
     let share = {
         let book = book.clone();
         menu_action(
-            "Share",
+            &tr("Share"),
             "square.and.arrow.up",
             move || share_books(std::slice::from_ref(&book)),
             mtm,
@@ -814,14 +821,14 @@ pub(crate) fn book_menu(
         let ids = ids.clone();
         if shelf.want_to_read.contains(&book.id) {
             menu_action(
-                "Remove from Want to Read",
+                &tr("Remove from Want to Read"),
                 "minus.circle",
                 move || emit(ShellEvent::RemoveFromCollection(collection, ids())),
                 mtm,
             )
         } else {
             menu_action(
-                "Want to Read",
+                &tr("Want to Read"),
                 "plus.circle.fill",
                 move || emit(ShellEvent::AddToCollection(collection, ids())),
                 mtm,
@@ -838,11 +845,11 @@ pub(crate) fn book_menu(
     let finish = {
         let ids = ids.clone();
         menu_action(
-            if finished {
+            &tr(if finished {
                 "Mark as Still Reading"
             } else {
                 "Mark as Finished"
-            },
+            }),
             if finished {
                 "arrow.uturn.backward.circle"
             } else {
@@ -866,7 +873,7 @@ pub(crate) fn book_menu(
         let ids = ids.clone();
         let id = collection.id;
         middle.push(Retained::into_super(menu_action(
-            &format!("Remove from \u{201c}{}\u{201d}", collection.name),
+            &tr("Remove from “{0}”").replace("{0}", &collection_title(collection)),
             "minus.circle",
             move || emit(ShellEvent::RemoveFromCollection(id, ids())),
             mtm,
@@ -875,11 +882,11 @@ pub(crate) fn book_menu(
     let middle = inline_menu("", &middle, mtm);
     let renamed = book.clone();
     let rename = menu_action(
-        "Rename…",
+        &tr("Rename…"),
         "textformat",
         move || {
             let id = renamed.id.clone();
-            prompt_name("Rename", &renamed.title, move |title| {
+            prompt_name(&tr("Rename"), &renamed.title, move |title| {
                 emit(ShellEvent::RenameBook(id.clone(), title))
             });
         },
@@ -887,7 +894,7 @@ pub(crate) fn book_menu(
     );
     let title = book.title.clone();
     let remove = menu_action(
-        "Remove…",
+        &tr("Remove…"),
         "trash",
         move || confirm_remove(&title, ids(), || {}),
         mtm,
@@ -897,7 +904,7 @@ pub(crate) fn book_menu(
     if in_continue {
         let id = book.id.clone();
         removal.push(Retained::into_super(menu_action(
-            "Remove from Continue",
+            &tr("Remove from Continue"),
             "minus.circle",
             move || emit(ShellEvent::HideFromContinue(id.clone())),
             mtm,
@@ -906,7 +913,7 @@ pub(crate) fn book_menu(
     if book.managed_download && book.file.is_some() {
         let id = book.id.clone();
         removal.push(Retained::into_super(menu_action(
-            "Remove Download",
+            &tr("Remove Download"),
             "arrow.down.circle",
             move || emit(ShellEvent::RemoveDownloads(vec![id.clone()])),
             mtm,
@@ -947,7 +954,7 @@ pub(crate) fn add_to_collection_menu(
             let added = added.clone();
             let id = collection.id;
             Retained::into_super(menu_action(
-                &collection.name,
+                &collection_title(collection),
                 if collection.kind == CollectionKind::WantToRead {
                     "arrow.right.circle"
                 } else {
@@ -962,7 +969,7 @@ pub(crate) fn add_to_collection_menu(
         })
         .collect();
     let new = menu_action(
-        "New Collection…",
+        &tr("New Collection…"),
         "plus",
         move || {
             let ids = ids.clone();
@@ -976,7 +983,7 @@ pub(crate) fn add_to_collection_menu(
     );
     items.push(Retained::into_super(new));
     UIMenu::menuWithTitle_image_identifier_options_children(
-        &NSString::from_str("Add to Collection"),
+        &NSString::from_str(&tr("Add to Collection")),
         symbol("text.badge.plus", 0.0).as_deref(),
         None,
         UIMenuOptions::empty(),
@@ -1061,26 +1068,26 @@ pub(crate) fn confirm_remove(title: &str, ids: Vec<String>, removed: impl Fn() +
         return;
     };
     let heading = if ids.len() == 1 {
-        format!("Remove \u{201c}{title}\u{201d}?")
+        tr("Remove “{0}”?").replace("{0}", title)
     } else {
-        format!("Remove {} Books?", ids.len())
+        tr_numbers("Remove {0} Books?", &[ids.len()])
     };
     let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
         Some(&NSString::from_str(&heading)),
-        Some(&NSString::from_str(
+        Some(&NSString::from_str(&tr(
             "The book file, its progress and bookmarks will be deleted from this iPhone.",
-        )),
+        ))),
         UIAlertControllerStyle::Alert,
         mtm,
     );
     alert.addAction(&alert_action(
-        "Cancel",
+        &tr("Cancel"),
         UIAlertActionStyle::Cancel,
         || {},
         mtm,
     ));
     alert.addAction(&alert_action(
-        "Remove",
+        &tr("Remove"),
         UIAlertActionStyle::Destructive,
         move || {
             emit(ShellEvent::RemoveBooks(ids.clone()));
@@ -1093,7 +1100,7 @@ pub(crate) fn confirm_remove(title: &str, ids: Vec<String>, removed: impl Fn() +
 
 /// 问新分类的名字，填了名字点 Save 才调 `done`。
 pub(crate) fn prompt_collection_name(done: impl Fn(String) + 'static) {
-    prompt_name("New Collection", "", done);
+    prompt_name(&tr("New Collection"), "", done);
 }
 
 fn prompt_name(title: &str, initial: &str, done: impl Fn(String) + 'static) {
@@ -1116,13 +1123,13 @@ fn prompt_name(title: &str, initial: &str, done: impl Fn(String) + 'static) {
     alert.addTextFieldWithConfigurationHandler(Some(&configure));
     let weak = Weak::from_retained(&alert);
     alert.addAction(&alert_action(
-        "Cancel",
+        &tr("Cancel"),
         UIAlertActionStyle::Cancel,
         || {},
         mtm,
     ));
     alert.addAction(&alert_action(
-        "Save",
+        &tr("Save"),
         UIAlertActionStyle::Default,
         move || {
             let name = weak
@@ -1165,7 +1172,7 @@ pub(crate) fn share_books(books: &[Book]) {
                 }
             }
             let text = if let Some(author) = &book.author {
-                format!("{} — {author}", book.title)
+                localized_fields("{0} — {1}", &[&book.title, author])
             } else {
                 book.title.clone()
             };
@@ -1223,11 +1230,11 @@ fn progress_text(book: &Book) -> String {
     } else {
         0
     };
-    format!("{percent}%")
+    tr_numbers("{0}%", &[percent as usize])
 }
 
 /// 一格：网格是封面加下面一行，列表是缩略图加书名、作者、进度。格子会被复用，先清空再摆。
-/// `selected` 不是 None 时在多选态（新录屏 `f025500.png`）：没选的整格变淡，选了的封面右下角有勾，
+/// `selected` 不是 None 时在多选态（新录屏 `f025500.png`）：没选的封面变淡，选了的封面右下角有勾，
 /// 网格里封面下面那一行不显示，列表里没有"…"。
 fn fill_cell(
     cell: &UICollectionViewCell,
@@ -1247,7 +1254,7 @@ fn fill_cell(
     for view in content.subviews() {
         view.removeFromSuperview();
     }
-    content.setAlpha(if selected == Some(false) { 0.4 } else { 1.0 });
+    let cover_alpha = if selected == Some(false) { 0.4 } else { 1.0 };
     let more = book_button(book, shelf, source.user_collection(shelf), mtm);
     match shelf.view {
         LibraryView::Grid => {
@@ -1256,6 +1263,7 @@ fn fill_cell(
                 CGSize::new(size.width, size.width * COVER_RATIO),
             );
             let cover = cover_view(book, frame, mtm);
+            cover.setAlpha(cover_alpha);
             content.addSubview(&cover);
             if selected.is_some() {
                 if selected == Some(true) {
@@ -1272,6 +1280,7 @@ fn fill_cell(
         }
         LibraryView::List => {
             let thumb = cover_view(book, CGRect::new(CGPoint::new(0.0, 0.0), THUMB), mtm);
+            thumb.setAlpha(cover_alpha);
             content.addSubview(&thumb);
             if selected == Some(true) {
                 content.addSubview(&check_badge(thumb.frame(), mtm));
@@ -1424,7 +1433,7 @@ pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> R
 fn caption(book: &Book, x: CGFloat, y: CGFloat, mtm: MainThreadMarker) -> Retained<UIView> {
     if book.last_opened_at.is_none() {
         let badge = label(
-            "NEW",
+            &tr("NEW"),
             12.0,
             unsafe { UIFontWeightSemibold },
             &UIColor::whiteColor(),
@@ -1432,9 +1441,10 @@ fn caption(book: &Book, x: CGFloat, y: CGFloat, mtm: MainThreadMarker) -> Retain
         );
         badge.setTextAlignment(NSTextAlignment::Center);
         badge.setBackgroundColor(Some(&UIColor::systemBlueColor()));
+        let width = (badge.intrinsicContentSize().width.ceil() + 12.0).max(38.0);
         badge.setFrame(CGRect::new(
             CGPoint::new(x, y + 2.0),
-            CGSize::new(38.0, 20.0),
+            CGSize::new(width, 20.0),
         ));
         badge.layer().setCornerRadius(10.0);
         badge.layer().setMasksToBounds(true);

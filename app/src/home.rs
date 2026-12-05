@@ -6,35 +6,40 @@ use std::rc::Rc;
 use block2::RcBlock;
 use lectio_core::library::{Book, ReadingGoalSettings, ReadingGoals};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, class, define_class,
+    msg_send,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGInterpolationQuality};
 use objc2_foundation::{
-    NSArray, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
+    NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
 };
 use objc2_quartz_core::{CABasicAnimation, CAMediaTiming, CAShapeLayer, kCALineCapRound};
 use objc2_ui_kit::{
-    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIBarButtonItem,
-    UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonType, UIColor, UIControlEvents,
-    UIControlState, UIFontWeightBold, UIFontWeightMedium, UIFontWeightRegular,
-    UIFontWeightSemibold, UIImageView, UILabel, UILayoutPriorityFittingSizeLevel,
-    UILayoutPriorityRequired, UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource,
-    UIPickerViewDelegate, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
-    UIScrollViewDelegate, UISheetPresentationControllerDetent, UIStackView, UIView,
-    UIViewAutoresizing, UIViewController,
+    NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSObjectUIAccessibility,
+    NSTextAlignment, UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle,
+    UIAlertController, UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString,
+    UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration,
+    UIButtonType, UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIControlState,
+    UIFont, UIFontWeightBold, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
+    UIImageView, UILabel, UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired,
+    UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
+    UISheetPresentationControllerDetent, UIStackView, UITraitCollection, UITraitEnvironment,
+    UITraitUserInterfaceStyle, UIView, UIViewAutoresizing, UIViewController,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNCalendarNotificationTrigger, UNMutableNotificationContent,
     UNNotificationRequest, UNNotificationSound, UNUserNotificationCenter,
 };
 
-use crate::native::{action, label, serif_font, symbol};
+use crate::localization::{tr, tr_numbers};
+use crate::native::{action, label, serif_font, styled, symbol};
 use crate::reader::unix_now;
 use crate::shelf::{book_menu, cover_image, cover_view};
-use crate::shell::{Shelf, ShellEvent, local_calendar};
+use crate::shell::{Shelf, ShellEvent, appearance_color, local_calendar, localized_fields};
 use crate::store::Store;
 use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
 
@@ -221,7 +226,7 @@ impl HomeController {
             },
             mtm,
         )));
-        account.setAccessibilityLabel(Some(&NSString::from_str("Account")), mtm);
+        account.setAccessibilityLabel(Some(&NSString::from_str(&tr("Account"))), mtm);
         controller
             .navigationItem()
             .setRightBarButtonItems(Some(&NSArray::from_retained_slice(&[
@@ -324,10 +329,13 @@ impl HomeController {
         )));
         accessible(
             &state.badge.button,
-            &format!(
-                "Reading Goals, {} of {} minutes",
-                today / 60,
-                settings.daily_minutes
+            &tr_numbers(
+                if settings.daily_minutes == 1 {
+                    "Reading Goals, {0} of {1} minute"
+                } else {
+                    "Reading Goals, {0} of {1} minutes"
+                },
+                &[(today / 60) as usize, usize::from(settings.daily_minutes)],
             ),
         );
 
@@ -342,17 +350,17 @@ impl HomeController {
             }
             if index == 1 {
                 let books = books.clone();
-                let previous =
-                    text_button("Previous  ›", &ink, move || show_previous(&books, mtm), mtm);
-                previous.setContentHorizontalAlignment(
-                    objc2_ui_kit::UIControlContentHorizontalAlignment::Left,
+                let previous = disclosure(
+                    &tr("Previous"),
+                    &serif_font(24.0, bold),
+                    &ink,
+                    UIControlContentHorizontalAlignment::Leading,
+                    move || show_previous(&books, mtm),
+                    mtm,
                 );
-                if let Some(label) = previous.titleLabel() {
-                    unsafe { label.setFont(Some(&serif_font(24.0, bold))) };
-                }
                 place(scroll, &previous, rect(INSET, y, inner, 36.0));
             } else {
-                let title = serif(heading, 24.0, bold, mtm);
+                let title = serif(&tr(heading), 24.0, bold, mtm);
                 place(scroll, &title, rect(INSET, y, inner, 36.0));
             }
             let rail = horizontal(rect(0.0, y + 43.0, width, RAIL_HEIGHT), mtm);
@@ -387,18 +395,23 @@ impl HomeController {
         }
 
         let goals_y = y;
-        let title = serif("Reading Goals", 26.0, bold, mtm);
+        let title = serif(&tr("Reading Goals"), 26.0, bold, mtm);
         place(scroll, &title, rect(INSET, y, inner, 36.0));
         let intro = label(
-            "Read every day, see your stats soar, and finish more books.",
+            &tr("Read every day, see your stats soar, and finish more books."),
             16.0,
             regular,
             &secondary,
             mtm,
         );
-        intro.setNumberOfLines(2);
-        place(scroll, &intro, rect(INSET, y + 37.0, inner, 44.0));
-        y += 102.0;
+        intro.setNumberOfLines(0);
+        let intro_height = intro
+            .sizeThatFits(CGSize::new(inner, f64::MAX))
+            .height
+            .ceil()
+            .max(44.0);
+        place(scroll, &intro, rect(INSET, y + 37.0, inner, intro_height));
+        y += 58.0 + intro_height;
 
         let current = home.continuing.first();
         let panel_height = if current.is_some() { 292.0 } else { 223.0 };
@@ -415,13 +428,19 @@ impl HomeController {
             mtm,
         );
         let timer_width = inner - 16.0;
+        let minutes = (today / 60) as usize;
+        let seconds = (today % 60) as usize;
+        let time_label = match (minutes == 1, seconds == 1) {
+            (true, true) => "Today’s Reading, {0} minute {1} second, {2}-minute goal",
+            (true, false) => "Today’s Reading, {0} minute {1} seconds, {2}-minute goal",
+            (false, true) => "Today’s Reading, {0} minutes {1} second, {2}-minute goal",
+            (false, false) => "Today’s Reading, {0} minutes {1} seconds, {2}-minute goal",
+        };
         accessible(
             &timer,
-            &format!(
-                "Today’s Reading, {} minutes {} seconds, {}-minute goal",
-                today / 60,
-                today % 60,
-                settings.daily_minutes
+            &tr_numbers(
+                time_label,
+                &[minutes, seconds, usize::from(settings.daily_minutes)],
             ),
         );
         panel.addSubview(&timer);
@@ -436,7 +455,7 @@ impl HomeController {
         .CGPath();
         add_arc(&timer, &path, 7.0, &UIColor::systemFillColor(), 1.0);
         let arc = add_arc(&timer, &path, 7.0, &accent, fraction);
-        let caption = serif("Today’s Reading", 20.0, semibold, mtm);
+        let caption = serif(&tr("Today’s Reading"), 20.0, semibold, mtm);
         caption.setTextAlignment(center);
         place(&timer, &caption, rect(0.0, 69.0, timer_width, 28.0));
         let display = format!("{}:{:02}", today / 3600, today / 60 % 60);
@@ -466,14 +485,18 @@ impl HomeController {
             timer.addSubview(&cell);
             x += cell_width;
         }
-        let detail = label(
-            &format!("of your {}-minute goal  ›", settings.daily_minutes),
-            16.0,
-            semibold,
+        let detail = disclosure(
+            &tr_numbers(
+                "of your {0}-minute goal",
+                &[usize::from(settings.daily_minutes)],
+            ),
+            &UIFont::systemFontOfSize_weight(16.0, semibold),
             &accent,
+            UIControlContentHorizontalAlignment::Center,
+            move || show_picker(settings, GoalField::Daily, mtm),
             mtm,
         );
-        detail.setTextAlignment(center);
+        detail.setIsAccessibilityElement(false, mtm);
         place(&timer, &detail, rect(0.0, 172.0, timer_width, 34.0));
 
         if let Some(book) = current {
@@ -485,33 +508,32 @@ impl HomeController {
             keep.setBackgroundColor(Some(&ink));
             keep.layer().setCornerRadius(14.0);
             let reverse = UIColor::systemBackgroundColor();
-            let title = label("Keep Reading", 16.0, bold, &reverse, mtm);
+            let title = label(&tr("Keep Reading"), 16.0, bold, &reverse, mtm);
             title.setTextAlignment(center);
             place(&keep, &title, rect(0.0, 5.0, inner - 40.0, 22.0));
             let name = label(&book.title, 12.0, medium(), &reverse, mtm);
             name.setTextAlignment(center);
             place(&keep, &name, rect(9.0, 26.0, inner - 58.0, 18.0));
-            accessible(&keep, &format!("Keep Reading, {}", book.title));
+            accessible(
+                &keep,
+                &localized_fields("Keep Reading, {0}", &[&book.title]),
+            );
             panel.addSubview(&keep);
         }
         y += panel_height + 28.0;
 
-        let names = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-        ];
+        let formatter: Retained<AnyObject> = unsafe { msg_send![class!(NSDateFormatter), new] };
+        let names: Retained<NSArray<NSString>> = unsafe { msg_send![&*formatter, weekdaySymbols] };
+        let short_names: Retained<NSArray<NSString>> =
+            unsafe { msg_send![&*formatter, veryShortStandaloneWeekdaySymbols] };
+        let (goal_fill, goal_ink) = goal_colors();
         let spacing = (inner - 38.0) / 6.0;
-        for (index, name) in names.iter().enumerate() {
+        for (index, (name, short_name)) in names.iter().zip(short_names.iter()).enumerate() {
             let seconds = goals.week_seconds[index];
             let complete = seconds >= target;
             let today = index == goals.weekday;
             let fill = if complete {
-                accent.clone()
+                goal_fill.clone()
             } else {
                 UIColor::secondarySystemFillColor()
             };
@@ -522,12 +544,8 @@ impl HomeController {
                 mtm,
             );
             scroll.addSubview(&dot);
-            let text_color = if complete {
-                UIColor::whiteColor()
-            } else {
-                ink.clone()
-            };
-            let letter = label(&name[..1], 15.0, semibold, &text_color, mtm);
+            let text_color = if complete { &goal_ink } else { &ink };
+            let letter = label(&short_name.to_string(), 15.0, semibold, text_color, mtm);
             letter.setTextAlignment(center);
             place(&dot, &letter, rect(0.0, 0.0, 38.0, 38.0));
             if today && !complete {
@@ -543,29 +561,30 @@ impl HomeController {
                 add_arc(&dot, &path, 2.0, &UIColor::systemFillColor(), 1.0);
                 add_arc(&dot, &path, 2.0, &accent, fraction);
             }
+            let minutes = seconds / 60;
+            let day_label = match (complete, minutes == 1) {
+                (true, true) => "{0}, {1} minute, goal reached",
+                (true, false) => "{0}, {1} minutes, goal reached",
+                (false, true) => "{0}, {1} minute",
+                (false, false) => "{0}, {1} minutes",
+            };
             accessible(
                 &dot,
-                &format!(
-                    "{name}, {} minutes{}",
-                    seconds / 60,
-                    if complete { ", goal reached" } else { "" }
-                ),
+                &localized_fields(day_label, &[&name.to_string(), &minutes.to_string()]),
             );
         }
         let streak_text = if today < target && goals.streak <= 1 {
-            "Start a new streak".to_string()
+            tr("Start a new streak")
         } else {
-            format!("{}-day streak", goals.streak)
+            tr_numbers("{0}-day streak", &[goals.streak])
         };
-        let record = format!(
-            "Your record is {} {}.",
-            goals.record,
-            if goals.record == 1 { "day" } else { "days" }
-        );
+        let record = streak_record(goals.record);
         let stats = goals.clone();
-        let streak = text_button(
-            &format!("{streak_text}  ›"),
+        let streak = disclosure(
+            &streak_text,
+            &UIFont::systemFontOfSize_weight(17.0, semibold),
             &ink,
+            UIControlContentHorizontalAlignment::Center,
             move || show_streak(&stats),
             mtm,
         );
@@ -589,10 +608,10 @@ impl HomeController {
             );
             unsafe { mark.setTintColor(Some(&accent)) };
             place(&coaching, &mark, rect(17.0, 19.0, 29.0, 29.0));
-            let heading = serif("Coaching", 19.0, bold, mtm);
+            let heading = serif(&tr("Coaching"), 19.0, bold, mtm);
             place(&coaching, &heading, rect(59.0, 12.0, inner - 119.0, 26.0));
             let detail = label(
-                "Get reminders about your daily progress and streaks.",
+                &tr("Get reminders about your daily progress and streaks."),
                 14.0,
                 regular,
                 &secondary,
@@ -615,7 +634,7 @@ impl HomeController {
                 UIControlState::Normal,
             );
             unsafe { dismiss.setTintColor(Some(&secondary)) };
-            accessible(&dismiss, "Dismiss Coaching");
+            accessible(&dismiss, &tr("Dismiss Coaching"));
             coaching.addSubview(&dismiss);
             let title = if settings.coaching_time.is_some() {
                 "Coaching Settings"
@@ -623,7 +642,7 @@ impl HomeController {
                 "Turn On in Settings"
             };
             let configure = text_button(
-                title,
+                &tr(title),
                 &accent,
                 move || show_picker(settings, GoalField::Coaching, mtm),
                 mtm,
@@ -634,7 +653,7 @@ impl HomeController {
             y += 158.0;
         }
 
-        let title = serif("Books Read This Year", 23.0, bold, mtm);
+        let title = serif(&tr("Books Read This Year"), 23.0, bold, mtm);
         place(scroll, &title, rect(INSET, y, inner, 36.0));
         let book_count = home.finished.len();
         let slots = usize::from(settings.yearly_books).max(book_count);
@@ -650,7 +669,7 @@ impl HomeController {
                 cover.setUserInteractionEnabled(false);
                 let slot = button(frame, open_cover_action(book, &cover), mtm);
                 slot.addSubview(&cover);
-                accessible(&slot, &format!("{}, finished", book.title));
+                accessible(&slot, &localized_fields("{0}, finished", &[&book.title]));
                 state
                     .covers
                     .borrow_mut()
@@ -665,10 +684,13 @@ impl HomeController {
                 slot.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
                 slot.layer().setCornerRadius(7.0);
                 let number = serif(&(index + 1).to_string(), 33.0, regular, mtm);
-                unsafe { number.setTextColor(Some(&UIColor::tertiaryLabelColor())) };
+                unsafe { number.setTextColor(Some(&secondary)) };
                 number.setTextAlignment(center);
                 place(&slot, &number, rect(0.0, 0.0, book_width, book_height));
-                accessible(&slot, &format!("Book {}, adjust yearly goal", index + 1));
+                accessible(
+                    &slot,
+                    &tr_numbers("Book {0}, adjust yearly goal", &[index + 1]),
+                );
                 slot
             };
             rail.addSubview(&slot);
@@ -681,25 +703,27 @@ impl HomeController {
         y += 56.0 + book_height;
         let remaining = usize::from(settings.yearly_books).saturating_sub(book_count);
         let progress = match remaining {
-            0 => "You reached your goal!".to_string(),
-            1 => "1 more book to reach your goal".to_string(),
-            _ => format!("{remaining} more books to reach your goal"),
+            0 => tr("You reached your goal!"),
+            1 => tr_numbers("{0} more book to reach your goal", &[remaining]),
+            _ => tr_numbers("{0} more books to reach your goal", &[remaining]),
         };
-        let count = text_button(
-            &format!("{progress}  ›"),
+        let count = disclosure(
+            &progress,
+            &UIFont::systemFontOfSize_weight(17.0, regular),
             &ink,
+            UIControlContentHorizontalAlignment::Center,
             move || show_picker(settings, GoalField::Yearly, mtm),
             mtm,
         );
         place(scroll, &count, rect(INSET, y, inner, 40.0));
-        let encouragement = label("Keep reading!", 15.0, regular, &secondary, mtm);
+        let encouragement = label(&tr("Keep reading!"), 15.0, regular, &secondary, mtm);
         encouragement.setTextAlignment(center);
         if remaining > 0 {
             place(scroll, &encouragement, rect(INSET, y + 33.0, inner, 21.0));
         }
         if settings.coaching_dismissed {
             let coaching = text_button(
-                "Coaching Settings",
+                &tr("Coaching Settings"),
                 &accent,
                 move || show_picker(settings, GoalField::Coaching, mtm),
                 mtm,
@@ -819,6 +843,46 @@ fn text_button(
     button
 }
 
+fn disclosure(
+    title: &str,
+    font: &UIFont,
+    color: &UIColor,
+    alignment: UIControlContentHorizontalAlignment,
+    handler: impl Fn() + 'static,
+    mtm: MainThreadMarker,
+) -> Retained<UIButton> {
+    let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    config.setContentInsets(NSDirectionalEdgeInsets {
+        top: 0.0,
+        leading: 0.0,
+        bottom: 0.0,
+        trailing: 0.0,
+    });
+    config.setAttributedTitle(Some(&styled(title, font, color)));
+    config.setTitleLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    config.setImagePlacement(NSDirectionalRectEdge::Trailing);
+    config.setImagePadding(6.0);
+    config.setImage(symbol("chevron.forward", 10.0).as_deref());
+    config.setBaseForegroundColor(Some(color));
+    let button =
+        UIButton::buttonWithConfiguration_primaryAction(&config, Some(&action(handler, mtm)));
+    button.setContentHorizontalAlignment(alignment);
+    if let Some(label) = button.titleLabel() {
+        label.setNumberOfLines(2);
+    }
+    button
+}
+
+fn goal_colors() -> (Retained<UIColor>, Retained<UIColor>) {
+    (
+        appearance_color(
+            UIColor::colorWithRed_green_blue_alpha(0.0, 0.36, 0.79, 1.0),
+            UIColor::colorWithRed_green_blue_alpha(0.04, 0.52, 1.0, 1.0),
+        ),
+        appearance_color(UIColor::whiteColor(), UIColor::blackColor()),
+    )
+}
+
 fn horizontal(frame: CGRect, mtm: MainThreadMarker) -> Retained<UIScrollView> {
     let rail = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), frame);
     rail.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
@@ -846,8 +910,27 @@ fn add_arc(
     arc.setFrame(view.bounds());
     arc.setPath(Some(path));
     arc.setFillColor(None);
-    let stroke = unsafe { color.CGColor() };
-    arc.setStrokeColor(Some(&stroke));
+    let update_stroke = {
+        let color = color.retain();
+        let arc = arc.clone();
+        move |traits: &UITraitCollection| {
+            let resolved = color.resolvedColorWithTraitCollection(traits);
+            let stroke = unsafe { resolved.CGColor() };
+            arc.setStrokeColor(Some(&stroke));
+        }
+    };
+    update_stroke(&view.traitCollection());
+    let handler = RcBlock::new(
+        move |environment: NonNull<ProtocolObject<dyn UITraitEnvironment>>,
+              _: NonNull<UITraitCollection>| {
+            update_stroke(&unsafe { environment.as_ref() }.traitCollection());
+        },
+    );
+    let style =
+        unsafe { &*(UITraitUserInterfaceStyle::class() as *const AnyClass).cast::<AnyObject>() };
+    let traits = NSArray::from_slice(&[style]);
+    let _registration: Retained<AnyObject> =
+        unsafe { msg_send![view, registerForTraitChanges: &*traits, withHandler: &*handler] };
     arc.setLineWidth(width);
     arc.setLineCap(unsafe { kCALineCapRound });
     arc.setStrokeEnd(fraction);
@@ -922,9 +1005,12 @@ fn book_card(
 
     let byline = book.author.as_deref().unwrap_or("");
     let progress = if book.finished_at.is_some() {
-        "Book · Finished".to_string()
+        tr("Book · Finished")
     } else {
-        format!("Book · {:.0}%", (100.0 * book.progress).clamp(0.0, 100.0))
+        tr_numbers(
+            "Book · {0}%",
+            &[(100.0 * book.progress).clamp(0.0, 100.0).round() as usize],
+        )
     };
     let title = label(
         &book.title,
@@ -956,7 +1042,12 @@ fn book_card(
         mtm,
     );
     place(&open, &kind, rect(69.0, 57.0, width - 115.0, 18.0));
-    accessible(&open, &format!("{}, {byline}, {progress}", book.title));
+    let description = if byline.is_empty() {
+        localized_fields("{0}, {1}", &[&book.title, &progress])
+    } else {
+        localized_fields("{0}, {1}, {2}", &[&book.title, byline, &progress])
+    };
+    accessible(&open, &description);
     card.addSubview(&open);
 
     let Some((shelf, in_continue)) = menu_source else {
@@ -971,7 +1062,7 @@ fn book_card(
     unsafe { more.setTintColor(Some(&UIColor::labelColor())) };
     more.setMenu(Some(&menu));
     more.setShowsMenuAsPrimaryAction(true);
-    accessible(&more, &format!("More for {}", book.title));
+    accessible(&more, &localized_fields("More for {0}", &[&book.title]));
     place(&card, &more, rect(width - 46.0, 22.0, 44.0, 48.0));
     (card, cover)
 }
@@ -979,7 +1070,7 @@ fn book_card(
 fn show_previous(books: &[Book], mtm: MainThreadMarker) {
     let Some(top) = top_controller() else { return };
     let sheet = UIViewController::new(mtm);
-    sheet.setTitle(Some(&NSString::from_str("Previous")));
+    sheet.setTitle(Some(&NSString::from_str(&tr("Previous"))));
     let Some(root) = sheet.view() else { return };
     root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
     let scroll = UIScrollView::new(mtm);
@@ -1024,17 +1115,24 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
     top.presentViewController_animated_completion(&nav, true, None);
 }
 
+fn streak_record(record: usize) -> String {
+    let key = if record == 1 {
+        "Your record is {0} day."
+    } else {
+        "Your record is {0} days."
+    };
+    tr_numbers(key, &[record])
+}
+
 fn show_streak(goals: &ReadingGoals) {
-    let days = if goals.streak == 1 { "day" } else { "days" };
-    crate::tabs::alert(
-        "Reading Streak",
-        &format!(
-            "Current streak: {} {days}\nYour record is {} {}.",
-            goals.streak,
-            goals.record,
-            if goals.record == 1 { "day" } else { "days" }
-        ),
-    );
+    let key = if goals.streak == 1 {
+        "Current streak: {0} day"
+    } else {
+        "Current streak: {0} days"
+    };
+    let streak = tr_numbers(key, &[goals.streak]);
+    let record = streak_record(goals.record);
+    crate::tabs::alert(&tr("Reading Streak"), &format!("{streak}\n{record}"));
 }
 
 #[derive(Clone, Copy)]
@@ -1092,24 +1190,46 @@ define_class!(
             row: isize,
             component: isize,
         ) -> Option<Retained<NSString>> {
-            let value = row + 1;
+            let value = row as usize + 1;
             let text = match self.ivars() {
-                GoalField::Daily => format!(
-                    "{value} {} per day",
-                    if value == 1 { "minute" } else { "minutes" }
+                GoalField::Daily => tr_numbers(
+                    if value == 1 {
+                        "{0} minute per day"
+                    } else {
+                        "{0} minutes per day"
+                    },
+                    &[value],
                 ),
-                GoalField::Yearly => format!(
-                    "{value} {} per year",
-                    if value == 1 { "book" } else { "books" }
+                GoalField::Yearly => tr_numbers(
+                    if value == 1 {
+                        "{0} book per year"
+                    } else {
+                        "{0} books per year"
+                    },
+                    &[value],
                 ),
-                GoalField::Coaching if component == 1 => format!("{row:02}"),
-                GoalField::Coaching if row == 0 => "Off".to_string(),
-                GoalField::Coaching => format!("{:02}:", row - 1),
+                GoalField::Coaching if component == 1 => coaching_time_component(row, "mm"),
+                GoalField::Coaching if row == 0 => tr("Off"),
+                GoalField::Coaching => coaching_time_component((row - 1) * 60, "HH"),
             };
             Some(NSString::from_str(&text))
         }
     }
 );
+
+fn coaching_time_component(minutes: isize, format: &str) -> String {
+    let formatter: Retained<AnyObject> = unsafe { msg_send![class!(NSDateFormatter), new] };
+    let date = NSDate::dateWithTimeIntervalSince1970((minutes * 60) as f64);
+    let zone: Retained<AnyObject> =
+        unsafe { msg_send![class!(NSTimeZone), timeZoneForSecondsFromGMT: 0_isize] };
+    let format = NSString::from_str(format);
+    unsafe {
+        let _: () = msg_send![&*formatter, setTimeZone: &*zone];
+        let _: () = msg_send![&*formatter, setLocalizedDateFormatFromTemplate: &*format];
+        let text: Retained<NSString> = msg_send![&*formatter, stringFromDate: &*date];
+        text.to_string()
+    }
+}
 
 fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadMarker) {
     let Some(top) = top_controller() else { return };
@@ -1119,7 +1239,7 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
     let sheet = UIViewController::new(mtm);
     let Some(root) = sheet.view() else { return };
     root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
-    let title = serif(field.title(), 24.0, unsafe { UIFontWeightBold }, mtm);
+    let title = serif(&tr(field.title()), 24.0, unsafe { UIFontWeightBold }, mtm);
     title.setTextAlignment(NSTextAlignment::Center);
     place(&root, &title, rect(INSET, 28.0, width - 2.0 * INSET, 38.0));
     let picker = UIPickerView::initWithFrame(
@@ -1147,13 +1267,14 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
     root.addSubview(&picker);
 
     let weak = Weak::from_retained(&sheet);
+    let (fill, ink) = goal_colors();
     let done = text_button(
-        if matches!(field, GoalField::Coaching) {
+        &tr(if matches!(field, GoalField::Coaching) {
             "Done"
         } else {
             "Adjust Goal"
-        },
-        &UIColor::whiteColor(),
+        }),
+        &ink,
         move || {
             let _keep_delegate_alive = &source;
             let row = picker.selectedRowInComponent(0);
@@ -1180,7 +1301,7 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
         },
         mtm,
     );
-    done.setBackgroundColor(Some(&UIColor::systemBlueColor()));
+    done.setBackgroundColor(Some(&fill));
     done.layer().setCornerRadius(13.0);
     place(&root, &done, rect(INSET, 268.0, width - 2.0 * INSET, 46.0));
     sheet.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
@@ -1205,10 +1326,10 @@ fn authorize_coaching(settings: ReadingGoalSettings) {
                 return;
             };
             let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
-                Some(&NSString::from_str("Coaching")),
-                Some(&NSString::from_str(
+                Some(&NSString::from_str(&tr("Coaching"))),
+                Some(&NSString::from_str(&tr(
                     "Allow notifications in Settings to receive reading reminders.",
-                )),
+                ))),
                 UIAlertControllerStyle::Alert,
                 mtm,
             );
@@ -1226,13 +1347,13 @@ fn authorize_coaching(settings: ReadingGoalSettings) {
                 }
             });
             alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
-                Some(&NSString::from_str("Open Settings")),
+                Some(&NSString::from_str(&tr("Open Settings"))),
                 UIAlertActionStyle::Default,
                 Some(&handler),
                 mtm,
             ));
             alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
-                Some(&NSString::from_str("Cancel")),
+                Some(&NSString::from_str(&tr("Cancel"))),
                 UIAlertActionStyle::Cancel,
                 None,
                 mtm,
@@ -1261,7 +1382,7 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
         let trigger =
             UNCalendarNotificationTrigger::triggerWithDateMatchingComponents_repeats(date, repeats);
         let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str("Reading Goals"));
+        content.setTitle(&NSString::from_str(&tr("Reading Goals")));
         content.setBody(&NSString::from_str(body));
         content.setSound(Some(&UNNotificationSound::defaultSound()));
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
@@ -1282,7 +1403,7 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     daily_time.setSecond(0);
     schedule(
         &daily,
-        "Make time for your daily reading goal.",
+        &tr("Make time for your daily reading goal."),
         &daily_time,
         true,
     );
@@ -1312,7 +1433,7 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     date_time.setSecond(0);
     schedule(
         &streak,
-        &format!("Keep your {}-day reading streak going.", goals.streak),
+        &tr_numbers("Keep your {0}-day reading streak going.", &[goals.streak]),
         &date_time,
         false,
     );

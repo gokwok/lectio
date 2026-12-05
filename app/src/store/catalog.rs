@@ -218,7 +218,7 @@ define_class!(
             if title.collapsed != collapsed {
                 title.collapsed = collapsed;
                 self.ivars().set(Some(title));
-                let label = collapsed.then(|| NSString::from_str(title.title));
+                let label = collapsed.then(|| NSString::from_str(&tr(title.title)));
                 self.navigationItem().setTitle(label.as_deref());
             }
         }
@@ -286,8 +286,13 @@ impl Store {
 
     pub(crate) fn storefront(self: &Rc<Self>, mtm: MainThreadMarker) -> Retained<UIViewController> {
         let controller = UIViewController::new(mtm);
-        let (scroll, content) = page(&controller, "Book Store", 0.0, insets(36.0, 0.0, 28.0, 0.0));
-        tab_title(&controller, "Book Store");
+        let (scroll, content) = page(
+            &controller,
+            &tr("Book Store"),
+            0.0,
+            insets(36.0, 0.0, 28.0, 0.0),
+        );
+        tab_title(&controller, &tr("Book Store"));
         let nav = navigation(&controller, true);
         let indicator = page_loading(&scroll, &content);
         let overview = vertical(40.0, mtm);
@@ -410,22 +415,9 @@ fn home_shelf(
     let mtm = controller.mtm();
     let header = vertical(2.0, mtm);
     let heading = feed_heading(store, controller, shelf.feed, shelf.title);
-    heading
-        .heightAnchor()
-        .constraintEqualToConstant(if shelf.feed == Feed::Mysteries {
-            62.0
-        } else {
-            31.0
-        })
-        .setActive(true);
     header.addArrangedSubview(&heading);
     if let Some(subtitle) = shelf.subtitle {
-        let subtitle = secondary(subtitle, 15.0, mtm);
-        subtitle
-            .heightAnchor()
-            .constraintEqualToConstant(20.0)
-            .setActive(true);
-        header.addArrangedSubview(&subtitle);
+        header.addArrangedSubview(&secondary(&tr(subtitle), 15.0, mtm));
     }
     let right = if shelf.feed == Feed::Mysteries {
         115.0
@@ -479,7 +471,7 @@ fn home_shelf(
                 let retry = relayout.clone();
                 feed_status(
                     &section,
-                    "This section couldn’t load.",
+                    &tr("This section couldn’t load."),
                     Some(Box::new(move || {
                         if let (Some(owner), Some(section)) = (owner.load(), target.load()) {
                             home_shelf(&store, &owner, &section, shelf, &retry);
@@ -507,7 +499,7 @@ fn sections_menu(store: &Rc<Store>, controller: &UIViewController, signed_in: bo
             });
             let item = unsafe {
                 UIAction::actionWithTitle_image_identifier_handler(
-                    &NSString::from_str(feed.title()),
+                    &NSString::from_str(&tr(feed.title())),
                     None,
                     None,
                     block2::RcBlock::as_ptr(&handler),
@@ -522,7 +514,7 @@ fn sections_menu(store: &Rc<Store>, controller: &UIViewController, signed_in: bo
         .navigationItem()
         .setRightBarButtonItem(Some(&UIBarButtonItem::initWithTitle_menu(
             UIBarButtonItem::alloc(mtm),
-            Some(&NSString::from_str("Sections")),
+            Some(&NSString::from_str(&tr("Sections"))),
             Some(&menu),
         )));
 }
@@ -542,7 +534,7 @@ fn hero_rail(
         card.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(r, g, b, 1.0)));
         card.layer().setCornerRadius(18.0);
         card.setClipsToBounds(true);
-        card.setAccessibilityLabel(Some(&NSString::from_str(feed.title())), mtm);
+        card.setAccessibilityLabel(Some(&NSString::from_str(&tr(feed.title()))), mtm);
         let owner = Weak::from(controller);
         let open_store = store.clone();
         card.addAction_forControlEvents(
@@ -567,8 +559,14 @@ fn hero_rail(
         copy.setTranslatesAutoresizingMaskIntoConstraints(false);
         copy.setUserInteractionEnabled(false);
         let muted = UIColor::colorWithWhite_alpha(1.0, 0.76);
-        let eyebrow = label(eyebrow, 11.0, unsafe { UIFontWeightSemibold }, &muted, mtm);
-        let title = heading(feed.title(), 35.0, mtm);
+        let eyebrow = label(
+            &tr(eyebrow),
+            11.0,
+            unsafe { UIFontWeightSemibold },
+            &muted,
+            mtm,
+        );
+        let title = heading(&tr(feed.title()), 35.0, mtm);
         unsafe { title.setTextColor(Some(&UIColor::whiteColor())) };
         copy.addArrangedSubview(&eyebrow);
         copy.addArrangedSubview(&title);
@@ -675,7 +673,7 @@ fn preview(
     let mtm = controller.mtm();
     let header = vertical(2.0, mtm);
     header.addArrangedSubview(&feed_heading(store, controller, feed, feed.title()));
-    header.addArrangedSubview(&secondary(feed.subtitle(), 15.0, mtm));
+    header.addArrangedSubview(&secondary(&tr(feed.subtitle()), 15.0, mtm));
     section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, 32.0)));
     let books = vertical(0.0, mtm);
     section.addArrangedSubview(&books);
@@ -690,13 +688,9 @@ fn feed_heading(
 ) -> Retained<UIButton> {
     let mtm = controller.mtm();
     let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
-    let display_name = if feed == Feed::Mysteries {
-        "Read Popular\nMysteries & Thrillers"
-    } else {
-        name
-    };
+    let name_text = tr(name);
     let title = styled(
-        display_name,
+        &name_text,
         &serif_font(26.0, unsafe { UIFontWeightBold }),
         &UIColor::labelColor(),
     );
@@ -725,14 +719,12 @@ fn feed_heading(
             mtm,
         )),
     );
-    if feed == Feed::Mysteries
-        && let Some(label) = open.titleLabel()
-    {
-        label.setNumberOfLines(2);
+    if let Some(label) = open.titleLabel() {
+        label.setNumberOfLines(0);
     }
     open.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
-    open.setAccessibilityLabel(Some(&NSString::from_str(name)), mtm);
-    open.setAccessibilityHint(Some(&NSString::from_str("See all books")), mtm);
+    open.setAccessibilityLabel(Some(&NSString::from_str(&name_text)), mtm);
+    open.setAccessibilityHint(Some(&NSString::from_str(&tr("See all books"))), mtm);
     open
 }
 
@@ -775,10 +767,10 @@ fn load_preview(
                     180.0,
                 ));
             }
-            Ok(_) => feed_status(&content, "No books available.", None),
+            Ok(_) => feed_status(&content, &tr("No books available."), None),
             Err(()) => feed_status(
                 &content,
-                "This section couldn’t load.",
+                &tr("This section couldn’t load."),
                 Some(Box::new(move || {
                     if let (Some(owner), Some(content)) = (source.load(), target.load()) {
                         load_preview(&store, &owner, &content, feed, artwork.clone());
@@ -794,7 +786,7 @@ fn feed_status(content: &UIStackView, message: &str, retry: Option<Box<dyn Fn()>
     let status = vertical(10.0, mtm);
     status.addArrangedSubview(&secondary(message, 16.0, mtm));
     if let Some(retry) = retry {
-        status.addArrangedSubview(&button("Try Again", false, retry, mtm));
+        status.addArrangedSubview(&button(&tr("Try Again"), false, retry, mtm));
     }
     content.addArrangedSubview(&padded(&status, insets(0.0, 32.0, 0.0, 32.0)));
 }
@@ -875,7 +867,7 @@ fn load_feed_page(
         };
         let mtm = owner.mtm();
         remove_content(&content);
-        let title = padded(&heading(name, 38.0, mtm), insets(0.0, 32.0, 0.0, 32.0));
+        let title = padded(&heading(&tr(name), 38.0, mtm), insets(0.0, 32.0, 0.0, 32.0));
         content.addArrangedSubview(&title);
         content.setCustomSpacing_afterView(28.0, &title);
         owner.ivars().set(Some(FeedTitle {
@@ -894,13 +886,13 @@ fn load_feed_page(
                 })
                 .append();
             }
-            Ok(_) => feed_status(&content, "No books available.", None),
+            Ok(_) => feed_status(&content, &tr("No books available."), None),
             Err(()) if feed == Feed::Recommended && store.session().is_none() => {
-                feed_status(&content, "Sign in to see recommendations.", None);
+                feed_status(&content, &tr("Sign in to see recommendations."), None);
             }
             Err(()) => feed_status(
                 &content,
-                "This section couldn’t load.",
+                &tr("This section couldn’t load."),
                 Some(Box::new(move || {
                     if let (Some(owner), Some(content), Some(scroll)) =
                         (source.load(), target.load(), scroller.load())
@@ -940,7 +932,7 @@ impl FeedPage {
             let row = shelf(&self.store, &owner, books, 180.0);
             if self.feed == Feed::Popular {
                 let start = first + index * 12;
-                let label = format!("Ranks {}–{}", start + 1, start + books.len());
+                let label = tr_numbers("Ranks {0}–{1}", &[start + 1, start + books.len()]);
                 let section = vertical(15.0, mtm);
                 section.addArrangedSubview(&padded(
                     &heading(&label, 21.0, mtm),
@@ -955,7 +947,12 @@ impl FeedPage {
         self.displayed.set(end);
         if end < self.books.len() {
             let page = self.clone();
-            content.addArrangedSubview(&button("Show More", false, move || page.append(), mtm));
+            content.addArrangedSubview(&button(
+                &tr("Show More"),
+                false,
+                move || page.append(),
+                mtm,
+            ));
         }
     }
 }

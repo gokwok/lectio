@@ -34,7 +34,10 @@ pub(super) fn open(
     hero.setLayoutMarginsRelativeArrangement(true);
     content.addArrangedSubview(&hero);
     let backdrop = UIView::new(mtm);
-    backdrop.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.25, 1.0)));
+    backdrop.setBackgroundColor(Some(&appearance_color(
+        UIColor::colorWithWhite_alpha(0.25, 1.0),
+        UIColor::colorWithWhite_alpha(0.10, 1.0),
+    )));
     backdrop.setTranslatesAutoresizingMaskIntoConstraints(false);
     content.insertSubview_atIndex(&backdrop, 0);
     activate(
@@ -145,7 +148,7 @@ fn product_header(
         top.addArrangedSubview(&author);
     }
     if let Some(rating) = book.rating {
-        let score = secondary(&format!("★ {rating:.1}"), 13.0, mtm);
+        let score = secondary(&rating_text(rating), 13.0, mtm);
         unsafe { score.setTextColor(Some(&muted)) };
         top.setCustomSpacing_afterView(
             14.0,
@@ -157,7 +160,10 @@ fn product_header(
     let card = vertical(8.0, mtm);
     card.setDirectionalLayoutMargins(insets(13.0, 13.0, 13.0, 13.0));
     card.setLayoutMarginsRelativeArrangement(true);
-    card.setBackgroundColor(Some(&color.colorWithAlphaComponent(0.14)));
+    card.setBackgroundColor(Some(&appearance_color(
+        UIColor::colorWithWhite_alpha(0.35, 1.0),
+        UIColor::colorWithWhite_alpha(0.17, 1.0),
+    )));
     card.layer().setCornerRadius(21.0);
     let metadata: Vec<_> = [
         book.extension
@@ -175,19 +181,22 @@ fn product_header(
         .chain(book.publisher.clone())
         .chain(book.file_size.map(|size| {
             if size >= 1024 * 1024 {
-                format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+                localized_fields(
+                    "{0} MB",
+                    &[&localized_decimal(size as f64 / (1024.0 * 1024.0), 1, 1)],
+                )
             } else {
-                format!("{:.0} KB", size as f64 / 1024.0)
+                localized_fields("{0} KB", &[&localized_decimal(size as f64 / 1024.0, 0, 0)])
             }
         }))
         .collect();
     if full_metadata.is_empty() {
-        let kind = text("Book", 17.0, mtm);
+        let kind = text(&tr("Book"), 17.0, mtm);
         unsafe { kind.setTextColor(Some(&color)) };
         card.addArrangedSubview(&kind);
     } else {
         let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        config.setTitle(Some(&NSString::from_str("Book")));
+        config.setTitle(Some(&NSString::from_str(&tr("Book"))));
         config.setImage(symbol("info.circle", 12.0).as_deref());
         config.setImagePlacement(objc2_ui_kit::NSDirectionalRectEdge::Trailing);
         config.setImagePadding(4.0);
@@ -199,14 +208,7 @@ fn product_header(
             Some(&action(
                 move || {
                     if let Some(owner) = owner.load() {
-                        alert(
-                            &owner,
-                            "Book Information",
-                            &full_metadata.join(
-                                "
-",
-                            ),
-                        );
+                        alert(&owner, &tr("Book Information"), &full_metadata.join("\n"));
                     }
                 },
                 mtm,
@@ -284,7 +286,7 @@ fn load_description(
                     let Some(description) = description else {
                         return;
                     };
-                    content.addArrangedSubview(&heading("From the Publisher", 22.0, mtm));
+                    content.addArrangedSubview(&heading(&tr("From the Publisher"), 22.0, mtm));
                     let body = text(&description, 16.0, mtm);
                     let width = owner
                         .view()
@@ -305,7 +307,7 @@ fn load_description(
                         let more = Rc::new(RefCell::new(Weak::<UIButton>::default()));
                         let action_button = more.clone();
                         let toggle = button(
-                            "More",
+                            &tr("More"),
                             false,
                             move || {
                                 if let (Some(body), Some(toggle)) =
@@ -314,11 +316,9 @@ fn load_description(
                                     let expand = body.numberOfLines() != 0;
                                     body.setNumberOfLines(if expand { 0 } else { 4 });
                                     if let Some(config) = toggle.configuration() {
-                                        config.setTitle(Some(&NSString::from_str(if expand {
-                                            "Less"
-                                        } else {
-                                            "More"
-                                        })));
+                                        config.setTitle(Some(&NSString::from_str(&tr(
+                                            if expand { "Less" } else { "More" },
+                                        ))));
                                         toggle.setConfiguration(Some(&config));
                                     }
                                 }
@@ -334,7 +334,7 @@ fn load_description(
                 }
                 Err(_) => {
                     content.addArrangedSubview(&secondary(
-                        "Book details couldn’t load.",
+                        &tr("Book details couldn’t load."),
                         15.0,
                         mtm,
                     ));
@@ -343,7 +343,7 @@ fn load_description(
                     let related = Weak::from(&*related);
                     let owner = Weak::from(&*owner);
                     content.addArrangedSubview(&button(
-                        "Try Again",
+                        &tr("Try Again"),
                         false,
                         move || {
                             if let (Some(owner), Some(hero), Some(content), Some(related)) =
@@ -440,7 +440,7 @@ fn load_related(
                         });
                     if !series.is_empty() {
                         content.addArrangedSubview(&padded(
-                            &heading("Other Books in This Series", 22.0, mtm),
+                            &heading(&tr("Other Books in This Series"), 22.0, mtm),
                             insets(0.0, 32.0, 0.0, 32.0),
                         ));
                         let shelf = shelf(&screen_store, &owner, &series, 180.0);
@@ -449,7 +449,7 @@ fn load_related(
                     }
                     if !similar.is_empty() {
                         content.addArrangedSubview(&padded(
-                            &heading("Similar Books", 22.0, mtm),
+                            &heading(&tr("Similar Books"), 22.0, mtm),
                             insets(0.0, 32.0, 0.0, 32.0),
                         ));
                         content.addArrangedSubview(&shelf(&screen_store, &owner, &similar, 180.0));
@@ -458,14 +458,14 @@ fn load_related(
                 Err(_) => {
                     content.setHidden(false);
                     content.addArrangedSubview(&secondary(
-                        "Similar books couldn’t load.",
+                        &tr("Similar books couldn’t load."),
                         15.0,
                         mtm,
                     ));
                     let owner = Weak::from(&*owner);
                     let target = Weak::from(&*content);
                     content.addArrangedSubview(&button(
-                        "Retry Similar Books",
+                        &tr("Retry Similar Books"),
                         false,
                         move || {
                             if let (Some(owner), Some(content)) = (owner.load(), target.load()) {
