@@ -104,7 +104,11 @@ impl Store {
             cache
         };
         Rc::new(Self {
-            session: RefCell::new(account::read_session(&domain)),
+            session: RefCell::new(if crate::simulator_guest() {
+                Ok(None)
+            } else {
+                account::read_session(&domain)
+            }),
             domain,
             library,
             cache_dir: home.join("Library/Caches/Lectio/StoreCovers"),
@@ -585,12 +589,14 @@ fn navigation(
     large_titles: bool,
 ) -> Retained<UINavigationController> {
     let mtm = controller.mtm();
+    if large_titles {
+        return tabs::navigation(controller, mtm);
+    }
     let nav = UINavigationController::initWithRootViewController(
         UINavigationController::alloc(mtm),
         controller,
     );
     let bar = nav.navigationBar();
-    bar.setPrefersLargeTitles(large_titles);
     unsafe {
         bar.setTintColor(Some(&UIColor::labelColor()));
         let title = serif_font(18.0, UIFontWeightBold);
@@ -603,15 +609,10 @@ fn navigation(
 }
 
 fn tab_title(controller: &UIViewController, title: &str) {
-    let mtm = controller.mtm();
-    let title = padded(&heading(title, 38.0, mtm), insets(0.0, 10.0, 0.0, 0.0));
-    title.setUserInteractionEnabled(false);
-    let bar_title = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &title);
-    bar_title.setHidesSharedBackground(true);
-    controller.setTitle(None);
-    let item = controller.navigationItem();
-    item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
-    item.setLeftBarButtonItem(Some(&bar_title));
+    controller.setTitle(Some(&NSString::from_str(title)));
+    controller
+        .navigationItem()
+        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
 }
 
 fn remove_content(stack: &UIStackView) {

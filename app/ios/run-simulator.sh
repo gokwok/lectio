@@ -12,6 +12,9 @@ if [[ "${1:-}" == "--release" ]]; then
     shift
 fi
 book="${1:-}"
+if [[ -n "$book" && "$book" != /* ]]; then
+    book="$PWD/$book"
+fi
 
 device_name="Lectio iPhone 17 Pro Max"
 device_type="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max"
