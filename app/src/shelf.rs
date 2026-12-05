@@ -29,8 +29,9 @@ use objc2_ui_kit::{
     UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
     UIGraphicsImageRendererFormat, UIImage, UIImageView, UILabel, UILongPressGestureRecognizer,
     UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
-    UIMenuOptions, UIScrollView, UIScrollViewDelegate, UIView, UIViewAnimationOptions,
-    UIViewAutoresizing, UIViewContentMode, UIViewController,
+    UIMenuOptions, UIPreviewParameters, UIPreviewTarget, UIScrollView, UIScrollViewDelegate,
+    UITargetedPreview, UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode,
+    UIViewController,
 };
 
 use crate::collections::collection_title;
@@ -449,6 +450,26 @@ define_class!(
             point: CGPoint,
         ) -> Option<Retained<UIContextMenuConfiguration>> {
             self.context_menu_at(view, indexes, point)
+        }
+
+        #[unsafe(method_id(collectionView:contextMenuConfiguration:highlightPreviewForItemAtIndexPath:))]
+        fn menu_lift(
+            &self,
+            view: &UICollectionView,
+            _configuration: &UIContextMenuConfiguration,
+            index_path: &NSIndexPath,
+        ) -> Option<Retained<UITargetedPreview>> {
+            cover_preview(view, index_path)
+        }
+
+        #[unsafe(method_id(collectionView:contextMenuConfiguration:dismissalPreviewForItemAtIndexPath:))]
+        fn menu_drop(
+            &self,
+            view: &UICollectionView,
+            _configuration: &UIContextMenuConfiguration,
+            index_path: &NSIndexPath,
+        ) -> Option<Retained<UITargetedPreview>> {
+            cover_preview(view, index_path)
         }
 
         #[unsafe(method(collectionView:didHighlightItemAtIndexPath:))]
@@ -1364,6 +1385,41 @@ fn cell_cover(view: &UICollectionView, index_path: &NSIndexPath) -> Option<Retai
     view.cellForItemAtIndexPath(index_path)?
         .contentView()
         .viewWithTag(COVER)
+}
+
+/// 长按出菜单时只托起封面本身（按封面的圆角），不连带下面的进度和"…"。
+fn cover_preview(
+    view: &UICollectionView,
+    index_path: &NSIndexPath,
+) -> Option<Retained<UITargetedPreview>> {
+    let mtm = view.mtm();
+    let cover = cell_cover(view, index_path)?;
+    let container = cover.superview()?;
+    let image = cover.downcast::<UIImageView>().ok()?;
+    let bounds = image.bounds();
+    // 直接托起封面视图时，图层阴影会被拍成一块灰底露在封面右下方；用不带阴影的同图替身。
+    let stand_in = UIImageView::initWithImage(UIImageView::alloc(mtm), image.image().as_deref());
+    stand_in.setFrame(bounds);
+    stand_in.setContentMode(image.contentMode());
+    let outline = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+        bounds,
+        (bounds.size.width * 0.01).clamp(1.0, 2.5),
+    );
+    let parameters = UIPreviewParameters::new(mtm);
+    parameters.setVisiblePath(Some(&outline));
+    parameters.setShadowPath(Some(&outline));
+    parameters.setBackgroundColor(Some(&UIColor::clearColor()));
+    let target = UIPreviewTarget::initWithContainer_center(
+        UIPreviewTarget::alloc(mtm),
+        &container,
+        image.center(),
+    );
+    Some(UITargetedPreview::initWithView_parameters_target(
+        UITargetedPreview::alloc(mtm),
+        &stand_in,
+        &parameters,
+        &target,
+    ))
 }
 
 fn on_reorder_handle(view: &UICollectionView, index: &NSIndexPath, point: CGPoint) -> bool {
