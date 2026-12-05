@@ -80,6 +80,12 @@ fn inbox(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(target_os = "ios")]
+fn simulator_guest() -> bool {
+    cfg!(all(debug_assertions, target_abi = "sim"))
+        && std::env::var_os("LECTIO_SIMULATOR_GUEST").is_some_and(|value| value == "1")
+}
+
 fn main() {
     // 真机上拿不到 Mac 的路径，也不能每次从主屏幕启动都带环境变量，所以 run-device.sh 把书拷进包里，叫 book.epub。
     // 它和 LECTIO_BOOK 都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
@@ -93,6 +99,12 @@ fn main() {
     // 书库放在 Library/Application Support：iOS 上 HOME 就是 App 的容器，这里不会出现在"文件"App 里被误删；
     // 在 Mac 上调试时落在用户自己的 ~/Library/Application Support。
     let home = PathBuf::from(std::env::var_os("HOME").expect("没有 HOME 环境变量"));
+    #[cfg(target_os = "ios")]
+    let home = if simulator_guest() {
+        home.join("Library/Application Support/Lectio Simulator Guest")
+    } else {
+        home
+    };
     let library = home.join("Library/Application Support/Lectio/library.sqlite");
     let imports = bundled_book
         .into_iter()

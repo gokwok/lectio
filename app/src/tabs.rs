@@ -28,9 +28,9 @@ use objc2_ui_kit::{
     UIContentUnavailableView, UIDocumentPickerDelegate, UIDocumentPickerViewController,
     UIFontWeightBold, UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView,
     UIModalPresentationStyle, UIModalTransitionStyle, UINavigationController,
-    UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode, UITabBarController,
-    UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAnimationOptions, UIViewAutoresizing,
-    UIViewController, UIViewControllerTransition, UIWindow,
+    UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode, UIScrollView,
+    UITabBarController, UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAnimationOptions,
+    UIViewAutoresizing, UIViewController, UIViewControllerTransition, UIWindow,
     UIZoomTransitionSourceViewProviderContext,
 };
 use objc2_uniform_type_identifiers::UTType;
@@ -473,14 +473,10 @@ fn build(
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&NSString::from_str(title)));
-            // 新录屏第 5、8 秒：大标题和右上的按钮在同一行，往下滚时标题跟着内容滚走，不收进导航栏。
             content
                 .navigationItem()
                 .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
             let navigation = navigation(&content, mtm);
-            if tab == Tab::Home {
-                navigation.setNavigationBarHidden_animated(true, false);
-            }
             let item = UITabBarItem::initWithTitle_image_tag(
                 UITabBarItem::alloc(mtm),
                 Some(&NSString::from_str(title)),
@@ -533,6 +529,23 @@ fn build(
     }
 }
 
+pub(crate) fn collapse_inline_title(controller: &UIViewController, scroll: &UIScrollView) {
+    let item = controller.navigationItem();
+    if controller.navigationController().is_none() {
+        return;
+    }
+    // Inline 和 Never 共用一行，切换标题时不会改变滚动视图的顶部边距。
+    let distance = scroll.contentOffset().y + scroll.adjustedContentInset().top;
+    let mode = if distance >= 36.0 {
+        UINavigationItemLargeTitleDisplayMode::Never
+    } else {
+        UINavigationItemLargeTitleDisplayMode::Inline
+    };
+    if mode != item.largeTitleDisplayMode() {
+        item.setLargeTitleDisplayMode(mode);
+    }
+}
+
 /// 带衬线大标题的导航控制器。
 pub(crate) fn navigation(
     content: &UIViewController,
@@ -555,6 +568,7 @@ pub(crate) fn navigation(
     let inline_font = font(INLINE_TITLE);
     // SAFETY: 字体属性的值是 UIFont，段落属性的值是 NSParagraphStyle。
     unsafe {
+        bar.setTintColor(Some(&UIColor::labelColor()));
         let large: [&AnyObject; 2] = [&large_font, &indent];
         bar.setLargeTitleTextAttributes(Some(&NSDictionary::from_slices(
             &[NSFontAttributeName, NSParagraphStyleAttributeName],

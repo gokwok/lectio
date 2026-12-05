@@ -7,7 +7,7 @@ use block2::RcBlock;
 use lectio_core::library::{Book, ReadingGoalSettings, ReadingGoals};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGInterpolationQuality};
 use objc2_foundation::{
@@ -15,15 +15,16 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CABasicAnimation, CAMediaTiming, CAShapeLayer, kCALineCapRound};
 use objc2_ui_kit::{
-    NSLineBreakMode, NSTextAlignment, UIAccessibilityIsReduceMotionEnabled, UIAlertAction,
-    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIApplication,
-    UIApplicationOpenSettingsURLString, UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath,
-    UIButton, UIButtonConfiguration, UIButtonType, UIColor, UIControlState, UIFontWeightBold,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImageView, UILabel,
-    UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired, UIModalPresentationStyle,
-    UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate, UIScrollView,
-    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
-    UISheetPresentationControllerDetent, UIStackView, UIView, UIViewAutoresizing, UIViewController,
+    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
+    UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIBarButtonItem,
+    UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonType, UIColor, UIControlEvents,
+    UIControlState, UIFontWeightBold, UIFontWeightMedium, UIFontWeightRegular,
+    UIFontWeightSemibold, UIImageView, UILabel, UILayoutPriorityFittingSizeLevel,
+    UILayoutPriorityRequired, UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource,
+    UIPickerViewDelegate, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
+    UIScrollViewDelegate, UISheetPresentationControllerDetent, UIStackView, UIView,
+    UIViewAutoresizing, UIViewController,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNCalendarNotificationTrigger, UNMutableNotificationContent,
@@ -35,7 +36,7 @@ use crate::reader::unix_now;
 use crate::shelf::{book_menu, cover_image, cover_view};
 use crate::shell::{Shelf, ShellEvent, local_calendar};
 use crate::store::Store;
-use crate::tabs::{emit, navigation, open_book_from_cover, top_controller};
+use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
 
 const INSET: f64 = 28.0;
 const RAIL_HEIGHT: f64 = 92.0;
@@ -86,8 +87,16 @@ impl Clock {
     }
 }
 
+struct GoalBadge {
+    button: Retained<UIButton>,
+    progress: Retained<CAShapeLayer>,
+    minutes: Retained<UILabel>,
+    goal: Retained<UILabel>,
+}
+
 pub(crate) struct HomeState {
     scroll: Retained<UIScrollView>,
+    badge: GoalBadge,
     shelf: RefCell<Option<Rc<Shelf>>>,
     size: Cell<CGSize>,
     goals_y: Cell<f64>,
@@ -110,14 +119,6 @@ define_class!(
     unsafe impl NSObjectProtocol for HomeController {}
 
     impl HomeController {
-        #[unsafe(method(viewWillAppear:))]
-        fn will_appear(&self, animated: bool) {
-            unsafe { let _: () = msg_send![super(self), viewWillAppear: animated]; }
-            if let Some(nav) = self.navigationController() {
-                nav.setNavigationBarHidden_animated(true, animated);
-            }
-        }
-
         #[unsafe(method(viewDidLayoutSubviews))]
         fn did_layout(&self) {
             unsafe { let _: () = msg_send![super(self), viewDidLayoutSubviews]; }
@@ -132,6 +133,7 @@ define_class!(
     unsafe impl UIScrollViewDelegate for HomeController {
         #[unsafe(method(scrollViewDidScroll:))]
         fn did_scroll(&self, scroll: &UIScrollView) {
+            collapse_inline_title(self, scroll);
             self.animate_goal_if_visible(scroll);
         }
     }
@@ -140,11 +142,41 @@ define_class!(
 impl HomeController {
     pub(crate) fn new(store: Rc<Store>, mtm: MainThreadMarker) -> Retained<Self> {
         let scroll = UIScrollView::new(mtm);
-        scroll.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
+        scroll.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
         scroll.setAlwaysBounceVertical(true);
-        scroll.setScrollsToTop(true);
+        let badge = UIButton::buttonWithType(UIButtonType::Custom, mtm);
+        badge.setFrame(rect(0.0, 0.0, 44.0, 44.0));
+        let accent = UIColor::systemBlueColor();
+        let ring = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
+            CGPoint::new(22.0, 21.0),
+            17.0,
+            PI * 0.80,
+            PI * 2.20,
+            true,
+        )
+        .CGPath();
+        add_arc(&badge, &ring, 3.0, &UIColor::systemFillColor(), 1.0);
+        let progress = add_arc(&badge, &ring, 3.0, &accent, 0.0);
+        let minutes = label("0", 14.0, unsafe { UIFontWeightBold }, &accent, mtm);
+        minutes.setTextAlignment(NSTextAlignment::Center);
+        place(&badge, &minutes, rect(0.0, 7.0, 44.0, 20.0));
+        let goal = label(
+            "",
+            9.0,
+            unsafe { UIFontWeightSemibold },
+            &UIColor::labelColor(),
+            mtm,
+        );
+        goal.setTextAlignment(NSTextAlignment::Center);
+        place(&badge, &goal, rect(0.0, 23.0, 44.0, 13.0));
         let allocated = Self::alloc(mtm).set_ivars(HomeState {
             scroll: scroll.clone(),
+            badge: GoalBadge {
+                button: badge.clone(),
+                progress,
+                minutes,
+                goal,
+            },
             shelf: RefCell::new(None),
             size: Cell::new(CGSize::ZERO),
             goals_y: Cell::new(f64::INFINITY),
@@ -157,14 +189,46 @@ impl HomeController {
             catalog_y: Cell::new(0.0),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(allocated), init] };
-        let root = UIView::new(mtm);
-        root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
-        scroll.setFrame(root.bounds());
-        scroll.setAutoresizingMask(
-            UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+        controller.setView(Some(&scroll));
+        let owner = Weak::from_retained(&controller);
+        badge.addAction_forControlEvents(
+            &action(
+                move || {
+                    let Some(owner) = owner.load() else { return };
+                    let state = owner.ivars();
+                    state.goal_visible.set(false);
+                    state.scroll.setContentOffset_animated(
+                        CGPoint::new(0.0, owner.goals_offset()),
+                        !UIAccessibilityIsReduceMotionEnabled(),
+                    );
+                },
+                mtm,
+            ),
+            UIControlEvents::TouchUpInside,
         );
-        root.addSubview(&scroll);
-        controller.setView(Some(&root));
+        let ring = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &badge);
+        let account = UIBarButtonItem::initWithImage_menu(
+            UIBarButtonItem::alloc(mtm),
+            symbol("person.fill", 0.0).as_deref(),
+            None,
+        );
+        let owner = Weak::from_retained(&controller);
+        account.setPrimaryAction(Some(&action(
+            move || {
+                if let Some(owner) = owner.load() {
+                    owner.ivars().store.present_account(&owner);
+                }
+            },
+            mtm,
+        )));
+        account.setAccessibilityLabel(Some(&NSString::from_str("Account")), mtm);
+        controller
+            .navigationItem()
+            .setRightBarButtonItems(Some(&NSArray::from_retained_slice(&[
+                account,
+                UIBarButtonItem::fixedSpaceItem(mtm),
+                ring,
+            ])));
         // UIScrollView only weakly holds its delegate.
         unsafe { scroll.setDelegate(Some(ProtocolObject::from_ref(&*controller))) };
         controller
@@ -196,6 +260,13 @@ impl HomeController {
             .collect()
     }
 
+    fn goals_offset(&self) -> f64 {
+        let bar_bottom = self.navigationController().map_or(0.0, |navigation| {
+            navigation.navigationBar().frame().min().y + 52.0
+        });
+        self.ivars().goals_y.get() - bar_bottom - 6.0
+    }
+
     fn animate_goal_if_visible(&self, scroll: &UIScrollView) {
         let distance = self.ivars().goals_y.get() - scroll.contentOffset().y;
         let visible = (-170.0..143.0).contains(&distance);
@@ -213,7 +284,6 @@ impl HomeController {
         let state = self.ivars();
         let scroll = &state.scroll;
         let width = scroll.bounds().size.width;
-        let Some(root) = self.view() else { return };
         let Some(shelf) = state.shelf.borrow().clone() else {
             return;
         };
@@ -221,7 +291,6 @@ impl HomeController {
         if width < 2.0 * INSET {
             return;
         }
-        let top = root.safeAreaInsets().top;
         let offset = scroll.contentOffset();
         let old_rails = state.rails.take();
         let was_visible = state.goal_visible.replace(false);
@@ -245,85 +314,24 @@ impl HomeController {
         let bold = unsafe { UIFontWeightBold };
         let center = NSTextAlignment::Center;
 
-        let header = serif("Home", 34.0, bold, mtm);
-        place(scroll, &header, rect(INSET, top + 4.0, inner - 112.0, 48.0));
-        let jump = {
-            let scroll = Weak::from_retained(scroll);
-            let owner = Weak::from_retained(&self.retain());
-            action(
-                move || {
-                    if let (Some(scroll), Some(owner)) = (scroll.load(), owner.load()) {
-                        owner.ivars().goal_visible.set(false);
-                        let top = owner.view().map_or(0.0, |view| view.safeAreaInsets().top);
-                        scroll.setContentOffset_animated(
-                            CGPoint::new(0.0, owner.ivars().goals_y.get() - top - 6.0),
-                            !UIAccessibilityIsReduceMotionEnabled(),
-                        );
-                    }
-                },
-                mtm,
-            )
-        };
-        let badge = UIButton::buttonWithConfiguration_primaryAction(
-            &UIButtonConfiguration::glassButtonConfiguration(mtm),
-            Some(&jump),
-        );
+        state.badge.progress.setStrokeEnd(fraction);
+        state
+            .badge
+            .minutes
+            .setText(Some(&NSString::from_str(&(today / 60).to_string())));
+        state.badge.goal.setText(Some(&NSString::from_str(
+            &settings.daily_minutes.to_string(),
+        )));
         accessible(
-            &badge,
+            &state.badge.button,
             &format!(
                 "Reading Goals, {} of {} minutes",
                 today / 60,
                 settings.daily_minutes
             ),
         );
-        // 新录屏第 5 秒：目标圆环在左，账户按钮在最右，两个都是玻璃圆钮。
-        let account = {
-            let owner = Weak::from_retained(&self.retain());
-            action(
-                move || {
-                    if let Some(owner) = owner.load() {
-                        owner.ivars().store.present_account(&owner);
-                    }
-                },
-                mtm,
-            )
-        };
-        let configuration = UIButtonConfiguration::glassButtonConfiguration(mtm);
-        configuration.setImage(symbol("person.fill", 20.0).as_deref());
-        let account_button =
-            UIButton::buttonWithConfiguration_primaryAction(&configuration, Some(&account));
-        accessible(&account_button, "Account");
-        place(
-            scroll,
-            &account_button,
-            rect(width - INSET - 50.0, top + 3.0, 50.0, 50.0),
-        );
-        let badge_frame = rect(width - INSET - 110.0, top + 3.0, 50.0, 50.0);
-        place(scroll, &badge, badge_frame);
-        let ring = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
-            CGPoint::new(25.0, 24.0),
-            19.5,
-            PI * 0.80,
-            PI * 2.20,
-            true,
-        )
-        .CGPath();
-        add_arc(&badge, &ring, 3.0, &UIColor::systemFillColor(), 1.0);
-        add_arc(&badge, &ring, 3.0, &accent, fraction);
-        let minutes = label(&(today / 60).to_string(), 14.0, bold, &accent, mtm);
-        minutes.setTextAlignment(center);
-        place(&badge, &minutes, rect(0.0, 10.0, 50.0, 20.0));
-        let goal = label(
-            &settings.daily_minutes.to_string(),
-            9.0,
-            semibold,
-            &ink,
-            mtm,
-        );
-        goal.setTextAlignment(center);
-        place(&badge, &goal, rect(0.0, 27.0, 50.0, 13.0));
 
-        let mut y = top + 78.0;
+        let mut y = 24.0;
         for (index, (heading, books)) in
             [("Continue", &home.continuing), ("Previous", &home.previous)]
                 .into_iter()
@@ -431,7 +439,7 @@ impl HomeController {
         let caption = serif("Today’s Reading", 20.0, semibold, mtm);
         caption.setTextAlignment(center);
         place(&timer, &caption, rect(0.0, 69.0, timer_width, 28.0));
-        let display = format!("{}:{:02}", today / 60, today % 60);
+        let display = format!("{}:{:02}", today / 3600, today / 60 % 60);
         let digit_width: f64 = 38.0;
         let colon_width = 19.0;
         let display_width = (display.len() - 1) as f64 * digit_width + colon_width;
@@ -609,7 +617,7 @@ impl HomeController {
             unsafe { dismiss.setTintColor(Some(&secondary)) };
             accessible(&dismiss, "Dismiss Coaching");
             coaching.addSubview(&dismiss);
-            let title = if settings.coaching_hour.is_some() {
+            let title = if settings.coaching_time.is_some() {
                 "Coaching Settings"
             } else {
                 "Turn On in Settings"
@@ -719,12 +727,11 @@ impl HomeController {
         }
         state.goals_y.set(goals_y);
         self.layout_catalog();
-        let height = scroll.contentSize().height;
+        let insets = scroll.adjustedContentInset();
+        let max_offset = scroll.contentSize().height + insets.bottom - scroll.bounds().size.height;
         scroll.setContentOffset(CGPoint::new(
             0.0,
-            offset
-                .y
-                .clamp(0.0, (height - scroll.bounds().size.height).max(0.0)),
+            offset.y.clamp(-insets.top, max_offset.max(-insets.top)),
         ));
         state.clock.replace(Some(Clock {
             digits,
@@ -741,7 +748,6 @@ impl HomeController {
     fn layout_catalog(&self) {
         let state = self.ivars();
         let scroll = &state.scroll;
-        let Some(root) = self.view() else { return };
         let Some(catalog) = state.catalog.borrow().clone() else {
             return;
         };
@@ -754,10 +760,9 @@ impl HomeController {
                 UILayoutPriorityFittingSizeLevel,
             );
         catalog.setFrame(rect(0.0, y, viewport.width, fitting.height));
-        let safe = root.safeAreaInsets();
-        let bottom = safe.bottom.max(90.0) + 25.0;
-        let height = (y + fitting.height + bottom)
-            .max(state.goals_y.get() - safe.top - 6.0 + viewport.height);
+        let bottom = scroll.adjustedContentInset().bottom;
+        let height =
+            (y + fitting.height + 25.0).max(self.goals_offset() + viewport.height - bottom);
         scroll.setContentSize(CGSize::new(viewport.width, height));
     }
 }
@@ -1061,15 +1066,20 @@ define_class!(
     unsafe impl UIPickerViewDataSource for GoalPicker {
         #[unsafe(method(numberOfComponentsInPickerView:))]
         fn components(&self, _picker: &UIPickerView) -> isize {
-            1
+            if matches!(self.ivars(), GoalField::Coaching) {
+                2
+            } else {
+                1
+            }
         }
 
         #[unsafe(method(pickerView:numberOfRowsInComponent:))]
-        fn rows(&self, _picker: &UIPickerView, _component: isize) -> isize {
+        fn rows(&self, _picker: &UIPickerView, component: isize) -> isize {
             match self.ivars() {
                 GoalField::Daily => 1440,
                 GoalField::Yearly => 365,
-                GoalField::Coaching => 25,
+                GoalField::Coaching if component == 0 => 25,
+                GoalField::Coaching => 60,
             }
         }
     }
@@ -1080,7 +1090,7 @@ define_class!(
             &self,
             _picker: &UIPickerView,
             row: isize,
-            _component: isize,
+            component: isize,
         ) -> Option<Retained<NSString>> {
             let value = row + 1;
             let text = match self.ivars() {
@@ -1092,8 +1102,9 @@ define_class!(
                     "{value} {} per year",
                     if value == 1 { "book" } else { "books" }
                 ),
+                GoalField::Coaching if component == 1 => format!("{row:02}"),
                 GoalField::Coaching if row == 0 => "Off".to_string(),
-                GoalField::Coaching => format!("{:02}:00", row - 1),
+                GoalField::Coaching => format!("{:02}:", row - 1),
             };
             Some(NSString::from_str(&text))
         }
@@ -1117,14 +1128,22 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
     );
     picker.setDataSource(Some(ProtocolObject::from_ref(&*source)));
     picker.setDelegate(Some(ProtocolObject::from_ref(&*source)));
-    let selected = match field {
-        GoalField::Daily => settings.daily_minutes as isize - 1,
-        GoalField::Yearly => settings.yearly_books as isize - 1,
-        GoalField::Coaching => settings
-            .coaching_hour
-            .map_or(20, |hour| isize::from(hour) + 1),
-    };
-    picker.selectRow_inComponent_animated(selected, 0, false);
+    match field {
+        GoalField::Daily => {
+            picker.selectRow_inComponent_animated(settings.daily_minutes as isize - 1, 0, false)
+        }
+        GoalField::Yearly => {
+            picker.selectRow_inComponent_animated(settings.yearly_books as isize - 1, 0, false)
+        }
+        GoalField::Coaching => {
+            let (hour, minute) = settings.coaching_time.unwrap_or_else(|| {
+                let local = local_calendar(unix_now());
+                (local.tm_hour as u8, local.tm_min as u8)
+            });
+            picker.selectRow_inComponent_animated(isize::from(hour) + 1, 0, false);
+            picker.selectRow_inComponent_animated(isize::from(minute), 1, false);
+        }
+    }
     root.addSubview(&picker);
 
     let weak = Weak::from_retained(&sheet);
@@ -1142,10 +1161,13 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
             match field {
                 GoalField::Daily => settings.daily_minutes = (row + 1) as u16,
                 GoalField::Yearly => settings.yearly_books = (row + 1) as u16,
-                GoalField::Coaching => settings.coaching_hour = (row > 0).then(|| (row - 1) as u8),
+                GoalField::Coaching => {
+                    settings.coaching_time = (row > 0)
+                        .then(|| ((row - 1) as u8, picker.selectedRowInComponent(1) as u8));
+                }
             }
             let saved = move || {
-                if matches!(field, GoalField::Coaching) && settings.coaching_hour.is_some() {
+                if matches!(field, GoalField::Coaching) && settings.coaching_time.is_some() {
                     authorize_coaching(settings);
                 } else {
                     emit(ShellEvent::SetReadingGoals(settings));
@@ -1229,7 +1251,7 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let daily = NSString::from_str("reading-goal");
     let streak = NSString::from_str("reading-streak");
-    let Some(hour) = goals.settings.coaching_hour else {
+    let Some((hour, minute)) = goals.settings.coaching_time else {
         center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
             daily, streak,
         ]));
@@ -1256,7 +1278,8 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     };
     let daily_time = NSDateComponents::new();
     daily_time.setHour(hour.into());
-    daily_time.setMinute(0);
+    daily_time.setMinute(minute.into());
+    daily_time.setSecond(0);
     schedule(
         &daily,
         "Make time for your daily reading goal.",
@@ -1267,26 +1290,26 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     let now = unix_now();
     let target = i64::from(goals.settings.daily_minutes) * 60;
     let mut date = local_calendar(now);
-    let reminder_hour = if hour == 0 { 1 } else { hour - 1 };
     let completed_today = goals.week_seconds[goals.weekday] >= target;
-    if goals.streak == 0 || (!completed_today && date.tm_hour >= i32::from(reminder_hour)) {
+    date.tm_mday += i32::from(completed_today);
+    date.tm_hour = i32::from((hour + 23) % 24);
+    date.tm_min = i32::from(minute);
+    date.tm_sec = 0;
+    date.tm_isdst = -1;
+    let reminder = unsafe { libc::mktime(&mut date) };
+    if goals.streak == 0 || reminder <= now {
         center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
             streak,
         ]));
         return;
     }
-    date.tm_mday += i32::from(completed_today);
-    date.tm_hour = i32::from(reminder_hour);
-    date.tm_min = 0;
-    date.tm_sec = 0;
-    date.tm_isdst = -1;
-    unsafe { libc::mktime(&mut date) };
     let date_time = NSDateComponents::new();
     date_time.setYear(date.tm_year as isize + 1900);
     date_time.setMonth(date.tm_mon as isize + 1);
     date_time.setDay(date.tm_mday as isize);
     date_time.setHour(date.tm_hour as isize);
-    date_time.setMinute(0);
+    date_time.setMinute(date.tm_min as isize);
+    date_time.setSecond(0);
     schedule(
         &streak,
         &format!("Keep your {}-day reading streak going.", goals.streak),

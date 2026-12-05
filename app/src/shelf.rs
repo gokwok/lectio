@@ -26,12 +26,15 @@ use objc2_ui_kit::{
     UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UIImage, UIImageView, UILongPressGestureRecognizer, UIMenu,
     UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions,
-    UIScrollViewDelegate, UIView, UIViewAutoresizing, UIViewContentMode, UIViewController,
+    UIScrollView, UIScrollViewDelegate, UIView, UIViewAutoresizing, UIViewContentMode,
+    UIViewController,
 };
 
 use crate::native::{action, label, symbol};
 use crate::shell::{Shelf, ShellEvent};
-use crate::tabs::{emit, open_book_from_cover, pick_books, show_collections, top_controller};
+use crate::tabs::{
+    collapse_inline_title, emit, open_book_from_cover, pick_books, show_collections, top_controller,
+};
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
 // 右列 x 232–408，封面框高是宽的 1.5 倍，封面保持原比例、底对齐；封面下面一行（中心约在封面底下 20pt）
@@ -188,6 +191,7 @@ impl LibraryList {
         );
         *source.ivars().grid.borrow_mut() = Weak::from_retained(&grid);
         grid.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+        grid.setAlwaysBounceVertical(true);
         // SAFETY: 数据源和代理由 LibraryList 持有，活得比列表长。
         unsafe {
             grid.setDataSource(Some(ProtocolObject::from_ref(&*source)));
@@ -265,6 +269,25 @@ impl LibraryList {
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
     /// 多选态下已经不在这一页的书从选中里去掉。
     pub fn show(&self, shelf: Rc<Shelf>) {
+        let mut current = self.source.ivars().shelf.borrow_mut();
+        let previous = current.replace(shelf.clone());
+        drop(current);
+        let books_unchanged = previous.as_ref().is_some_and(|previous| {
+            previous.view == shelf.view
+                && previous.sort == shelf.sort
+                && previous.books == shelf.books
+                && previous.collections == shelf.collections
+                && previous.want_to_read == shelf.want_to_read
+                && (self.source.ivars().collection.is_none()
+                    || previous.collection == shelf.collection)
+        });
+        if books_unchanged
+            && previous.as_ref().is_some_and(|previous| {
+                previous.remove_downloads_when_finished == shelf.remove_downloads_when_finished
+            })
+        {
+            return;
+        }
         let mtm = self.controller.mtm();
         let weak = Weak::from_retained(&self.source);
         let select = move || {
@@ -277,8 +300,12 @@ impl LibraryList {
             .chrome
             .more
             .setMenu(Some(&library_menu(&shelf, select, mtm)));
-        self.lay_out(shelf.view);
-        *self.source.ivars().shelf.borrow_mut() = Some(shelf);
+        if books_unchanged {
+            return;
+        }
+        if previous.is_none_or(|previous| previous.view != shelf.view) {
+            self.lay_out(shelf.view);
+        }
         let ids = self
             .source
             .with_books(|books| books.iter().map(|book| book.id.clone()).collect::<Vec<_>>());
@@ -389,7 +416,14 @@ define_class!(
         }
     }
 
-    unsafe impl UIScrollViewDelegate for BookSource {}
+    unsafe impl UIScrollViewDelegate for BookSource {
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn did_scroll(&self, scroll: &UIScrollView) {
+            if self.ivars().collection.is_none() {
+                collapse_inline_title(&self.ivars().chrome.controller, scroll);
+            }
+        }
+    }
 
     unsafe impl UIGestureRecognizerDelegate for BookSource {
         #[unsafe(method(gestureRecognizerShouldBegin:))]
@@ -751,8 +785,8 @@ fn library_menu(
             Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
             Retained::into_super(inline_menu("", &views, mtm)),
             Retained::into_super(inline_menu("Sort by…", &sorts, mtm)),
-            Retained::into_super(downloads),
-            Retained::into_super(import),
+            Retained::into_super(inline_menu("", &[Retained::into_super(downloads)], mtm)),
+            Retained::into_super(inline_menu("", &[Retained::into_super(import)], mtm)),
         ],
         mtm,
     )

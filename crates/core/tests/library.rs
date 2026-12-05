@@ -410,6 +410,8 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
          DROP INDEX books_store_edition;
          ALTER TABLE books DROP COLUMN store_id;
          ALTER TABLE books DROP COLUMN store_hash;
+         ALTER TABLE reading_goals DROP COLUMN coaching_minute;
+         UPDATE reading_goals SET coaching_hour = 19;
          PRAGMA user_version = 4;",
     )
     .unwrap();
@@ -496,7 +498,13 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
+    let reminder = db.query_row(
+        "SELECT coaching_hour, coaching_minute FROM reading_goals WHERE id = 0",
+        [],
+        |row| Ok((row.get::<_, u8>(0)?, row.get::<_, u8>(1)?)),
+    );
+    assert_eq!(reminder.unwrap(), (19, 0));
     drop(db);
     drop(library);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -588,6 +596,7 @@ fn continue_reading_and_finish_a_book_this_year() {
     );
     let mut settings = goals.settings;
     settings.daily_minutes = 10;
+    settings.coaching_time = Some((19, 37));
     library.save_reading_goals(settings).unwrap();
     drop(library);
     let library = Library::open(&path).unwrap();
