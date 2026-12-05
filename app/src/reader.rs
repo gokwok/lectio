@@ -359,7 +359,7 @@ impl Reader {
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
         let bookmarks = library.bookmarks(&book_id)?;
         let highlights = highlights::load_annotations(&library, &book_id, &mut epub, &[])?;
-        let settings = library.reader_settings(Self::default_settings())?;
+        let settings = library.book_settings(&book_id, Self::default_settings())?;
         let theme = THEMES
             .iter()
             .position(|theme| theme.name == settings.theme)
@@ -893,7 +893,7 @@ impl Reader {
         }
     }
 
-    /// 主题、字号、翻页方式、外观和 Line Guide 一改就存，下次打开任何一本书都照这样。
+    /// 主题、字号、翻页方式、外观和 Line Guide 一改就存进这本书；没打开过的书也照这样开。
     fn save_settings(&self) {
         let settings = ReaderSettings {
             theme: self.theme().name.to_string(),
@@ -903,7 +903,7 @@ impl Reader {
             line_guide: self.guide.is_some(),
             dimming: self.dimming,
         };
-        if let Err(error) = self.library.save_reader_settings(&settings) {
+        if let Err(error) = self.library.save_book_settings(&self.book_id, &settings) {
             eprintln!("lectio: 阅读设置没有存上：{error:#}");
         }
     }

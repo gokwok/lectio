@@ -348,7 +348,7 @@ impl Dimming {
     }
 }
 
-/// 阅读设置，所有书共用，和 Apple 图书一样换一本书不换主题。主题存名字、字号存点数：
+/// 阅读设置，每本书一份；没打开过的书用上次改过的那份。主题存名字、字号存点数：
 /// 主题表或字号档位以后变了，存着的值照样指得到。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReaderSettings {
@@ -627,7 +627,16 @@ impl Library {
                  margins REAL NOT NULL,
                  columns TEXT NOT NULL,
                  justify INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS book_settings (
+                 book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+                 theme TEXT NOT NULL,
+                 font_size REAL NOT NULL,
+                 page_turn TEXT NOT NULL,
+                 appearance TEXT NOT NULL,
+                 line_guide INTEGER NOT NULL CHECK (line_guide IN (0, 1)),
+                 dimming TEXT NOT NULL
+             ) WITHOUT ROWID;",
         )?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS highlights (
@@ -1462,6 +1471,68 @@ impl Library {
             line_guide,
             dimming,
         })
+    }
+
+    /// 这本书的阅读设置；还没存过时是上次改过的那份（`reader_settings`）。
+    pub fn book_settings(&self, book_id: &str, defaults: ReaderSettings) -> Result<ReaderSettings> {
+        let stored = self
+            .db
+            .query_row(
+                "SELECT theme, font_size, page_turn, appearance, line_guide, dimming
+                 FROM book_settings WHERE book_id = ?1",
+                params![book_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, f32>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((theme, font_size, page_turn, appearance, line_guide, dimming)) = stored else {
+            return self.reader_settings(defaults);
+        };
+        Ok(ReaderSettings {
+            theme,
+            font_size,
+            page_turn: PageTurn::from_stored(&page_turn).unwrap_or(defaults.page_turn),
+            appearance: Appearance::from_stored(&appearance).unwrap_or(defaults.appearance),
+            line_guide,
+            dimming: Dimming::from_stored(&dimming).unwrap_or(defaults.dimming),
+        })
+    }
+
+    /// 存这本书的设置，同时记成上次的设置，下一本没打开过的书照这样开。
+    pub fn save_book_settings(&self, book_id: &str, settings: &ReaderSettings) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO book_settings
+                 (book_id, theme, font_size, page_turn, appearance, line_guide, dimming)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (book_id) DO UPDATE SET
+                 theme = excluded.theme,
+                 font_size = excluded.font_size,
+                 page_turn = excluded.page_turn,
+                 appearance = excluded.appearance,
+                 line_guide = excluded.line_guide,
+                 dimming = excluded.dimming",
+            params![
+                book_id,
+                settings.theme,
+                settings.font_size,
+                settings.page_turn.stored(),
+                settings.appearance.stored(),
+                settings.line_guide,
+                settings.dimming.stored()
+            ],
+        )?;
+        self.save_reader_settings(settings)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn save_reader_settings(&self, settings: &ReaderSettings) -> Result<()> {

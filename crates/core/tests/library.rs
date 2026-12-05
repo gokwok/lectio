@@ -639,3 +639,58 @@ fn rename_and_replace_the_avatar_then_reopen() {
     assert_eq!(library.profile().unwrap(), Profile::default());
     assert!(!second.exists());
 }
+
+#[test]
+fn each_book_keeps_its_own_reader_settings() {
+    let dir = temp_dir("book-settings");
+    let path = dir.join("library.sqlite");
+    let defaults = ReaderSettings {
+        theme: "Original".to_string(),
+        font_size: 20.0,
+        page_turn: PageTurn::Curl,
+        appearance: Appearance::Light,
+        line_guide: false,
+        dimming: Dimming::High,
+    };
+    let library = Library::open(&path).unwrap();
+    let first = library
+        .import(&fixture("notes-on-rain.epub"), 1_796_000_000)
+        .unwrap();
+    let second = library
+        .import(&fixture("small-hours.epub"), 1_796_000_001)
+        .unwrap();
+    assert_eq!(
+        library.book_settings(&first, defaults.clone()).unwrap(),
+        defaults
+    );
+
+    // 第二本先读过、存下了自己那份，然后第一本改字号和主题。
+    library.save_book_settings(&second, &defaults).unwrap();
+    let changed = ReaderSettings {
+        theme: "Quiet".to_string(),
+        font_size: 24.0,
+        ..defaults.clone()
+    };
+    library.save_book_settings(&first, &changed).unwrap();
+    assert_eq!(
+        library.book_settings(&second, defaults.clone()).unwrap(),
+        defaults
+    );
+
+    drop(library);
+    let library = Library::open(&path).unwrap();
+    assert_eq!(
+        library.book_settings(&first, defaults.clone()).unwrap(),
+        changed
+    );
+    assert_eq!(
+        library.book_settings(&second, defaults.clone()).unwrap(),
+        defaults
+    );
+    let third = library
+        .import(&fixture("lantern-keeper.epub"), 1_796_000_002)
+        .unwrap();
+    assert_eq!(library.book_settings(&third, defaults).unwrap(), changed);
+    drop(library);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
