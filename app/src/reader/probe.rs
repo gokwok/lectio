@@ -29,9 +29,10 @@ thread_local! {
     static CURL_WAITS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 一种操作：依次做每一步，做完等它后面的时长；最后一步之后再等 `settle` 让动画落定。
+/// 一种操作：先做 `setup`（不计入），再依次做每一步，做完等它后面的时长；最后一步之后再等 `settle` 让动画落定。
 struct Scenario {
     name: &'static str,
+    setup: Vec<(Act, Duration)>,
     steps: Vec<(Act, Duration)>,
     settle: Duration,
 }
@@ -92,13 +93,30 @@ impl Reader {
             );
             let _ = log.write_all(fonts.as_bytes());
 
-            for scenario in scenarios() {
+            // LECTIO_PROBE=1 走全部操作；写成操作名的一部分（如 `chrome`）就只走名字含它的几种，剖析时用。
+            let only = std::env::var("LECTIO_PROBE").unwrap_or_default();
+            for scenario in scenarios()
+                .into_iter()
+                .filter(|scenario| only == "1" || scenario.name.contains(only.as_str()))
+            {
                 if laid_out(&this, cx, true).await.is_none() {
                     return;
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
+                for (act, wait) in scenario.setup {
+                    if this
+                        .update(cx, |reader, cx| {
+                            act(reader, cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cx.background_executor().timer(wait).await;
+                }
                 let before = this.update(cx, |reader, _| reader.probe_state()).ok();
                 ios::start_frame_log();
                 let mut slowest_act = Duration::ZERO;
@@ -349,8 +367,9 @@ fn scenarios() -> Vec<Scenario> {
         // 往后点 20 下（跨进下一章），再往回 4 下：往回的几页刚画过。
         Scenario {
             name: "slide tap",
-            steps: once(set_turn(PageTurn::Slide, 2))
-                .chain(turns(true, 20, 600))
+            setup: vec![set_turn(PageTurn::Slide, 2)],
+            steps: turns(true, 20, 600)
+                .into_iter()
                 .chain(turns(false, 4, 600))
                 .collect(),
             settle: ms(600),
@@ -358,36 +377,33 @@ fn scenarios() -> Vec<Scenario> {
         // 点得比翻页落定还快。
         Scenario {
             name: "slide rapid taps",
-            steps: once(set_turn(PageTurn::Slide, 5))
-                .chain(turns(true, 12, 120))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Slide, 5)],
+            steps: turns(true, 12, 120),
             settle: ms(600),
         },
         Scenario {
             name: "slide drag",
-            steps: once(set_turn(PageTurn::Slide, 8))
-                .chain(drags(10))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Slide, 8)],
+            steps: drags(10),
             settle: ms(600),
         },
         Scenario {
             name: "fast fade tap",
-            steps: once(set_turn(PageTurn::FastFade, 11))
-                .chain(turns(true, 12, 400))
-                .collect(),
+            setup: vec![set_turn(PageTurn::FastFade, 11)],
+            steps: turns(true, 12, 400),
             settle: ms(400),
         },
         Scenario {
             name: "curl tap",
-            steps: once(set_turn(PageTurn::Curl, 14))
-                .chain(curl_taps(8))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Curl, 14)],
+            steps: curl_taps(8),
             settle: ms(800),
         },
         Scenario {
             name: "chrome toggle",
-            steps: once(set_turn(PageTurn::Slide, 17))
-                .chain((0..6).map(|index| {
+            setup: vec![set_turn(PageTurn::Slide, 17)],
+            steps: (0..6)
+                .map(|index| {
                     act(
                         move |reader, _| {
                             reader.set_overlay(if index % 2 == 0 {
@@ -398,53 +414,54 @@ fn scenarios() -> Vec<Scenario> {
                         },
                         ms(500),
                     )
-                }))
+                })
                 .collect(),
             settle: ms(300),
         },
         Scenario {
             name: "line guide",
-            steps: once(set_turn(PageTurn::Slide, 19))
-                .chain(once(act(
-                    |reader, cx| reader.on_native(crate::native::Event::LineGuideOn, cx),
-                    ms(400),
-                )))
-                .chain((0..24).map(|_| act(|reader, _| reader.move_guide(true), ms(150))))
-                .chain(once(act(
-                    |reader, cx| reader.on_native(crate::native::Event::LineGuideOff, cx),
-                    ms(400),
-                )))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Slide, 19)],
+            steps: once(act(
+                |reader, cx| reader.on_native(crate::native::Event::LineGuideOn, cx),
+                ms(400),
+            ))
+            .chain((0..24).map(|_| act(|reader, _| reader.move_guide(true), ms(150))))
+            .chain(once(act(
+                |reader, cx| reader.on_native(crate::native::Event::LineGuideOff, cx),
+                ms(400),
+            )))
+            .collect(),
             settle: ms(3500),
         },
         Scenario {
             name: "select text",
-            steps: once(set_turn(PageTurn::Slide, 22))
-                .chain(once(act(
-                    |reader, _| reader.long_press(Press::Began, point(px(120.0), px(300.0))),
-                    ms(16),
-                )))
-                .chain((1..=50).map(|step| {
-                    let y = 300.0 + step as f32 * 6.0;
-                    let x = 120.0 + step as f32 * 3.0;
-                    act(
-                        move |reader, _| reader.long_press(Press::Moved, point(px(x), px(y))),
-                        ms(8),
-                    )
-                }))
-                .chain(once(act(
-                    |reader, _| reader.long_press(Press::Ended, point(px(270.0), px(600.0))),
-                    ms(600),
-                )))
-                .chain(once(act(|reader, _| reader.clear_selection(), ms(300))))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Slide, 22)],
+            steps: once(act(
+                |reader, _| reader.long_press(Press::Began, point(px(120.0), px(300.0))),
+                ms(16),
+            ))
+            .chain((1..=50).map(|step| {
+                let y = 300.0 + step as f32 * 6.0;
+                let x = 120.0 + step as f32 * 3.0;
+                act(
+                    move |reader, _| reader.long_press(Press::Moved, point(px(x), px(y))),
+                    ms(8),
+                )
+            }))
+            .chain(once(act(
+                |reader, _| reader.long_press(Press::Ended, point(px(270.0), px(600.0))),
+                ms(600),
+            )))
+            .chain(once(act(|reader, _| reader.clear_selection(), ms(300))))
+            .collect(),
             settle: ms(300),
         },
         // 换主题：旧字淡出、空白、新字淡入，再换回来。
         Scenario {
             name: "theme switch",
-            steps: once(set_turn(PageTurn::Slide, 24))
-                .chain((0..2).map(|_| {
+            setup: vec![set_turn(PageTurn::Slide, 24)],
+            steps: (0..2)
+                .map(|_| {
                     act(
                         |reader, _| {
                             let other = if reader.theme == 0 { 1 } else { 0 };
@@ -452,36 +469,37 @@ fn scenarios() -> Vec<Scenario> {
                         },
                         ms(1500),
                     )
-                }))
+                })
                 .collect(),
             settle: ms(300),
         },
         // 换字号重排，读者所在一章先排好后马上往后连点，下一章落地时正赶上翻页。
         Scenario {
             name: "font size + turns",
-            steps: once(set_turn(PageTurn::Slide, 26))
-                .chain(once(act(
-                    |reader, _| {
-                        reader.font_step += 1;
-                        if let Some(pages) = reader.pages(reader.at.spine) {
-                            let last = pages.len().saturating_sub(2);
-                            reader.relocate(Locator {
-                                spine_index: reader.at.spine,
-                                char_offset: pages[last].start,
-                            });
-                        }
-                    },
-                    ms(120),
-                )))
-                .chain(turns(true, 8, 150))
-                .chain(once(act(|reader, _| reader.font_step -= 1, ms(100))))
-                .chain(turns(true, 4, 150))
-                .collect(),
+            setup: vec![set_turn(PageTurn::Slide, 26)],
+            steps: once(act(
+                |reader, _| {
+                    reader.font_step += 1;
+                    if let Some(pages) = reader.pages(reader.at.spine) {
+                        let last = pages.len().saturating_sub(2);
+                        reader.relocate(Locator {
+                            spine_index: reader.at.spine,
+                            char_offset: pages[last].start,
+                        });
+                    }
+                },
+                ms(120),
+            ))
+            .chain(turns(true, 8, 150))
+            .chain(once(act(|reader, _| reader.font_step -= 1, ms(100))))
+            .chain(turns(true, 4, 150))
+            .collect(),
             settle: ms(600),
         },
         // 换成 Scroll 要全书重排：这一下只记切换本身，重排完才开始下面的 Scroll 操作。
         Scenario {
             name: "switch to scroll",
+            setup: Vec::new(),
             steps: vec![act(
                 |reader, _| {
                     reader.page_turn = PageTurn::Scroll;
@@ -512,11 +530,13 @@ fn scroll_scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
             name: "scroll fling",
+            setup: Vec::new(),
             steps: vec![fling(4000.0), fling(-4000.0), fling(2500.0)],
             settle: ms(500),
         },
         Scenario {
             name: "scroll drag",
+            setup: Vec::new(),
             steps: (0..8)
                 .flat_map(|_| {
                     let mut steps = drag((220.0, 750.0), (225.0, 250.0), ms(300));
@@ -528,6 +548,7 @@ fn scroll_scenarios() -> Vec<Scenario> {
         },
         Scenario {
             name: "scroll guide",
+            setup: Vec::new(),
             steps: std::iter::once(act(
                 |reader, cx| reader.on_native(crate::native::Event::LineGuideOn, cx),
                 ms(400),
