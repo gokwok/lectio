@@ -369,6 +369,7 @@ impl Shell {
                 #[cfg(target_os = "ios")]
                 {
                     crate::native::listen(cx);
+                    Reader::warm_selection(cx);
                     if let Some(log) = probe_log {
                         Reader::start_probe(log, cx);
                     }
@@ -654,6 +655,11 @@ impl Render for Shell {
                 .open_book
                 .as_deref()
                 .filter(|_| self.reader.is_some()),
+            self.reader
+                .as_ref()
+                .map_or(crate::tabs::CoverLanding::Elsewhere, |(reader, _)| {
+                    reader.read(_cx).cover_landing()
+                }),
             &self.shelf,
         );
         #[cfg(target_os = "ios")]

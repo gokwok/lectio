@@ -203,6 +203,29 @@ pub fn move_loupe(x: f32, y: f32, caret: Rect) {
     });
 }
 
+/// 第一次长按时 UIKit 要现建放大镜（模拟器上约 9ms），抬手时还要载入编辑菜单的图标（3–6ms）。
+/// 开书后空闲时先各做一次：放大镜在同一轮 runloop 里开了又关，菜单只建不弹，都不会上屏。
+pub fn warm_up() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // 正长按着时放大镜已经建好了，不再打扰它。
+    let Some(overlay) = overlay().filter(|_| LOUPE.with(|loupe| loupe.borrow().is_none())) else {
+        return;
+    };
+    let session = UITextLoupeSession::beginLoupeSessionAtPoint_fromSelectionWidgetView_inView(
+        CGPoint::new(0.0, 0.0),
+        None,
+        &overlay,
+    );
+    if let Some(session) = session {
+        session.invalidate();
+    }
+    if let Some(selection) = Selection::new(0, 0..1) {
+        selection_menu(selection, true, mtm);
+    }
+}
+
 pub fn end_loupe() {
     LOUPE.with(|loupe| {
         if let Some(session) = loupe.borrow_mut().take() {

@@ -606,6 +606,33 @@ impl Reader {
         if dark { &DARK_THEMES } else { &THEMES }
     }
 
+    /// 开书的封面过渡落在哪里：停在书的第一页、那页只有一张图时，就是那张图在窗口里的位置（翻页模式下页面画在原点）。
+    #[cfg(target_os = "ios")]
+    pub fn cover_landing(&self) -> crate::tabs::CoverLanding {
+        use crate::tabs::CoverLanding;
+        let laid_out = self.layout_key.is_some() && self.shown_generation == self.generation;
+        let Some(page) = self.page(self.at).filter(|_| laid_out) else {
+            return CoverLanding::Pending;
+        };
+        let first_page = self.at.spine == 0 && self.at.page == 0;
+        let text = page.lines.iter().any(|line| line.start < line.end);
+        match page.images.as_slice() {
+            [image] if first_page && !text && !self.scrolling => {
+                CoverLanding::Page(objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(
+                        f64::from(image.rect.x),
+                        f64::from(image.rect.y),
+                    ),
+                    objc2_core_foundation::CGSize::new(
+                        f64::from(image.rect.width),
+                        f64::from(image.rect.height),
+                    ),
+                ))
+            }
+            _ => CoverLanding::Elsewhere,
+        }
+    }
+
     fn pages(&self, spine: usize) -> Option<&Arc<Vec<Page>>> {
         self.chapters.get(spine)?.as_ref()
     }
@@ -2623,7 +2650,7 @@ impl Render for Reader {
             }
             let bookmark = shown.max(on_page);
             let update_appearance = || {
-                crate::ios::set_status_bar(
+                let status_bar_changed = crate::ios::set_status_bar(
                     self.overlay == Overlay::None,
                     if theme.dark {
                         gpui_ios::StatusBarContentStyle::Light
@@ -2631,7 +2658,11 @@ impl Render for Reader {
                         gpui_ios::StatusBarContentStyle::Dark
                     },
                 );
-                crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+                crate::native::chrome(
+                    window,
+                    self.native_chrome(chrome, bookmark, width, height),
+                    status_bar_changed,
+                );
                 match self.overlay {
                     Overlay::Contents => crate::native::update_contents(&self.native_contents()),
                     Overlay::Settings => {

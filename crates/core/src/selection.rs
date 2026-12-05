@@ -108,6 +108,11 @@ pub fn word_at(blocks: &[Block], at: Locator) -> Option<Selection> {
     Selection::new(at.spine_index, offset + range.start..offset + range.end)
 }
 
+/// 第一次分词要载入中文词典（模拟器上 3–10ms）。开书后在后台线程先分一次，第一次长按就不用等。
+pub fn warm_word_breaks() {
+    word_range("分词", 0);
+}
+
 fn word_range(text: &str, target: usize) -> Option<Range<usize>> {
     let chars: Vec<char> = text.chars().collect();
     chars.get(target)?;

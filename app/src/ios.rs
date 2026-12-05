@@ -111,8 +111,8 @@ pub fn install() {
     }
 }
 
-/// 每帧都可以调用，只有隐藏状态或深浅变了才通知 UIKit。
-pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) {
+/// 每帧都可以调用，只有隐藏状态或深浅变了才通知 UIKit，这时返回 true。
+pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) -> bool {
     let light = style == StatusBarContentStyle::Light;
     let hidden_changed = STATUS_BAR_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden;
     let light_changed = STATUS_BAR_LIGHT.swap(light, Ordering::Relaxed) != light;
@@ -120,6 +120,7 @@ pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) {
         // 它会让每个窗口的控制器调用 setNeedsStatusBarAppearanceUpdate，顺带重新读取 prefersStatusBarHidden。
         gpui_ios::ios::set_status_bar_style(style);
     }
+    hidden_changed || light_changed
 }
 
 /// 每帧都可以调用，只有变了才让 UIKit 重新读取 prefersHomeIndicatorAutoHidden。

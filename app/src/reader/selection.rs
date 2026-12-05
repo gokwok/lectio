@@ -45,6 +45,19 @@ struct Grab {
 }
 
 impl Reader {
+    /// 第一次长按时冷启动的分词词典、放大镜和编辑菜单图标，开书后先做掉。
+    pub(crate) fn warm_selection(cx: &mut gpui::Context<Self>) {
+        cx.background_executor()
+            .spawn(async { lectio_core::selection::warm_word_breaks() })
+            .detach();
+        cx.spawn(async move |_, cx| {
+            // 等开书的封面过渡和第一章排版过去，不跟它们抢主线程。
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            native::selection::warm_up();
+        })
+        .detach();
+    }
+
     /// 手指所在页上离 `y` 最近的一行。Scroll 时在可见的各页都找。
     fn line_near(&self, x: f32, y: f32, spine: Option<usize>) -> Option<(usize, &PageLine, f32)> {
         let distance = |(_, line, _, dy): &(usize, &PageLine, f32, f32)| {
