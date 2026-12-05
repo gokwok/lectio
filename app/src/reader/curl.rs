@@ -71,6 +71,10 @@ impl Reader {
         self.curl.queue.push_back(forward);
     }
 
+    pub(super) fn clear_queued_curls(&mut self) {
+        self.curl.queue.clear();
+    }
+
     /// 每帧调用：卷页落定后撤下浮层；备好当前页和前后两页的整页图交给翻页控制器；排着的点按翻页挨个开始。
     pub(super) fn drive_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frames) = self.curl.hide_in {

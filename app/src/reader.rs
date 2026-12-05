@@ -185,6 +185,8 @@ struct Scroll {
     /// 每秒多少点，正数朝书的后面走。
     velocity: f32,
     last_frame: Instant,
+    /// 跳转后停在目标行，等正文再次滚动才恢复章末页码估算和回弹。
+    positioned: bool,
 }
 
 struct ChapterLayout {
@@ -236,6 +238,7 @@ pub struct Reader {
     overlay: Overlay,
     overlay_from: Overlay,
     overlay_changed: Instant,
+    scrub_page: Option<usize>,
     theme: usize,
     /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
     restyle: Option<(Instant, usize)>,
@@ -383,12 +386,14 @@ impl Reader {
                 y: 0.0,
                 velocity: 0.0,
                 last_frame: now,
+                positioned: false,
             },
             page_width: 440.0,
             page_height: 956.0,
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
+            scrub_page: None,
             theme,
             restyle: None,
             font_step,
@@ -589,6 +594,9 @@ impl Reader {
     /// 读到了哪里，界面栏、目录和页脚的页码照它：翻页时是当前页的开头；Scroll 时是版心顶上那一行，
     /// 版心里已经露出这一章的最后一行时算读到了章末，“还剩几页”归零，读到书末时页码等于总页数。
     fn reading_at(&self) -> Locator {
+        if !self.scrolling || self.scroll.positioned {
+            return self.anchor;
+        }
         let spine = self.anchor.spine_index;
         let last = self.pages(spine).and_then(|pages| {
             pages
@@ -597,7 +605,7 @@ impl Reader {
                 .iter()
                 .rfind(|line| line.start < line.end)
         });
-        let Some(last) = last.filter(|_| self.scrolling) else {
+        let Some(last) = last else {
             return self.anchor;
         };
         let shown = self
@@ -647,11 +655,15 @@ impl Reader {
     fn jump_to(&mut self, locator: Locator) {
         // 跳走了，跳之前记着的点按不再翻。
         self.waiting.clear();
+        #[cfg(target_os = "ios")]
+        self.clear_queued_curls();
+        self.mark = None;
         self.anchor = locator;
         self.place();
         self.turn.offset = 0.0;
         self.turn.velocity = 0.0;
         self.turn.settling = false;
+        self.turn.faded_from = None;
         self.save_progress();
     }
 
@@ -665,6 +677,7 @@ impl Reader {
         self.at = Position { spine, page };
         self.scroll.y = y;
         self.scroll.velocity = 0.0;
+        self.scroll.positioned = true;
     }
 
     /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
@@ -714,6 +727,7 @@ impl Reader {
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
         self.generation += 1;
         self.waiting.clear();
+        self.scrub_page = None;
         let generation = self.generation;
         let spine_count = self.chapters.len();
         let first = self.anchor.spine_index;
@@ -876,6 +890,7 @@ impl Reader {
         self.overlay_from = self.overlay;
         self.overlay = overlay;
         self.overlay_changed = Instant::now();
+        self.scrub_page = None;
         // 菜单收起的空隙里按下、面板出来后才抬起的触摸不再算点按，否则它会把 overlay 改回 None，
         // 面板开着却不再刷新（模拟器上点完 Search Book 立刻点搜索框时遇到过）。
         if overlay.is_sheet() {
@@ -1054,6 +1069,7 @@ impl Reader {
         let shift =
             (bottom - (self.page_height - CONTENT_BOTTOM)).max(0.0) + (top - CONTENT_TOP).min(0.0);
         if self.scrolling && shift != 0.0 {
+            self.scroll.positioned = false;
             self.scroll.y += shift;
             self.scroll.velocity = 0.0;
             self.wrap_scroll();
@@ -1195,7 +1211,12 @@ impl Reader {
 
     /// 手指拖着正文走 `delta` 点（正数朝书的后面）。越过书的两头时照 UIScrollView 越拉越紧。
     fn drag_scroll(&mut self, delta: f32) {
-        let over = self.overscroll().abs();
+        let over = if self.scroll.positioned {
+            0.0
+        } else {
+            self.overscroll().abs()
+        };
+        self.scroll.positioned = false;
         let height = self.page_height;
         let tension = if over > 0.0 {
             0.55 * ((height - over).max(0.0) / height).powi(2)
@@ -1216,6 +1237,9 @@ impl Reader {
         self.scroll.last_frame = now;
         if self.turn.drag.is_some() {
             return true;
+        }
+        if self.scroll.positioned || self.scrub_page.is_some() {
+            return false;
         }
         let over = self.overscroll();
         if over != 0.0 {
@@ -1280,6 +1304,10 @@ impl Reader {
     fn touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) {
         let now = Instant::now();
         let x = f32::from(event.position.x);
+        if self.scrub_touch(event) {
+            cx.notify();
+            return;
+        }
         match event.phase {
             TouchPhase::Started => {
                 // 目录、设置和搜索面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
@@ -1502,7 +1530,6 @@ impl Reader {
         }
         // 书内链接（目录页的章名、注释号）点了就跳过去，各种翻页方式都一样（Apple 图书也是）。
         if let Some(locator) = self.link_at(x, y) {
-            self.mark = None;
             self.jump_to(locator);
             return;
         }
