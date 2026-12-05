@@ -20,10 +20,10 @@ use objc2_ui_kit::{
     UIAlertControllerStyle, UIButton, UIButtonConfiguration, UIColor, UIControlEvents,
     UICornerConfiguration, UIFont, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
     UIGlassEffect, UIGlassEffectStyle, UIImageView, UIKeyboardType, UILabel,
-    UILayoutConstraintAxis, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIModalPresentationStyle, UIReturnKeyType, UIScrollView, UIStackView, UIStackViewAlignment,
-    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField, UIView,
-    UIViewAutoresizing, UIViewContentMode, UIViewController, UIVisualEffectView,
+    UILayoutConstraintAxis, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
+    UIMenuOptions, UIModalPresentationStyle, UIReturnKeyType, UIScrollView, UIStackView,
+    UIStackViewAlignment, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
+    UIView, UIViewAutoresizing, UIViewContentMode, UIViewController, UIVisualEffectView,
 };
 
 use crate::localization::tr;
@@ -40,12 +40,26 @@ const VOICE_SERVICE: &str = "com.gokwok.lectio.dubbing.voice";
 const VOICE_ACCOUNT: &str = "elevenlabs";
 
 /// (模型 id, 名称, 版本, 一句话, 标签)。说法照 ElevenLabs 应用里的模型卡片。
-const VOICE_MODELS: [(&str, &str, &str, &str, &str); 3] = [
+const VOICE_MODELS: [(&str, &str, &str, &str, &str); 5] = [
     (
         DEFAULT_VOICE_MODEL,
+        "Eleven v4",
+        "v4",
+        "Fastest and most emotive. Performs the audio tags in a script.",
+        "Recommended",
+    ),
+    (
+        "eleven_v4_turbo",
+        "Eleven v4 Turbo",
+        "v4",
+        "Lower-latency v4. Also performs audio tags.",
+        "Fast",
+    ),
+    (
+        "eleven_v3",
         "Eleven v3",
         "v3",
-        "Most expressive. Performs the audio tags in a script.",
+        "Expressive. Performs the audio tags in a script.",
         "Expressive",
     ),
     (
@@ -108,7 +122,23 @@ pub(crate) fn stored_settings(library: &Path) -> DubbingSettings {
             voice_model: DEFAULT_VOICE_MODEL.to_owned(),
             voice_id: None,
             voice_name: None,
+            scene: true,
         })
+}
+
+pub(crate) fn style_name(scene: bool) -> String {
+    tr(if scene {
+        "Scene Dubbing"
+    } else {
+        "Plain Dubbing"
+    })
+}
+
+/// 情景配音要文本模型（连同它的 Key）和会演语气标签的语音模型，缺一样就只能照原文念。
+pub(crate) fn scene_ready(settings: &DubbingSettings) -> bool {
+    dubbing::performs_tags(&settings.voice_model)
+        && settings.text_model.is_some()
+        && settings.text_base.as_deref().and_then(text_key).is_some()
 }
 
 /// 文本模型的 Key 按接口地址分开存：换了服务商不会把上一家的 Key 发给下一家。
@@ -172,6 +202,7 @@ pub(crate) fn account_section(owner: &UIViewController, pages: Rc<Pages>) -> Ret
         },
     );
     let weak = Weak::from(owner);
+    let voice_pages = pages.clone();
     let voice = nav_row(
         "waveform",
         &tr("Voice Model"),
@@ -179,11 +210,57 @@ pub(crate) fn account_section(owner: &UIViewController, pages: Rc<Pages>) -> Ret
         mtm,
         move || {
             if let Some(owner) = weak.load() {
-                open_page(&owner, &tr("Voice Model"), pages.clone(), None, draw_voice);
+                open_page(
+                    &owner,
+                    &tr("Voice Model"),
+                    voice_pages.clone(),
+                    None,
+                    draw_voice,
+                );
             }
         },
     );
-    section(&tr("Dubbing"), &[text, voice], mtm)
+    let style = nav_row(
+        "theatermasks",
+        &tr("Dubbing Style"),
+        &style_name(settings.scene),
+        mtm,
+        || {},
+    );
+    let choices = [
+        (
+            true,
+            "Reads what comes before and after, then performs it with tone, breath and pauses.",
+        ),
+        (false, "Reads the text as written, without the text model."),
+    ]
+    .map(|(scene, detail)| {
+        let pages = pages.clone();
+        let item = menu_item(&style_name(scene), "", mtm, move || {
+            pages.save(|settings| settings.scene = scene);
+            (pages.changed)();
+        });
+        item.setSubtitle(Some(&NSString::from_str(&tr(detail))));
+        if settings.scene == scene {
+            item.setState(UIMenuElementState::On);
+        }
+        item.into_super()
+    });
+    if let Ok(button) = style.clone().downcast::<UIButton>() {
+        button.setMenu(Some(&UIMenu::menuWithChildren(
+            &NSArray::from_retained_slice(&choices),
+            mtm,
+        )));
+        button.setShowsMenuAsPrimaryAction(true);
+    }
+    let group = section(&tr("Dubbing"), &[text, voice, style], mtm);
+    if settings.scene && !scene_ready(&settings) {
+        group.addArrangedSubview(&note(
+            &tr("Scene dubbing needs a text model and Eleven v3 or v4. Until then, passages are read as written."),
+            mtm,
+        ));
+    }
+    group
 }
 
 /// 一页配音设置。行上的回调各持一份 `Rc<Page>`，页面只弱引用自己的视图，所以页面关掉后一起释放。
@@ -380,7 +457,7 @@ fn draw_text(page: &Rc<Page>, content: &UIStackView) {
     );
     let group = section(&tr("Model"), &[model], mtm);
     group.addArrangedSubview(&note(
-        &tr("Before Eleven v3 reads a passage, the text model writes a performance script with audio tags for tone, breath and pauses. Without it, the passage is read as written."),
+        &tr("For scene dubbing, the text model reads what comes before and after a passage and writes a script with audio tags for tone, breath and pauses. Plain dubbing skips this step."),
         mtm,
     ));
     content.addArrangedSubview(&group);
@@ -1125,7 +1202,8 @@ fn key_prompt(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Command {
     Close,
-    Regenerate,
+    /// 按这个方式重新生成：`true` 是情景配音。
+    Regenerate(bool),
     Delete,
 }
 
@@ -1240,17 +1318,6 @@ fn ensure_player(mtm: MainThreadMarker) -> bool {
     );
     let more = button("ellipsis", capsule_width - 52.0);
     more.setAccessibilityLabel(Some(&NSString::from_str(&tr("More"))), mtm);
-    let regenerate = menu_item(&tr("Regenerate"), "arrow.clockwise", mtm, || {
-        crate::native::emit(crate::native::Event::Dubbing(Command::Regenerate));
-    });
-    let delete = menu_item(&tr("Delete Dub"), "trash", mtm, || {
-        crate::native::emit(crate::native::Event::Dubbing(Command::Delete));
-    });
-    delete.setAttributes(UIMenuElementAttributes::Destructive);
-    more.setMenu(Some(&UIMenu::menuWithChildren(
-        &NSArray::from_retained_slice(&[regenerate.into_super(), delete.into_super()]),
-        mtm,
-    )));
     more.setShowsMenuAsPrimaryAction(true);
     let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
         UIActivityIndicatorView::alloc(mtm),
@@ -1290,7 +1357,7 @@ fn ensure_player(mtm: MainThreadMarker) -> bool {
 }
 
 /// 生成中：转圈，写着是在编写台本还是在生成语音；✕ 可以取消。
-pub(crate) fn show_progress(voice_name: &str, stage: Stage) {
+pub(crate) fn show_progress(voice_name: &str, scene: bool, stage: Stage) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -1302,7 +1369,9 @@ pub(crate) fn show_progress(voice_name: &str, stage: Stage) {
         if let Some(audio) = player.audio.take() {
             unsafe { audio.stop() };
         }
-        player.title.setText(Some(&NSString::from_str(voice_name)));
+        player
+            .title
+            .setText(Some(&NSString::from_str(&clip_title(voice_name, scene))));
         let status = match stage {
             Stage::Script => tr("Writing script…"),
             Stage::Voice => tr("Generating…"),
@@ -1314,8 +1383,52 @@ pub(crate) fn show_progress(voice_name: &str, stage: Stage) {
     });
 }
 
+/// 「…」里的几项跟着这段配音走：它是情景配音还是普通配音，就提供换成另一种。
+fn clip_menu(scene: bool, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let emit = |command| move || crate::native::emit(crate::native::Event::Dubbing(command));
+    let regenerate = menu_item(
+        &tr("Regenerate"),
+        "arrow.clockwise",
+        mtm,
+        emit(Command::Regenerate(scene)),
+    );
+    let switch = menu_item(
+        &tr(if scene {
+            "Use Plain Dubbing"
+        } else {
+            "Use Scene Dubbing"
+        }),
+        if scene {
+            "text.alignleft"
+        } else {
+            "theatermasks"
+        },
+        mtm,
+        emit(Command::Regenerate(!scene)),
+    );
+    let delete = menu_item(&tr("Delete Dub"), "trash", mtm, emit(Command::Delete));
+    delete.setAttributes(UIMenuElementAttributes::Destructive);
+    let redo = UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::new(),
+        None,
+        None,
+        UIMenuOptions::DisplayInline,
+        &NSArray::from_retained_slice(&[regenerate.into_super(), switch.into_super()]),
+        mtm,
+    );
+    UIMenu::menuWithChildren(
+        &NSArray::from_retained_slice(&[redo.into_super(), delete.into_super()]),
+        mtm,
+    )
+}
+
+/// 胶囊上的标题：音色名和这段是哪种配音。
+fn clip_title(voice_name: &str, scene: bool) -> String {
+    format!("{voice_name} · {}", style_name(scene))
+}
+
 /// 放存好的配音。放不了时关掉播放条、说一声，返回假。
-pub(crate) fn play(voice_name: &str, audio: &Path) -> bool {
+pub(crate) fn play(voice_name: &str, scene: bool, audio: &Path) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
@@ -1342,7 +1455,9 @@ pub(crate) fn play(voice_name: &str, audio: &Path) -> bool {
         if let Some(previous) = bar.audio.replace(player) {
             unsafe { previous.stop() };
         }
-        bar.title.setText(Some(&NSString::from_str(voice_name)));
+        bar.title
+            .setText(Some(&NSString::from_str(&clip_title(voice_name, scene))));
+        bar.more.setMenu(Some(&clip_menu(scene, mtm)));
         bar.spinner.stopAnimating();
         bar.toggle.setHidden(false);
         bar.more.setHidden(false);
@@ -1483,6 +1598,19 @@ pub(crate) fn needs_setup(pages: Pages) {
     dialog.addAction(&set_up);
     dialog.setPreferredAction(Some(&set_up));
     crate::store::modal(&root, &dialog, None);
+}
+
+/// 要改用情景配音，但文本模型或会演语气标签的语音模型还没设置好。
+pub(crate) fn needs_text_model() {
+    if let Some(root) = crate::native::root_controller() {
+        alert(
+            &root,
+            &tr("Set Up Scene Dubbing"),
+            &tr(
+                "Scene dubbing needs a text model and Eleven v3 or v4. You can set them up in Account › Dubbing.",
+            ),
+        );
+    }
 }
 
 /// 从阅读界面直接打开语音模型那一页：一张自己带 ✕ 的面板。

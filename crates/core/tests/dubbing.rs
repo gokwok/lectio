@@ -19,8 +19,10 @@ fn configure_text_and_voice_models() {
     let db = library_dir.path().join("library.sqlite");
     let library = Library::open(&db).unwrap();
     let fresh = library.dubbing_settings().unwrap();
-    assert_eq!(fresh.voice_model, "eleven_v3");
+    assert_eq!(fresh.voice_model, "eleven_v4");
+    assert!(fresh.scene);
     assert_eq!((fresh.text_base, fresh.voice_id), (None, None));
+    assert!(dubbing::performs_tags("eleven_v4") && dubbing::performs_tags("eleven_v4_turbo"));
 
     assert_eq!(
         dubbing::text_base("https://api.deepseek.com/"),
@@ -69,6 +71,7 @@ fn configure_text_and_voice_models() {
         voice_model: "eleven_flash_v2_5".to_owned(),
         voice_id: Some(page.voices[0].id.clone()),
         voice_name: Some(page.voices[0].name.clone()),
+        scene: false,
     };
     library.save_dubbing_settings(&chosen).unwrap();
     drop(library);
@@ -77,6 +80,25 @@ fn configure_text_and_voice_models() {
         chosen
     );
     assert!(!dubbing::performs_tags(&chosen.voice_model));
+
+    // 最早一版的设置表没有 `scene`，那时默认存的是 v3：打开后换成 v4、默认情景配音。
+    let early = library_dir.path().join("early.sqlite");
+    rusqlite::Connection::open(&early)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE dubbing_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 0),
+                 text_base TEXT, text_model TEXT, voice_model TEXT NOT NULL,
+                 voice_id TEXT, voice_name TEXT
+             );
+             INSERT INTO dubbing_settings VALUES (0, NULL, NULL, 'eleven_v3', 'v', 'Lantern');",
+        )
+        .unwrap();
+    let upgraded = Library::open(&early).unwrap().dubbing_settings().unwrap();
+    assert_eq!(
+        (upgraded.voice_model.as_str(), upgraded.scene),
+        ("eleven_v4", true)
+    );
 }
 
 #[test]
@@ -154,6 +176,7 @@ fn dub_a_passage_and_follow_it_sentence_by_sentence() {
         starts: speech.starts,
         length: speech.length,
         anchors: passage.anchors.clone(),
+        scene: true,
         created_at: 1_796_389_260,
     };
     library.save_clip(&book_id, &clip).unwrap();
@@ -162,6 +185,7 @@ fn dub_a_passage_and_follow_it_sentence_by_sentence() {
     let inside = Selection::new(0, 150..160).unwrap();
     let cached = library.clip_covering(&book_id, inside).unwrap().unwrap();
     assert_eq!(cached, clip);
+    assert_eq!(library.clip_selections(&book_id).unwrap(), [selection]);
     assert_eq!(
         std::fs::read(library.clip_audio(&id)).unwrap(),
         speech.audio
@@ -179,5 +203,6 @@ fn dub_a_passage_and_follow_it_sentence_by_sentence() {
 
     library.remove_clip(&book_id, selection).unwrap();
     assert_eq!(library.clip_covering(&book_id, inside).unwrap(), None);
+    assert!(library.clip_selections(&book_id).unwrap().is_empty());
     assert!(!library.clip_audio(&id).exists());
 }

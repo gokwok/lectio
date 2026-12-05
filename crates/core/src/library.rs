@@ -665,7 +665,8 @@ impl Library {
                  text_model TEXT,
                  voice_model TEXT NOT NULL,
                  voice_id TEXT,
-                 voice_name TEXT
+                 voice_name TEXT,
+                 scene INTEGER NOT NULL DEFAULT 1 CHECK (scene IN (0, 1))
              );",
         )?;
         // 配音的锚点和高亮一样是选区；音频文件在 `Dubbing/<id>.mp3`，删书时一起删。
@@ -686,9 +687,36 @@ impl Library {
                  length REAL NOT NULL,
                  anchors TEXT NOT NULL,
                  created_at INTEGER NOT NULL,
+                 scene INTEGER NOT NULL DEFAULT 0 CHECK (scene IN (0, 1)),
                  PRIMARY KEY (book_id, spine_index, start_offset, end_offset)
              );",
         )?;
+        // 最早一版配音表没有 `scene`（没发布过，只在开发机和自己的手机上）。补上这一列时，
+        // 当时默认的 Eleven v3 换成现在默认的 v4：那时还不能选 v4。
+        let has_scene = |table: &str| -> Result<bool> {
+            let mut columns = db.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names = columns.query_map([], |row| row.get::<_, String>(1))?;
+            Ok(names
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|name| name == "scene"))
+        };
+        if !has_scene("dubbing_settings")? {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE dubbing_settings ADD COLUMN scene INTEGER NOT NULL DEFAULT 1
+                     CHECK (scene IN (0, 1));
+                 UPDATE dubbing_settings SET voice_model = 'eleven_v4'
+                     WHERE voice_model = 'eleven_v3';
+                 COMMIT;",
+            )?;
+        }
+        if !has_scene("clips")? {
+            db.execute_batch(
+                "ALTER TABLE clips ADD COLUMN scene INTEGER NOT NULL DEFAULT 0
+                     CHECK (scene IN (0, 1));",
+            )?;
+        }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS kindle_imports (
                  source_id TEXT PRIMARY KEY,
@@ -1456,7 +1484,7 @@ impl Library {
         let stored = self
             .db
             .query_row(
-                "SELECT text_base, text_model, voice_model, voice_id, voice_name
+                "SELECT text_base, text_model, voice_model, voice_id, voice_name, scene
                  FROM dubbing_settings WHERE id = 0",
                 [],
                 |row| {
@@ -1466,6 +1494,7 @@ impl Library {
                         voice_model: row.get(2)?,
                         voice_id: row.get(3)?,
                         voice_name: row.get(4)?,
+                        scene: row.get(5)?,
                     })
                 },
             )
@@ -1476,22 +1505,26 @@ impl Library {
             voice_model: DEFAULT_VOICE_MODEL.to_owned(),
             voice_id: None,
             voice_name: None,
+            scene: true,
         }))
     }
 
     pub fn save_dubbing_settings(&self, settings: &DubbingSettings) -> Result<()> {
         self.db.execute(
-            "INSERT INTO dubbing_settings (id, text_base, text_model, voice_model, voice_id, voice_name)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO dubbing_settings (id, text_base, text_model, voice_model, voice_id, voice_name,
+                 scene)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET text_base = excluded.text_base,
                  text_model = excluded.text_model, voice_model = excluded.voice_model,
-                 voice_id = excluded.voice_id, voice_name = excluded.voice_name",
+                 voice_id = excluded.voice_id, voice_name = excluded.voice_name,
+                 scene = excluded.scene",
             params![
                 settings.text_base,
                 settings.text_model,
                 settings.voice_model,
                 settings.voice_id,
                 settings.voice_name,
+                settings.scene,
             ],
         )?;
         Ok(())
@@ -1856,8 +1889,9 @@ impl Library {
             .collect();
         self.db.execute(
             "INSERT OR REPLACE INTO clips (book_id, spine_index, start_offset, end_offset, id,
-                 voice_id, voice_name, model, text, script, spoken, starts, length, anchors, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 voice_id, voice_name, model, text, script, spoken, starts, length, anchors, created_at,
+                 scene)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 book_id,
                 selection.spine_index(),
@@ -1874,6 +1908,7 @@ impl Library {
                 clip.length,
                 serde_json::to_string(&anchors)?,
                 clip.created_at,
+                clip.scene,
             ],
         )?;
         if let Some(old) = replaced.filter(|old| *old != clip.id) {
@@ -1889,7 +1924,7 @@ impl Library {
             .db
             .query_row(
                 "SELECT spine_index, start_offset, end_offset, id, voice_id, voice_name, model,
-                     text, script, spoken, starts, length, anchors, created_at
+                     text, script, spoken, starts, length, anchors, created_at, scene
                  FROM clips
                  WHERE book_id = ?1 AND spine_index = ?2 AND start_offset <= ?3 AND end_offset >= ?4
                  ORDER BY end_offset - start_offset LIMIT 1",
@@ -1915,6 +1950,7 @@ impl Library {
                             row.get::<_, f32>(11)?,
                             row.get::<_, String>(12)?,
                             row.get::<_, i64>(13)?,
+                            row.get::<_, bool>(14)?,
                         ),
                     ))
                 },
@@ -1923,7 +1959,7 @@ impl Library {
         let Some((
             (spine, start, end),
             (id, voice_id, voice_name, model, text),
-            (script, spoken, starts, length, anchors, created_at),
+            (script, spoken, starts, length, anchors, created_at, scene),
         )) = stored
         else {
             return Ok(None);
@@ -1941,8 +1977,29 @@ impl Library {
             starts: serde_json::from_str(&starts)?,
             length,
             anchors: anchors.into_iter().map(|(start, end)| start..end).collect(),
+            scene,
             created_at,
         }))
+    }
+
+    /// 这本书配过音的地方，按章、按起点排：阅读界面在页上标出来，点了放。
+    pub fn clip_selections(&self, book_id: &str) -> Result<Vec<Selection>> {
+        let mut query = self.db.prepare(
+            "SELECT spine_index, start_offset, end_offset FROM clips
+             WHERE book_id = ?1 ORDER BY spine_index, start_offset, end_offset",
+        )?;
+        let rows = query.query_map(params![book_id], |row| {
+            Ok((
+                row.get::<_, usize>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (spine, start, end) = row?;
+            Selection::new(spine, start..end).context("配音区间无效")
+        })
+        .collect()
     }
 
     pub fn remove_clip(&self, book_id: &str, selection: Selection) -> Result<()> {

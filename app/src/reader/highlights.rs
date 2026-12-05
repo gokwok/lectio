@@ -405,16 +405,24 @@ mod actions {
                         native::share(&excerpt);
                     }
                 }
-                SelectionAction::Dub => self.dub(selection, false, cx)?,
+                SelectionAction::Dub => self.dub(selection, None, cx)?,
             }
             cx.notify();
             Ok(())
         }
 
-        /// 配过音的选区直接放；没配过的在后台生成：（Eleven v3 且配了文本模型时）先写台本，再交给 ElevenLabs。
-        fn dub(&mut self, selection: Selection, fresh: bool, cx: &mut Context<Self>) -> Result<()> {
+        /// 配过音的选区直接放；没配过的在后台生成。情景配音先让文本模型写台本，普通配音照原文念。
+        /// `redo` 是重新生成时要的方式（`true` 情景配音）；`None` 时按设置里的默认方式。
+        fn dub(
+            &mut self,
+            selection: Selection,
+            redo: Option<bool>,
+            cx: &mut Context<Self>,
+        ) -> Result<()> {
             self.following = None;
-            if !fresh && let Some(clip) = self.library.clip_covering(&self.book_id, selection)? {
+            if redo.is_none()
+                && let Some(clip) = self.library.clip_covering(&self.book_id, selection)?
+            {
                 if self.library.clip_audio(&clip.id).exists() {
                     self.play_clip(clip, cx);
                     return Ok(());
@@ -423,6 +431,7 @@ mod actions {
                 self.library.remove_clip(&self.book_id, clip.selection)?;
             }
             let settings = self.library.dubbing_settings()?;
+            let scene_ready = crate::dubbing::scene_ready(&settings);
             let (Some(key), Some(voice_id)) = (crate::dubbing::voice_key(), settings.voice_id)
             else {
                 crate::dubbing::needs_setup(crate::dubbing::Pages {
@@ -433,10 +442,15 @@ mod actions {
                 });
                 return Ok(());
             };
+            let scene = redo.unwrap_or(settings.scene);
+            if redo == Some(true) && !scene_ready {
+                crate::dubbing::needs_text_model();
+                return Ok(());
+            }
             let voice_name = settings.voice_name.unwrap_or_else(|| voice_id.clone());
             let model = settings.voice_model;
-            let writer = match (settings.text_base, settings.text_model) {
-                (Some(base), Some(text_model)) if dubbing::performs_tags(&model) => {
+            let writer = match (scene, settings.text_base, settings.text_model) {
+                (true, Some(base), Some(text_model)) if dubbing::performs_tags(&model) => {
                     crate::dubbing::text_key(&base).map(|text_key| (base, text_key, text_model))
                 }
                 _ => None,
@@ -450,6 +464,7 @@ mod actions {
             ensure!(!passage.sentences.is_empty(), "选区里没有可以念的字");
             crate::dubbing::show_progress(
                 &voice_name,
+                writer.is_some(),
                 if writer.is_some() {
                     crate::dubbing::Stage::Script
                 } else {
@@ -481,6 +496,7 @@ mod actions {
                     }
                     None => None,
                 };
+                let scene = script.is_some();
                 let script = script.unwrap_or_else(|| {
                     passage
                         .sentences
@@ -491,7 +507,11 @@ mod actions {
                 let spoken = dubbing::join(&passage, &script);
                 let progress_name = voice_name.clone();
                 let _ = this.update(cx, |_, _| {
-                    crate::dubbing::show_progress(&progress_name, crate::dubbing::Stage::Voice);
+                    crate::dubbing::show_progress(
+                        &progress_name,
+                        scene,
+                        crate::dubbing::Stage::Voice,
+                    );
                 });
                 let request = (spoken.clone(), model.clone());
                 let speech = background
@@ -529,6 +549,7 @@ mod actions {
                         starts: speech.starts,
                         length: speech.length,
                         anchors: passage.anchors,
+                        scene,
                         created_at: unix_now(),
                     };
                     if let Err(error) = reader.library.save_clip(&reader.book_id, &clip) {
@@ -546,7 +567,11 @@ mod actions {
 
         fn play_clip(&mut self, clip: Clip, cx: &mut Context<Self>) {
             let selection = clip.selection;
-            if !crate::dubbing::play(&clip.voice_name, &self.library.clip_audio(&clip.id)) {
+            if !crate::dubbing::play(
+                &clip.voice_name,
+                clip.scene,
+                &self.library.clip_audio(&clip.id),
+            ) {
                 self.dubbing = None;
                 return;
             }
@@ -601,7 +626,7 @@ mod actions {
             crate::dubbing::close();
             let result = match command {
                 crate::dubbing::Command::Close => Ok(()),
-                crate::dubbing::Command::Regenerate => self.dub(selection, true, cx),
+                crate::dubbing::Command::Regenerate(scene) => self.dub(selection, Some(scene), cx),
                 crate::dubbing::Command::Delete => {
                     self.library.remove_clip(&self.book_id, selection)
                 }

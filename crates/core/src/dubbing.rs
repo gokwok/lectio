@@ -21,13 +21,15 @@ pub struct DubbingSettings {
     pub voice_model: String,
     pub voice_id: Option<String>,
     pub voice_name: Option<String>,
+    /// 新配音默认用情景配音：文本模型先读懂前后文、写带语气标签的台本。关掉就照原文直接念。
+    pub scene: bool,
 }
 
-pub const DEFAULT_VOICE_MODEL: &str = "eleven_v3";
+pub const DEFAULT_VOICE_MODEL: &str = "eleven_v4";
 
-/// 只有 Eleven v3 会演方括号里的语气标签，别的模型会把标签念出来，所以只有它要台本。
+/// Eleven v3、v4 系列会演方括号里的语气标签，别的模型会把标签念出来，所以只有它们能做情景配音。
 pub fn performs_tags(voice_model: &str) -> bool {
-    voice_model == "eleven_v3"
+    voice_model.starts_with("eleven_v3") || voice_model.starts_with("eleven_v4")
 }
 
 /// (名称, 接口地址)：常用的几家，选了就填好地址；别的服务自己填。
@@ -382,7 +384,7 @@ fn strip(text: &str) -> String {
 }
 
 // 照 quiet.md 的配音导演提示（prototypes/ios/voice.rs），去掉了只配对话和翻译的部分：书只照原文念。
-pub const SCRIPT_PROMPT: &str = r#"You are a voice director. You turn a passage from a book into a performance script for ElevenLabs text-to-speech (Eleven v3), so that it sounds acted, not read. You receive JSON and reply with JSON only.
+pub const SCRIPT_PROMPT: &str = r#"You are a voice director. You turn a passage from a book into a performance script for ElevenLabs text-to-speech (Eleven v3 and v4), so that it sounds acted, not read. You receive JSON and reply with JSON only.
 
 Input:
 - "lines": the passage to be spoken, split into numbered lines. Only these are performed.
@@ -614,6 +616,8 @@ pub struct Clip {
     pub starts: Vec<f32>,
     pub length: f32,
     pub anchors: Vec<Range<usize>>,
+    /// 台本是文本模型写的（情景配音）；假的时候照原文念。
+    pub scene: bool,
     pub created_at: i64,
 }
 
