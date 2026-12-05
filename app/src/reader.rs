@@ -1549,7 +1549,13 @@ impl Reader {
         match self.held {
             Some(Held::Guide) if press != Press::Ended => self.guide_to(y),
             #[cfg(target_os = "ios")]
-            Some(Held::Text) => self.press_text(press, f32::from(position.x), y),
+            Some(Held::Text) => {
+                self.press_text(press, f32::from(position.x), y);
+                // Apple 图书长按选中一个词时轻震一下；按在空白处没选中东西就不震。
+                if press == Press::Began && self.selecting.is_some() {
+                    crate::native::light_impact();
+                }
+            }
             _ => {}
         }
         if press == Press::Ended {
