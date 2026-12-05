@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
 use lectio_core::flow::Locator;
-use lectio_core::library::{Appearance, HighlightStyle, PageTurn, ThemeCustomization};
+use lectio_core::library::{Appearance, Dimming, HighlightStyle, PageTurn, ThemeCustomization};
 use lectio_core::selection::Selection;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -53,7 +53,7 @@ use objc2_ui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::reader::{Dimming, Press, Reader, SelectionAction};
+use crate::reader::{Press, Reader, SelectionAction};
 use crate::theme::Theme;
 
 mod customize;

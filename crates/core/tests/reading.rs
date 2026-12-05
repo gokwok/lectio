@@ -5,8 +5,8 @@ use gpui::{Font, FontWeight, TextRun, TextSystem, WindowTextSystem, black, font,
 use lectio_core::epub::Epub;
 use lectio_core::flow::{Block, BlockKind, Locator, load_chapter};
 use lectio_core::library::{
-    Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
-    bookmark_date,
+    Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
+    book_id, bookmark_date,
 };
 use lectio_core::search::search_chapter;
 use lectio_core::typeset::{Ink, Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
@@ -356,6 +356,8 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         font_size: 20.2,
         page_turn: PageTurn::Curl,
         appearance: Appearance::Light,
+        line_guide: false,
+        dimming: Dimming::High,
     };
     assert_eq!(
         library.reader_settings(defaults.clone()).unwrap(),
@@ -367,6 +369,8 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         font_size: 22.0,
         page_turn: PageTurn::Scroll,
         appearance: Appearance::MatchDevice,
+        line_guide: true,
+        dimming: Dimming::Low,
     };
     library.save_reader_settings(&defaults).unwrap();
     library.save_reader_settings(&chosen).unwrap();
