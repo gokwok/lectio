@@ -2,6 +2,7 @@
 //! `UITextLoupeSession` 的放大镜和 `UIEditMenuInteraction` 的玻璃菜单（录屏第 95.8–99.5 秒就是 iOS 26 的系统样式）。
 
 use std::cell::RefCell;
+use std::ffi::{CString, c_char, c_void};
 
 use lectio_core::selection::Selection;
 use lectio_core::typeset::Rect;
@@ -58,9 +59,9 @@ define_class!(
     }
 );
 
-/// 竖排展开后的分组照录屏第 99.5 秒：Highlight、Add Note｜(Look Up)、Search、Copy｜Share…｜Speak。
-/// 横排时系统按宽度放下前几项，其余收进“›”。录屏里长选区的第三项 Translate 没有做：系统建议的 Translate
-/// 是发给响应链的私有 `_translate:`，只有 UITextInput 视图接得住，原样放进菜单也会被系统滤掉（模拟器实测）。
+/// 竖排展开后的分组照录屏第 99.5 秒：Highlight、Add Note｜(Look Up)、Translate、Search、Copy｜Share…｜Speak。
+/// 横排时系统按宽度放下前几项，其余收进“›”：短选区 Look Up 后面的 Translate 放不下，长选区第三项就是
+/// Translate，正好是录屏第 96.5 和 98.2 秒的样子。
 fn selection_menu(selection: Selection, short: bool, mtm: MainThreadMarker) -> Retained<UIMenu> {
     let item = |title: &str, symbol: &str, action: SelectionAction| {
         Retained::into_super(menu_item(
@@ -88,6 +89,7 @@ fn selection_menu(selection: Selection, short: bool, mtm: MainThreadMarker) -> R
             SelectionAction::LookUp,
         ));
     }
+    lookup.push(item("Translate", "translate", SelectionAction::Translate));
     lookup.push(item(
         "Search",
         "text.magnifyingglass",
@@ -207,4 +209,21 @@ pub fn end_loupe() {
             session.invalidate();
         }
     });
+}
+
+unsafe extern "C" {
+    /// `app/ios/Translate.swift`：在 `parent` 上挂一个看不见的 SwiftUI 视图，弹出系统翻译面板。
+    fn lectio_translate(text: *const c_char, parent: *mut c_void);
+}
+
+/// 系统翻译面板，即 Translation 框架的 `translationPresentation`。
+pub fn translate(text: &str) {
+    let Some(root) = super::root_controller() else {
+        return;
+    };
+    let Ok(text) = CString::new(text) else {
+        return;
+    };
+    // Swift 那边只在这次调用里借用 root，挂上去的子控制器由 UIKit 持有。
+    unsafe { lectio_translate(text.as_ptr(), Retained::as_ptr(&root).cast_mut().cast()) };
 }

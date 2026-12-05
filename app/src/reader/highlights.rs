@@ -207,6 +207,7 @@ mod actions {
         Highlight,
         AddNote,
         LookUp,
+        Translate,
         Search,
         Copy,
         Share,
@@ -334,6 +335,7 @@ mod actions {
                     }
                 }
                 SelectionAction::LookUp => native::highlights::look_up(&text),
+                SelectionAction::Translate => native::selection::translate(&text),
                 SelectionAction::Search => {
                     self.search(text.into(), cx);
                     native::open_search(self.native_search());
