@@ -18,7 +18,9 @@ use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGInte
 use objc2_foundation::{
     NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
 };
-use objc2_quartz_core::{CABasicAnimation, CAMediaTiming, CAShapeLayer, kCALineCapRound};
+use objc2_quartz_core::{
+    CABasicAnimation, CAMediaTiming, CAShapeLayer, CATransition, kCALineCapRound,
+};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSObjectUIAccessibility,
     NSTextAlignment, UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle,
@@ -342,7 +344,20 @@ impl HomeController {
             ),
         );
 
-        let animate = scroll.window().is_some() && !old_rails.is_empty();
+        let animate = scroll.window().is_some()
+            && !old_rails.is_empty()
+            && !UIAccessibilityIsReduceMotionEnabled();
+        let headings: Vec<&str> = [("Continue", &home.continuing), ("Previous", &home.previous)]
+            .into_iter()
+            .filter(|(_, books)| !books.is_empty())
+            .map(|(heading, _)| heading)
+            .collect();
+        // 一整排出现或清空时，下面的内容要整体挪 169pt，卡片级的弹簧接不上，整页交叉淡入淡出。
+        if animate && old_rails.iter().map(|rail| rail.heading).ne(headings) {
+            let fade = CATransition::animation();
+            fade.setDuration(0.3);
+            scroll.layer().addAnimation_forKey(&fade, None);
+        }
         let mut y = 24.0;
         for (index, (heading, books)) in
             [("Continue", &home.continuing), ("Previous", &home.previous)]
