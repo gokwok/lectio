@@ -26,7 +26,7 @@ use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
 
-use crate::localization::tr;
+use crate::localization::{tr, tr_numbers};
 use crate::theme::{DARK_THEMES, THEMES, Theme};
 
 mod chrome;
@@ -178,6 +178,7 @@ struct LayoutKey {
     word_spacing: f32,
     justify: bool,
     columns: usize,
+    spread: bool,
     /// Scroll：一章排成一整页，不分页。
     scroll: bool,
 }
@@ -189,7 +190,15 @@ impl LayoutKey {
             scroll: false,
             ..self.clone()
         };
-        format!("1:{paged:?}")
+        format!("2:{paged:?}")
+    }
+
+    fn leaf_width(&self) -> f32 {
+        if self.spread {
+            self.width / 2.0
+        } else {
+            self.width
+        }
     }
 }
 
@@ -264,6 +273,7 @@ pub struct Reader {
     shown_generation: usize,
     /// 屏幕上这套排版是 Scroll 的（一章一整页）。切换翻页方式后，新排版到之前还是旧的那套。
     scrolling: bool,
+    spread: bool,
     _layout: Task<()>,
     at: Position,
     /// 用户最后停留处的位置。重排按它找页，连续改几次字号也不会一点点往前漂。
@@ -406,6 +416,7 @@ impl Reader {
             generation: 0,
             shown_generation: 0,
             scrolling: false,
+            spread: false,
             _layout: Task::ready(()),
             // 先停在那一章的第一页，排好后 `accept` 按 `anchor` 找到含它的那一页。
             at: Position {
@@ -532,6 +543,16 @@ impl Reader {
         let theme = self.theme();
         let custom = self.customization();
         let spacing = custom.layout.then_some(custom);
+        let scroll = self.page_turn == PageTurn::Scroll;
+        let spread = !scroll && width >= 700.0 && width > height && custom.columns != Columns::One;
+        let leaf_width = if spread { width / 2.0 } else { width };
+        let margin = if spread {
+            44.0
+        } else if !scroll {
+            MARGIN_X.max((width - 600.0) / 2.0)
+        } else {
+            MARGIN_X
+        };
         LayoutKey {
             width,
             height,
@@ -551,17 +572,18 @@ impl Reader {
             } else {
                 theme.heading_weight
             },
-            margin: MARGIN_X + spacing.map_or(0.0, |custom| width * custom.margins / 100.0),
+            margin: margin + spacing.map_or(0.0, |custom| leaf_width * custom.margins / 100.0),
             line_height: spacing.map_or(LINE_HEIGHT, |custom| custom.line_spacing),
             letter_spacing: spacing.map_or(0.0, |custom| custom.character_spacing / 100.0),
             word_spacing: spacing.map_or(0.0, |custom| custom.word_spacing / 100.0),
             justify: custom.justify,
-            // 竖着拿的 iPhone 上 Auto Set 是一栏（清单 I24）。
-            columns: match custom.columns {
-                Columns::Auto | Columns::One => 1,
-                Columns::Two => 2,
+            columns: if !spread && custom.columns == Columns::Two {
+                2
+            } else {
+                1
             },
-            scroll: self.page_turn == PageTurn::Scroll,
+            spread,
+            scroll,
         }
     }
 
@@ -592,14 +614,65 @@ impl Reader {
         self.pages(at.spine)?.get(at.page)
     }
 
-    /// 相邻的一页。下一章还没排好时返回 None，翻页就停在这里。
+    fn leaf_width(&self) -> f32 {
+        self.page_width / self.pages_per_turn() as f32
+    }
+
+    fn pages_per_turn(&self) -> usize {
+        if self.spread { 2 } else { 1 }
+    }
+
+    fn leaves(&self, at: Position) -> impl Iterator<Item = (Position, f32)> + use<'_> {
+        (0..self.pages_per_turn()).filter_map(move |i| {
+            let leaf = Position {
+                page: at.page + i,
+                ..at
+            };
+            self.page(leaf)?;
+            Some((leaf, i as f32 * self.leaf_width()))
+        })
+    }
+
+    fn leaf_at_x(&self, x: f32) -> Option<(Position, f32)> {
+        let right = self.spread && x >= self.leaf_width();
+        self.leaves(self.at).nth(usize::from(right))
+    }
+
+    fn leaf_lines(&self, at: Position) -> impl Iterator<Item = (Position, &PageLine)> {
+        self.leaves(at).flat_map(|(leaf, _)| {
+            self.page(leaf).into_iter().flat_map(move |page| {
+                page.lines
+                    .iter()
+                    .filter(|line| line.start < line.end)
+                    .map(move |line| (leaf, line))
+            })
+        })
+    }
+
+    fn last_line_guide(&self, at: Position) -> Guide {
+        self.leaf_lines(at)
+            .last()
+            .map_or(Guide::Pending, |(_, line)| Guide::At(line.start))
+    }
+
+    fn visible_pages(&self) -> Vec<(Position, f32, f32)> {
+        if self.scrolling {
+            self.scroll_pages()
+                .into_iter()
+                .map(|(at, dy)| (at, 0.0, dy))
+                .collect()
+        } else {
+            self.leaves(self.at).map(|(at, dx)| (at, dx, 0.0)).collect()
+        }
+    }
+
     /// 从 `at` 往这个方向翻是翻进相邻一章，而那章还没排好。
     fn unready(&self, at: Position, forward: bool) -> bool {
         let Some(pages) = self.pages(at.spine) else {
             return false;
         };
         let neighbour = if forward {
-            if at.page + 1 < pages.len() {
+            if at.page + self.pages_per_turn() < pages.len() {
                 return false;
             }
             at.spine + 1
@@ -617,11 +690,12 @@ impl Reader {
 
     fn step(&self, at: Position, forward: bool) -> Option<Position> {
         let pages = self.pages(at.spine)?;
+        let count = self.pages_per_turn();
         if forward {
-            if at.page + 1 < pages.len() {
+            if at.page + count < pages.len() {
                 return Some(Position {
                     spine: at.spine,
-                    page: at.page + 1,
+                    page: at.page + count,
                 });
             }
             let spine = at.spine + 1;
@@ -631,14 +705,14 @@ impl Reader {
         if at.page > 0 {
             return Some(Position {
                 spine: at.spine,
-                page: at.page - 1,
+                page: at.page - count,
             });
         }
         let spine = at.spine.checked_sub(1)?;
         let pages = self.pages(spine)?;
         Some(Position {
             spine,
-            page: pages.len() - 1,
+            page: (pages.len() - 1) / count * count,
         })
     }
 
@@ -758,9 +832,12 @@ impl Reader {
     fn place(&mut self) {
         let spine = self.anchor.spine_index;
         let (page, y) = self.pages(spine).map_or((0, 0.0), |pages| {
-            let page = page_for(pages, self.anchor.char_offset);
+            let page = Page::index_at(pages, self.anchor.char_offset);
             (page, line_top(&pages[page], self.anchor.char_offset))
         });
+        let count = self.pages_per_turn();
+        // 双页从章首页起配对，前面的章还在排也能立即显示。章末落单的一页留在左边。
+        let page = page / count * count;
         self.at = Position { spine, page };
         self.scroll.y = y;
         self.scroll.velocity = 0.0;
@@ -812,6 +889,24 @@ impl Reader {
     }
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
+        if self
+            .layout_key
+            .as_ref()
+            .is_some_and(|old| (old.width, old.height) != (key.width, key.height))
+        {
+            self.turn.offset = 0.0;
+            self.turn.velocity = 0.0;
+            self.turn.drag = None;
+            self.turn.settling = false;
+            self.turn.faded_from = None;
+            self.scroll.velocity = 0.0;
+            self.held = None;
+            #[cfg(target_os = "ios")]
+            {
+                self.clear_selection();
+                self.clear_queued_curls();
+            }
+        }
         self.generation += 1;
         self.waiting.clear();
         self.scrub_page = None;
@@ -823,12 +918,12 @@ impl Reader {
             .chain((1..spine_count).flat_map(|d| [first + d, first.wrapping_sub(d)]))
             .filter(|&spine| spine < spine_count)
             .collect();
-        let scroll = key.scroll;
+        let (scroll, spread) = (key.scroll, key.spread);
         let paged = PageSpec {
             content: Rect {
                 x: key.margin,
                 y: CONTENT_TOP,
-                width: key.width - 2.0 * key.margin,
+                width: key.leaf_width() - 2.0 * key.margin,
                 height: key.height - CONTENT_TOP - CONTENT_BOTTOM,
             },
             font_size: key.font_size,
@@ -943,7 +1038,7 @@ impl Reader {
                     reader.accept(
                         generation,
                         spine,
-                        scroll,
+                        (scroll, spread),
                         result,
                         refreshed_folios.as_deref_mut(),
                         cx,
@@ -991,7 +1086,7 @@ impl Reader {
         &mut self,
         generation: usize,
         spine: usize,
-        scroll: bool,
+        (scroll, spread): (bool, bool),
         result: Result<ChapterLayout>,
         refreshed_folios: Option<&mut [Option<Vec<usize>>]>,
         cx: &mut Context<Self>,
@@ -1012,6 +1107,7 @@ impl Reader {
         if self.shown_generation != generation {
             self.shown_generation = generation;
             self.scrolling = scroll;
+            self.spread = spread;
             self.chapters.iter_mut().for_each(|chapter| *chapter = None);
             if refreshed_folios.is_none() {
                 self.folios.fill(None);
@@ -1077,7 +1173,7 @@ impl Reader {
     }
 
     /// 点按和引导条走出页面带出来的翻页，照设置里的翻页方式。`by_hand` 的翻页收起界面栏。
-    /// 卷页只在 iPhone 上有，Mac 上的调试窗口照横滑翻。
+    /// Mac 上的调试窗口没有卷页，照横滑翻。
     fn turn(&mut self, forward: bool, by_hand: bool) {
         if self.scrolling {
             return;
@@ -1132,13 +1228,8 @@ impl Reader {
         self.mark = None;
         self.back = None;
         // 往回翻时引导条接着读的顺序停在上一页的末行。
-        if !forward
-            && self.guide.is_some()
-            && let Some(last) = self
-                .page(self.at)
-                .and_then(|page| page.lines.iter().rfind(|line| line.start < line.end))
-        {
-            self.guide = Some(Guide::At(last.start));
+        if !forward && self.guide.is_some() {
+            self.guide = Some(self.last_line_guide(self.at));
         }
         true
     }
@@ -1164,14 +1255,9 @@ impl Reader {
     /// 屏幕上的各行文字和它们那一页在屏幕上的纵向位移：翻页时是当前页的各行；
     /// Scroll 时是露出来的每一页上的行，从上到下。
     fn screen_lines(&self) -> Vec<(f32, &Page, &PageLine)> {
-        let pages = if self.scrolling {
-            self.scroll_pages()
-        } else {
-            vec![(self.at, 0.0)]
-        };
-        pages
+        self.visible_pages()
             .into_iter()
-            .filter_map(|(at, dy)| Some((dy, self.page(at)?)))
+            .filter_map(|(at, _, dy)| Some((dy, self.page(at)?)))
             .flat_map(|(dy, page)| {
                 page.lines
                     .iter()
@@ -1259,14 +1345,18 @@ impl Reader {
     }
 
     /// 引导条移到离屏幕上 `y` 最近的一行（按住引导条后拖动）。
-    fn guide_to(&mut self, y: f32) {
+    fn guide_to(&mut self, x: f32, y: f32) {
         let distance = |(dy, _, line): &(f32, &Page, &PageLine)| {
             (dy + line.top - y).max(y - dy - line.bottom).max(0.0)
         };
+        let leaf = self.leaf_at_x(x).and_then(|(at, _)| self.page(at));
         if let Some((_, _, line)) = self
             .screen_lines()
             .into_iter()
-            .filter(|(dy, _, line)| self.in_view(*dy, line))
+            .filter(|(dy, page, line)| {
+                self.in_view(*dy, line)
+                    && (!self.spread || leaf.is_some_and(|leaf| std::ptr::eq(leaf, *page)))
+            })
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
         {
             self.guide = Some(Guide::At(line.start));
@@ -1680,15 +1770,22 @@ impl Reader {
     /// 页面上的长按，`position` 是窗口里的 GPUI 逻辑点。GPUI 拿到的触摸（`touch`）和卷页接管触摸时
     /// UIKit 的长按（`native.rs` 的 `PagePress`）都从这里进来。按在引导条上拖引导条，其余的交给 `press_text`。
     pub(super) fn long_press(&mut self, press: Press, position: Point<Pixels>) {
+        let x = f32::from(position.x);
         let y = f32::from(position.y);
         if press == Press::Began {
-            let on_band = self
-                .guided_band()
-                .is_some_and(|(top, bottom)| (top..bottom).contains(&y));
+            let on_band = self.guided().is_some_and(|(dy, page, line)| {
+                let (top, bottom) = Self::guide_band(line);
+                (top + dy..bottom + dy).contains(&y)
+                    && (!self.spread
+                        || self
+                            .leaf_at_x(x)
+                            .and_then(|(at, _)| self.page(at))
+                            .is_some_and(|leaf| std::ptr::eq(leaf, page)))
+            });
             self.held = Some(if on_band { Held::Guide } else { Held::Text });
         }
         match self.held {
-            Some(Held::Guide) if press != Press::Ended => self.guide_to(y),
+            Some(Held::Guide) if press != Press::Ended => self.guide_to(x, y),
             #[cfg(target_os = "ios")]
             Some(Held::Text) => {
                 self.press_text(press, f32::from(position.x), y);
@@ -1764,12 +1861,14 @@ impl Reader {
 
     /// 手指下面那个书内链接指向的位置。点在链接文字所在行的行框里、左右在链接文字之间才算。
     fn link_at(&self, x: f32, y: f32) -> Option<Locator> {
-        let shown = if self.scrolling {
-            self.scroll_pages()
-        } else {
-            vec![(self.at, 0.0)]
-        };
-        let link = shown.into_iter().find_map(|(at, dy)| {
+        let leaf = (!self.scrolling)
+            .then(|| self.leaf_at_x(x))
+            .flatten()
+            .map(|(at, _)| at);
+        let link = self.visible_pages().into_iter().find_map(|(at, dx, dy)| {
+            if !self.scrolling && leaf != Some(at) {
+                return None;
+            }
             let page = self.page(at)?;
             self.links.get(at.spine)?.iter().find(|link| {
                 page.lines.iter().any(|line| {
@@ -1779,7 +1878,7 @@ impl Reader {
                         && (!self.scrolling || self.in_view(dy, line))
                         && (line.top + dy..line.bottom + dy).contains(&y)
                         && (line.carets[from - line.start]..line.carets[to - line.start])
-                            .contains(&x)
+                            .contains(&(x - dx))
                 })
             })
         })?;
@@ -1828,7 +1927,11 @@ impl Reader {
     fn on_screen(&self) -> Option<(usize, Range<usize>)> {
         if !self.scrolling {
             let page = self.page(self.at)?;
-            return Some((self.at.spine, page.start..page.end.max(page.start + 1)));
+            let last = self
+                .leaves(self.at)
+                .last()
+                .and_then(|(at, _)| self.page(at))?;
+            return Some((self.at.spine, page.start..last.end.max(page.start + 1)));
         }
         let Locator {
             spine_index: spine,
@@ -1894,13 +1997,11 @@ impl Reader {
         })
     }
 
-    /// 一页从底到顶要画的东西，`folio` 是页眉、页码的不透明度，`text` 是要画的字的章内偏移范围（Scroll 时只画露出来的几行）。
+    /// 一页正文从底到顶要画的东西，`text` 是要画的字的章内偏移范围（Scroll 时只画露出来的几行）。
     /// 插图要等 GPUI 解码好，没好的这一帧先不画，好了 GPUI 会再要一帧。
-    #[expect(clippy::too_many_arguments)]
     fn page_paint(
         &self,
         at: Position,
-        folio: f32,
         band: Option<Band>,
         mark: Option<Range<usize>>,
         text: Range<usize>,
@@ -1951,12 +2052,141 @@ impl Reader {
             let veil = CONTENT_TOP - 8.0..self.page_height - CONTENT_BOTTOM + 8.0;
             paint.extend(self.band_paint(page, &band, 0.0, veil));
         }
-        if folio > 0.0 {
-            let number = self.page_number(Locator {
-                spine_index: at.spine,
-                char_offset: page.start,
-            });
-            paint.extend(self.folio_paint(folio, number, window));
+        paint
+    }
+
+    fn spread_paint(
+        &self,
+        at: Position,
+        chrome: f32,
+        guide: Option<(Guide, f32)>,
+        marked: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<Paint> {
+        let band = guide.and_then(|(guide, strength)| {
+            let mut lines = self.leaf_lines(at);
+            let first = lines.next()?;
+            let (leaf, line) = match guide {
+                Guide::At(offset) if !(first.1.start..first.1.end).contains(&offset) => lines
+                    .find(|(_, line)| (line.start..line.end).contains(&offset))
+                    .unwrap_or(first),
+                _ => first,
+            };
+            Some((leaf, self.band(line, strength)))
+        });
+        let mut paint = Vec::new();
+        let mut band = band;
+        for (leaf, dx) in self.leaves(at) {
+            let band = if band.as_ref().is_some_and(|(at, _)| *at == leaf) {
+                band.take().map(|(_, band)| band)
+            } else {
+                None
+            };
+            let mark = self
+                .mark
+                .as_ref()
+                .filter(|(spine, _)| marked && *spine == leaf.spine)
+                .map(|(_, range)| range.clone());
+            let mut page = self.page_paint(leaf, band, mark, 0..usize::MAX, window, cx);
+            let reading = Locator {
+                spine_index: leaf.spine,
+                char_offset: self.page(leaf).map_or(0, |page| page.start),
+            };
+            let number = self.page_number(reading);
+            if self.spread {
+                page.extend(self.spread_folio(leaf, dx > 0.0, chrome, number, window));
+            } else if chrome < 1.0 {
+                page.extend(self.folio_paint(1.0 - chrome, number, window));
+            }
+            if dx != 0.0 {
+                let scale = window.scale_factor();
+                let dx = (dx * scale).round() / scale;
+                for item in &mut page {
+                    item.shift_x(dx);
+                }
+            }
+            paint.extend(page);
+        }
+        paint
+    }
+
+    fn spread_folio(
+        &self,
+        at: Position,
+        right: bool,
+        chrome: f32,
+        number: Option<usize>,
+        window: &Window,
+    ) -> Vec<Paint> {
+        let width = self.leaf_width();
+        let bottom = self.page_height - 32.0;
+        let title = if right {
+            self.toc
+                .iter()
+                .rfind(|(_, spine)| *spine <= at.spine)
+                .map_or(&self.title, |(title, _)| title)
+        } else {
+            self.notice
+                .as_ref()
+                .map_or(&self.title, |(notice, _)| notice)
+        };
+        let mut paint = Vec::new();
+        let muted = self.theme().muted();
+        if !right || chrome < 1.0 {
+            let alpha = if right { 1.0 - chrome } else { 1.0 };
+            paint.extend(centered_glyphs(
+                title,
+                HEADER_Y,
+                width,
+                Rgba { a: alpha, ..muted },
+                window,
+            ));
+        }
+        if right
+            && chrome > 0.0
+            && let Some(pages) = self.chapter_pages(at.spine)
+        {
+            let remaining = pages.saturating_sub(at.page + 1);
+            let label = if remaining == 1 {
+                "{0} page left in chapter"
+            } else {
+                "{0} pages left in chapter"
+            };
+            let status = tr_numbers(label, &[remaining]);
+            paint.extend(centered_glyphs(
+                &status,
+                HEADER_Y,
+                width,
+                Rgba { a: chrome, ..muted },
+                window,
+            ));
+        }
+        if let Some(number) = number {
+            if chrome < 1.0 {
+                paint.extend(centered_glyphs(
+                    &number.to_string(),
+                    bottom,
+                    width,
+                    Rgba {
+                        a: 1.0 - chrome,
+                        ..muted
+                    },
+                    window,
+                ));
+            }
+            if chrome > 0.0
+                && let Some(total) = self.total_pages()
+            {
+                let position = tr_numbers("{0} of {1}", &[number, total]);
+                paint.extend(centered_glyphs(
+                    &position,
+                    bottom,
+                    width,
+                    Rgba { a: chrome, ..muted },
+                    window,
+                ));
+            }
         }
         paint
     }
@@ -1974,7 +2204,7 @@ impl Reader {
         if let Some(number) = number {
             paint.extend(centered_glyphs(
                 &number.to_string(),
-                FOLIO_Y,
+                FOLIO_Y.max(self.page_height - 50.0),
                 self.page_width,
                 muted,
                 window,
@@ -2015,7 +2245,7 @@ impl Reader {
 
     /// 引导条和压暗：`band` 在 `page` 上，这一页下移 `dy` 画；`veil` 是要压暗的纵向范围，引导条那一行除外。
     fn band_paint(&self, page: &Page, band: &Band, dy: f32, veil: Range<f32>) -> Vec<Paint> {
-        let width = self.page_width;
+        let width = self.leaf_width();
         let (top, bottom) = (band.top + dy, band.bottom + dy);
         let mut paint = Vec::new();
         // 盖一层半透明的底色，字和插图一起朝底色褪去；页眉、页码不在正文区里，不受影响。
@@ -2129,7 +2359,7 @@ impl Reader {
             ]
             .into_iter()
             .flatten()
-            .map(|at| (at, 0..usize::MAX))
+            .flat_map(|at| self.leaves(at).map(|(leaf, _)| (leaf, 0..usize::MAX)))
             .collect()
         };
         let mut paint = Vec::new();
@@ -2189,7 +2419,7 @@ impl Reader {
                 .as_ref()
                 .filter(|(spine, _)| *spine == at.spine)
                 .map(|(_, range)| range.clone());
-            let paint = self.page_paint(at, 0.0, None, mark, text, window, cx);
+            let paint = self.page_paint(at, None, mark, text, window, cx);
             layers.push(page_view(0.0, y - top, width, extent(page), paint));
         }
         if strength > 0.0
@@ -2442,52 +2672,29 @@ impl Render for Reader {
             Some(guide) => (eased, guide),
             None => (1.0 - eased, self.guide_toggled.1),
         };
-        let band = |line: Option<&PageLine>| (strength > 0.0).then_some(self.band(line?, strength));
-        // 翻页时滑进滑出的那一页，引导条停在翻过去后它会在的地方：上一页的末行，下一页的首行。
-        let text_lines = |at: Position| {
-            self.page(at)
-                .into_iter()
-                .flat_map(|page| page.lines.iter().filter(|line| line.start < line.end))
-        };
+        let guide_at = |guide| (strength > 0.0).then_some((guide, strength));
         let mut pages = Vec::new();
         if !self.scrolling {
-            pages.push((
-                self.at,
-                offset,
-                band(self.page(self.at).and_then(|page| guided_line(page, guide))),
-            ));
+            pages.push((self.at, offset, guide));
         }
         if offset > 0.0
             && let Some(previous) = self.step(self.at, false)
         {
-            pages.push((previous, offset - width, band(text_lines(previous).last())));
+            pages.push((previous, offset - width, self.last_line_guide(previous)));
         }
         if offset < 0.0
             && let Some(next) = self.step(self.at, true)
         {
-            pages.push((next, offset + width, band(text_lines(next).next())));
+            pages.push((next, offset + width, Guide::Pending));
         }
         // Fast Fade：淡出的那一页垫在下面，新的一页连同底色按进度盖上来。
         let mut fading_in = None;
         if let Some((from, from_guide, started)) = faded.filter(|_| !self.scrolling) {
             let progress = now.duration_since(started).as_secs_f32() / FAST_FADE.as_secs_f32();
             fading_in = Some((pages.remove(0), progress));
-            pages = vec![(
-                from,
-                0.0,
-                band(
-                    self.page(from)
-                        .and_then(|page| guided_line(page, from_guide)),
-                ),
-            )];
+            pages = vec![(from, 0.0, from_guide)];
         }
         let folio = 1.0 - chrome;
-        let mark_on = |at: Position| {
-            self.mark
-                .as_ref()
-                .filter(|(spine, _)| *spine == at.spine)
-                .map(|(_, range)| range.clone())
-        };
         let scroll_view = self
             .scrolling
             .then(|| self.scroll_view(folio, strength, guide, window, cx));
@@ -2514,15 +2721,13 @@ impl Render for Reader {
             .overflow_hidden()
             .bg(theme.background())
             .child(div().absolute().size_full().opacity(text_opacity).children(
-                pages.into_iter().map(|(at, dx, band)| {
-                    let paint =
-                        self.page_paint(at, folio, band, mark_on(at), 0..usize::MAX, window, cx);
+                pages.into_iter().map(|(at, dx, guide)| {
+                    let paint = self.spread_paint(at, chrome, guide_at(guide), true, window, cx);
                     page_view(dx, 0.0, width, height, paint)
                 }),
             ))
-            .children(fading_in.map(|((at, dx, band), progress)| {
-                let paint =
-                    self.page_paint(at, folio, band, mark_on(at), 0..usize::MAX, window, cx);
+            .children(fading_in.map(|((at, dx, guide), progress)| {
+                let paint = self.spread_paint(at, chrome, guide_at(guide), true, window, cx);
                 div()
                     .absolute()
                     .size_full()
@@ -2706,6 +2911,21 @@ enum Paint {
     },
 }
 
+impl Paint {
+    fn shift_x(&mut self, dx: f32) {
+        match self {
+            Self::Image { rect, .. } | Self::Quad { rect, .. } | Self::Shadow { rect, .. } => {
+                rect.x += dx
+            }
+            Self::Glyphs { glyphs, .. } => {
+                for (_, x, _) in glyphs {
+                    *x += dx;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Fill {
     Solid(Rgba),
@@ -2868,12 +3088,6 @@ fn line_top(page: &Page, offset: usize) -> f32 {
         .map_or(0.0, |line| line.top)
 }
 
-fn page_for(pages: &[Page], offset: usize) -> usize {
-    pages
-        .partition_point(|page| page.start <= offset)
-        .saturating_sub(1)
-}
-
 /// Line Guide 在一页上的样子：引导条框住的那一行，盖在其余正文上的颜色，和开关过渡中的显现程度。
 struct Band {
     top: f32,
@@ -2881,18 +3095,6 @@ struct Band {
     line: Range<usize>,
     veil: Rgba,
     strength: f32,
-}
-
-/// 引导条在这一页上停的那一行：含引导偏移的那一行，不在这一页上（或还没落位）时是第一行。没有字的行不算。
-fn guided_line(page: &Page, guide: Guide) -> Option<&PageLine> {
-    let mut lines = page.lines.iter().filter(|line| line.start < line.end);
-    let first = lines.clone().next();
-    match guide {
-        Guide::Pending => first,
-        Guide::At(offset) => lines
-            .find(|line| (line.start..line.end).contains(&offset))
-            .or(first),
-    }
 }
 
 /// 在后台线程读出一章、排版。`folio_spec` 是数页码用的翻页排法，和 `spec` 一样时为 None。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。

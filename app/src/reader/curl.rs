@@ -42,6 +42,7 @@ pub(super) struct Curl {
     installed: Option<[Option<u64>; 3]>,
     /// 一次卷页从开始到撤下浮层之间。
     busy: bool,
+    generation: usize,
     hide_in: Option<u8>,
     /// 还没开始的点按翻页，true 是往后翻。
     queue: VecDeque<bool>,
@@ -58,6 +59,7 @@ impl Curl {
             drawing: false,
             installed: None,
             busy: false,
+            generation: 0,
             hide_in: None,
             queue: VecDeque::new(),
             changed: now - FADE,
@@ -97,6 +99,10 @@ impl Reader {
             self.curl.queue.clear();
             self.curl.images.clear();
             self.curl.installed = None;
+            return;
+        }
+        if self.shown_generation != self.generation {
+            native::set_curl_capture(false);
             return;
         }
         if self.curl.busy {
@@ -216,6 +222,7 @@ impl Reader {
                 CurlTurn::Started => {
                     self.curl.queue.pop_front();
                     self.curl.busy = true;
+                    self.curl.generation = self.shown_generation;
                     self.curl.changed = Instant::now();
                     break;
                 }
@@ -236,28 +243,21 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Paint> {
-        let page = self.page(at);
-        let mut text_lines = page
-            .into_iter()
-            .flat_map(|page| page.lines.iter().filter(|line| line.start < line.end));
-        let line = match (self.guide, slot) {
-            (None, _) => None,
-            (Some(guide), 0) => page.and_then(|page| super::guided_line(page, guide)),
-            (Some(_), 1) => text_lines.next_back(),
-            (Some(_), _) => text_lines.next(),
-        };
-        let band = line.map(|line| self.band(line, 1.0));
-        let mark = self
-            .mark
-            .as_ref()
-            .filter(|(spine, _)| slot == 0 && *spine == at.spine)
-            .map(|(_, range)| range.clone());
-        self.page_paint(at, 1.0, band, mark, 0..usize::MAX, window, cx)
+        let guide = self.guide.map(|guide| {
+            let guide = match slot {
+                0 => guide,
+                1 => self.last_line_guide(at),
+                _ => super::Guide::Pending,
+            };
+            (guide, 1.0)
+        });
+        self.spread_paint(at, 0.0, guide, slot == 0, window, cx)
     }
 
     /// 手指拖起了一页：和拖动翻页一样收起界面栏。
     pub(super) fn curl_began(&mut self) {
         self.curl.busy = true;
+        self.curl.generation = self.shown_generation;
         self.curl.changed = Instant::now();
         if self.overlay == Overlay::Chrome {
             self.set_overlay(Overlay::None);
@@ -266,7 +266,7 @@ impl Reader {
 
     /// 卷页落定：翻过去了就换页、存进度。浮层几帧后撤下（`drive_curl`）。
     pub(super) fn curl_ended(&mut self, forward: bool, completed: bool) {
-        if completed {
+        if completed && self.curl.generation == self.generation {
             self.land(forward);
             self.save_progress();
         }

@@ -135,3 +135,40 @@ epub("undetermined-language", "A Light Across the Harbour", "Mara Quill", (52, 7
      "He fetched his coat and went down to the quay, where the fishermen were "
      "already tying their lines in the fading light.</p>"),
 ], "", "und")
+
+window_chapters = []
+for name, title, cargo in [
+    ("Nora", "Out on the Breakwater", "a crate of spare lamps"),
+    ("Ellis", "The Morning Ferry", "two sacks of letters"),
+    ("Rina", "Back at the Quay", "a parcel wrapped in blue cloth"),
+]:
+    paragraphs = [
+        f"{name} reached the harbour as the lamps along the quay came on. Out beyond the "
+        "breakwater, the pilot boat was making a slow turn into the wind. Its green light "
+        "appeared, vanished behind the swell, and appeared again.",
+        f"She had come to collect {cargo}, but the harbour office was locked. The lock "
+        "was cold and slick with spray. In the window, a note asked late visitors to wait "
+        "by the steps, where they could be seen from the water.",
+        "At the head of the steps there was a narrow bench. Someone had set a glass jar on "
+        "it to catch rainwater. In the last light she could see a feather turning slowly "
+        "inside the jar, as though the air were still moving down there.",
+        f"‘That boat won't come in until the tide turns,’ said the watchman. {name} asked "
+        "how long they would have to wait. He looked at the bright stripe of water running "
+        "past the pilings and said they had time to put the kettle on.",
+        "The office was warmer than she expected. It smelled of wet rope and orange peel. "
+        "A map on the far wall showed the old pier, built where there was now open water. "
+        "The watchman put a finger on the empty space and told her the pier's name.",
+        f"{name} found her mother's handwriting in the harbour ledger. She knew it by the "
+        "long stroke at the end of every name. The ink had faded where the sun reached the "
+        "table, but there was enough of it left to read the date.",
+        "A gull settled on the windowsill and peered into the room until the kettle began "
+        "to whistle. Outside, the deckhand was already on the steps, shaking the water "
+        "from his sleeves. He said they could unload before the rain set in again.",
+        "They carried the last of the cargo up together. On the way back from the stairs, "
+        "she stopped to listen. The tide had turned while they worked. There was no longer "
+        "any sound of water against the pilings.",
+    ]
+    window_chapters.append((title, f"<h1>{title}</h1>" + "".join(
+        f"<p>{paragraph}</p>" for paragraph in paragraphs * 3)))
+epub("window-layout", "The Harbour Ledger", "Mara Quill", (43, 71, 92),
+     window_chapters, "", "en")
