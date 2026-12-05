@@ -73,6 +73,7 @@ const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
 const FADE: Duration = Duration::from_millis(220);
 /// 状态提示（Bookmark: Added、Line Guide: On）显现多久才开始淡出，量自录屏第 17.6–20.7 秒。
 const NOTICE: Duration = Duration::from_millis(3000);
+const BACK_TIMEOUT: Duration = Duration::from_secs(8);
 /// 换主题时正文先淡出、空一会儿、再以新主题淡入，量自录屏第 52.3–52.8 秒（清单 P14）。
 const RESTYLE_OUT: Duration = Duration::from_millis(100);
 const RESTYLE_GAP: Duration = Duration::from_millis(150);
@@ -239,6 +240,7 @@ pub struct Reader {
     overlay_from: Overlay,
     overlay_changed: Instant,
     scrub_page: Option<usize>,
+    back: Option<(Locator, Task<()>)>,
     theme: usize,
     /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
     restyle: Option<(Instant, usize)>,
@@ -394,6 +396,7 @@ impl Reader {
             overlay_from: Overlay::None,
             overlay_changed: now,
             scrub_page: None,
+            back: None,
             theme,
             restyle: None,
             font_step,
@@ -651,13 +654,29 @@ impl Reader {
         }
     }
 
-    /// 跳到书里某处。那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
-    fn jump_to(&mut self, locator: Locator) {
+    fn jump_to(&mut self, locator: Locator, cx: &mut Context<Self>) {
+        if locator != self.anchor {
+            let timeout = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BACK_TIMEOUT).await;
+                let _ = this.update(cx, |reader, cx| {
+                    reader.back = None;
+                    cx.notify();
+                });
+            });
+            self.back = Some((self.anchor, timeout));
+        }
+        self.relocate(locator);
+    }
+
+    /// 那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
+    fn relocate(&mut self, locator: Locator) {
         // 跳走了，跳之前记着的点按不再翻。
         self.waiting.clear();
         #[cfg(target_os = "ios")]
         self.clear_queued_curls();
         self.mark = None;
+        self.scrub_page = None;
+        self.turn.drag = None;
         self.anchor = locator;
         self.place();
         self.turn.offset = 0.0;
@@ -962,6 +981,7 @@ impl Reader {
         };
         self.go_to(next);
         self.mark = None;
+        self.back = None;
         // 往回翻时引导条接着读的顺序停在上一页的末行。
         if !forward
             && self.guide.is_some()
@@ -1069,6 +1089,7 @@ impl Reader {
         let shift =
             (bottom - (self.page_height - CONTENT_BOTTOM)).max(0.0) + (top - CONTENT_TOP).min(0.0);
         if self.scrolling && shift != 0.0 {
+            self.back = None;
             self.scroll.positioned = false;
             self.scroll.y += shift;
             self.scroll.velocity = 0.0;
@@ -1211,6 +1232,10 @@ impl Reader {
 
     /// 手指拖着正文走 `delta` 点（正数朝书的后面）。越过书的两头时照 UIScrollView 越拉越紧。
     fn drag_scroll(&mut self, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
+        self.back = None;
         let over = if self.scroll.positioned {
             0.0
         } else {
@@ -1304,7 +1329,7 @@ impl Reader {
     fn touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) {
         let now = Instant::now();
         let x = f32::from(event.position.x);
-        if self.scrub_touch(event) {
+        if self.scrub_touch(event, cx) {
             cx.notify();
             return;
         }
@@ -1433,7 +1458,7 @@ impl Reader {
                     self.long_press(Press::Ended, event.position);
                 } else if !drag.moved {
                     if !drag.stopped {
-                        self.tap(drag.start_x, drag.start_y);
+                        self.tap(drag.start_x, drag.start_y, cx);
                     }
                 } else if self.scrolling {
                     // 松手时手指的速度原样交给惯性滚动（手指往上推，正文朝书的后面走）。
@@ -1517,7 +1542,7 @@ impl Reader {
     /// （录屏没有演示 Scroll，照 Apple 图书滚动时不按页翻的做法）。
     /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；
     /// 点下面或右页边，下移一行；点在引导条上，显示或收起界面栏。界面栏不因此收起（录屏第 19.7–21.7 秒）。
-    fn tap(&mut self, x: f32, y: f32) {
+    fn tap(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         // 选区开着时点哪里都只是去掉选区（录屏第 100.5–103.5 秒）；点在高亮上出它的颜色条，不翻页。
         #[cfg(target_os = "ios")]
         if self.selecting.is_some() {
@@ -1530,7 +1555,7 @@ impl Reader {
         }
         // 书内链接（目录页的章名、注释号）点了就跳过去，各种翻页方式都一样（Apple 图书也是）。
         if let Some(locator) = self.link_at(x, y) {
-            self.jump_to(locator);
+            self.jump_to(locator, cx);
             return;
         }
         if let Some((top, bottom)) = self.guided_band() {

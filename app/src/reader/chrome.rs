@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use gpui::{
-    Bounds, FontWeight, IntoElement, Pixels, Rgba, SharedString, TouchDragEvent, TouchPhase,
-    bounds, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, FontWeight, IntoElement, Pixels, Rgba, SharedString, TouchDragEvent,
+    TouchPhase, bounds, div, point, prelude::*, px, rgb, size,
 };
 
 use lectio_core::flow::Locator;
@@ -46,7 +46,7 @@ impl Reader {
         })
     }
 
-    pub(super) fn scrub_touch(&mut self, event: &TouchDragEvent) -> bool {
+    pub(super) fn scrub_touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) -> bool {
         if event.phase == TouchPhase::Started {
             if self.turn.drag.is_some()
                 || !self
@@ -89,10 +89,13 @@ impl Reader {
         for (spine_index, starts) in self.folios.iter().enumerate() {
             let Some(starts) = starts else { break };
             if let Some(&char_offset) = starts.get(index) {
-                self.jump_to(Locator {
-                    spine_index,
-                    char_offset,
-                });
+                self.jump_to(
+                    Locator {
+                        spine_index,
+                        char_offset,
+                    },
+                    cx,
+                );
                 break;
             }
             index -= starts.len();
@@ -195,6 +198,7 @@ impl Reader {
                 | Event::PagePress(..)
                 | Event::Jump(..)
                 | Event::OpenHit(..)
+                | Event::ReturnFromJump
         ) {
             crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
         }
@@ -281,9 +285,15 @@ impl Reader {
                 }
             }
             Event::Jump(target) => {
-                self.jump_to(target);
+                self.jump_to(target, cx);
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
+            }
+            Event::ReturnFromJump => {
+                if let Some((locator, _)) = self.back.take() {
+                    self.clear_selection();
+                    self.relocate(locator);
+                }
             }
             Event::DeleteBookmarks(locators) => {
                 match self.library.remove_bookmarks(&self.book_id, &locators) {
@@ -339,7 +349,7 @@ impl Reader {
             Event::ClearRecentSearches => self.search.recent.clear(),
             // 录屏里没点过结果：照系统的做法关面板、跳到那一页、把命中标出来，再开面板时查询和结果还在。
             Event::OpenHit(target, end) => {
-                self.jump_to(target);
+                self.jump_to(target, cx);
                 self.mark = Some((target.spine_index, target.char_offset..end));
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
@@ -360,7 +370,7 @@ impl Reader {
             Event::CloseBook => cx.emit(super::CloseBook),
             Event::CurlBegan => self.curl_began(),
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
-            Event::PageTap(x, y) => self.tap(x, y),
+            Event::PageTap(x, y) => self.tap(x, y, cx),
             Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
         }
         cx.notify();
@@ -496,6 +506,18 @@ impl Reader {
                 MORE_BUTTON,
             ),
             scrub: self.scrub_bounds(),
+            back: self
+                .back
+                .as_ref()
+                .filter(|_| !self.overlay.is_sheet() && !self.curl_in_flight())
+                .and_then(|(locator, _)| {
+                    let page = self.page_number(*locator)?;
+                    let frame = bounds(
+                        point(px(16.0), px(height - 54.0)),
+                        size(px(160.0), px(38.0)),
+                    );
+                    Some((frame, page))
+                }),
             opacity: controls,
             bookmark_opacity: bookmark,
             bookmarked: self.is_bookmarked(),

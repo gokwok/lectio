@@ -50,7 +50,7 @@ impl Reader {
             let Ok(resume) = this.update(cx, |reader, cx| {
                 let _ = log.write_all(reader.probe_fonts(cx).as_bytes());
                 let resume = reader.anchor;
-                reader.jump_to(Locator {
+                reader.relocate(Locator {
                     spine_index: 2,
                     char_offset: 0,
                 });
@@ -91,7 +91,7 @@ impl Reader {
                 ms.len()
             );
             let _ = this.update(cx, |reader, cx| {
-                reader.jump_to(resume);
+                reader.relocate(resume);
                 cx.notify();
             });
             let _ = writeln!(log, "done");

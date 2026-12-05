@@ -75,6 +75,10 @@ impl Reader {
         self.curl.queue.clear();
     }
 
+    pub(super) fn curl_in_flight(&self) -> bool {
+        self.curl.busy && self.curl.hide_in.is_none()
+    }
+
     /// 每帧调用：卷页落定后撤下浮层；备好当前页和前后两页的整页图交给翻页控制器；排着的点按翻页挨个开始。
     pub(super) fn drive_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(frames) = self.curl.hide_in {
@@ -273,11 +277,7 @@ impl Reader {
     /// 右上角的书签按钮跟着卷页：卷起时随离开的那页淡出，落定后在新的一页上淡入。
     pub(super) fn curl_bookmark(&self, now: Instant) -> f32 {
         let t = (now.duration_since(self.curl.changed).as_secs_f32() / FADE.as_secs_f32()).min(1.0);
-        if self.curl.busy && self.curl.hide_in.is_none() {
-            1.0 - t
-        } else {
-            t
-        }
+        if self.curl_in_flight() { 1.0 - t } else { t }
     }
 
     pub(super) fn curl_fading(&self, now: Instant) -> bool {
