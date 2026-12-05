@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::epub::Epub;
 use crate::flow::Locator;
+use crate::mobi;
 use crate::selection::Selection;
 
 /// 本机书库：一个目录，里面是 SQLite 文件 `library.sqlite`、导入的书 `Books/<id>.epub` 和抽出来的封面
@@ -408,9 +409,9 @@ pub fn book_id(path: &Path) -> Result<String> {
 fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let parent = path.parent().context("目标文件没有所在目录")?;
     std::fs::create_dir_all(parent)?;
-    let part = path.with_extension("part");
+    let part = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
     write(&part)?;
-    std::fs::rename(&part, path)?;
+    part.persist(path)?;
     Ok(())
 }
 
@@ -633,53 +634,96 @@ impl Library {
                  PRIMARY KEY (book_id, spine_index, start_offset, end_offset)
              );",
         )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kindle_imports (
+                 source_id TEXT PRIMARY KEY,
+                 book_id TEXT NOT NULL UNIQUE REFERENCES books(id) ON DELETE CASCADE
+             ) WITHOUT ROWID;",
+        )?;
         Ok(Library { db, root })
     }
 
-    /// 把一本 EPUB 导入书库：拷成 `Books/<id>.epub`，抽出封面，写进 books 表，返回书的 id。
+    /// 把一本书导入书库：保存为 EPUB `Books/<id>.epub`，抽出封面，写进 books 表，返回书的 id。
     /// 同一本书导入几次、上次导到一半中断，结果都一样：文件先写临时名再改名，已有的不重写；
     /// 已在书库里的书只更新元数据，进度、加入时间、分类都不动。
     pub fn import(&self, source: &Path, now: i64) -> Result<String> {
-        self.import_epub(source, now, None)
+        self.import_book(source, now, None)
     }
 
     pub fn import_store(&self, source: &Path, now: i64, edition: &StoreEdition) -> Result<String> {
-        let existing: Option<(String, Option<String>)> = self
+        let existing: Option<(String, Option<String>, String)> = self
             .db
             .query_row(
-                "SELECT id, file FROM books WHERE store_id = ?1 AND store_hash = ?2",
+                "SELECT books.id, file, COALESCE(kindle_imports.source_id, books.id)
+                 FROM books LEFT JOIN kindle_imports ON kindle_imports.book_id = books.id
+                 WHERE store_id = ?1 AND store_hash = ?2",
                 params![edition.id as i64, edition.hash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((id, file)) = existing {
+        if let Some((id, file, source_id)) = existing {
             if file.is_some() {
                 return Ok(id);
             }
-            if book_id(source)? != id {
+            if book_id(source)? != source_id {
                 bail!("The downloaded edition differs from the saved copy.");
             }
         }
-        self.import_epub(source, now, Some(edition))
+        self.import_book(source, now, Some(edition))
     }
 
-    fn import_epub(
+    fn import_book(
         &self,
         source: &Path,
         now: i64,
         edition: Option<&StoreEdition>,
     ) -> Result<String> {
-        // 先解析，不是 EPUB 的文件不进书库。
-        let mut epub = Epub::open(source)?;
-        let id = book_id(source)?;
+        let kindle = mobi::is_kindle(source)?;
+        let source_id = book_id(source)?;
+        let (id, mut epub) = if kindle {
+            let previous: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT book_id FROM kindle_imports WHERE source_id = ?1",
+                    [&source_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let saved = previous
+                .as_ref()
+                .map(|id| self.root.join(format!("Books/{id}.epub")));
+            if let Some((id, path)) = previous
+                .as_ref()
+                .zip(saved)
+                .filter(|(_, path)| path.exists())
+            {
+                (id.clone(), Epub::open(&path)?)
+            } else {
+                let directory = self.root.join("Books");
+                std::fs::create_dir_all(&directory)?;
+                let part = tempfile::NamedTempFile::new_in(&directory)?.into_temp_path();
+                mobi::convert(source, &part, &source_id)?;
+                let epub = Epub::open(&part)?;
+                // The reader identifies a book by the bytes of the EPUB it opens.
+                let id = book_id(&part)?;
+                if previous.is_some_and(|previous| previous != id) {
+                    bail!("The converted edition differs from the saved copy.");
+                }
+                part.persist(directory.join(format!("{id}.epub")))?;
+                (id, epub)
+            }
+        } else {
+            let epub = Epub::open(source)?;
+            let destination = self.root.join(format!("Books/{source_id}.epub"));
+            if !destination.exists() {
+                write_atomically(&destination, |part| {
+                    std::fs::copy(source, part)?;
+                    Ok(())
+                })?;
+            }
+            (source_id.clone(), epub)
+        };
         let file = format!("Books/{id}.epub");
-        let destination = self.root.join(&file);
-        if !destination.exists() {
-            write_atomically(&destination, |part| {
-                std::fs::copy(source, part)?;
-                Ok(())
-            })?;
-        }
         let cover = match epub.cover_image.clone() {
             Some(href) => {
                 let extension = Path::new(&href)
@@ -704,7 +748,8 @@ impl Library {
         } else {
             epub.title.clone()
         };
-        self.db.execute(
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
             "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
                                 spine_index, char_offset, progress, finished_at, manual_order,
                                 store_id, store_hash, managed_download)
@@ -729,6 +774,13 @@ impl Library {
                 edition.map(|edition| edition.hash.as_str()),
             ],
         )?;
+        if kindle {
+            transaction.execute(
+                "INSERT OR IGNORE INTO kindle_imports (source_id, book_id) VALUES (?1, ?2)",
+                params![source_id, id],
+            )?;
+        }
+        transaction.commit()?;
         Ok(id)
     }
 

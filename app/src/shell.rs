@@ -17,6 +17,9 @@ use lectio_core::library::{
     ReadingGoals, ShellState, Sort, Tab,
 };
 
+#[cfg(target_os = "ios")]
+use lectio_core::mobi::{DRM_MESSAGE, DrmProtected};
+
 use crate::localization::tr;
 use crate::reader::{CloseBook, Reader, unix_now};
 
@@ -118,6 +121,8 @@ pub struct Shell {
     probe_log: Option<PathBuf>,
     /// 书库本身打不开时显示的说明。
     error: Option<SharedString>,
+    #[cfg(target_os = "ios")]
+    protected_import: Option<String>,
 }
 
 impl Shell {
@@ -158,6 +163,8 @@ impl Shell {
             reading: None,
             probe_log,
             error: None,
+            #[cfg(target_os = "ios")]
+            protected_import: None,
         };
         shell.import(imports);
         shell.refresh();
@@ -201,7 +208,7 @@ impl Shell {
                 let result = self
                     .library
                     .import_store(path.as_ref(), unix_now(), &edition);
-                crate::tabs::store_download_finished(&edition, result.as_ref().ok().cloned());
+                crate::tabs::store_download_finished(&edition, &result);
                 result.map(|_| ())
             }
             ShellEvent::SetView(view) => {
@@ -298,6 +305,15 @@ impl Shell {
         for path in paths {
             if let Err(error) = self.library.import(&path, now) {
                 eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
+                #[cfg(target_os = "ios")]
+                if error.is::<DrmProtected>() && self.protected_import.is_none() {
+                    self.protected_import = Some(
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
             }
             let in_inbox = path
                 .parent()
@@ -640,6 +656,20 @@ impl Render for Shell {
                 .filter(|_| self.reader.is_some()),
             &self.shelf,
         );
+        #[cfg(target_os = "ios")]
+        if self.protected_import.is_some() {
+            window.request_animation_frame();
+            _cx.defer_in(window, |shell, _, _| {
+                if let Some(book) = &shell.protected_import
+                    && crate::tabs::try_alert(
+                        &tr("Can't Open “{0}”").replace("{0}", book),
+                        &tr(DRM_MESSAGE),
+                    )
+                {
+                    shell.protected_import = None;
+                }
+            });
+        }
         if let Some((reader, _)) = &self.reader {
             return div().size_full().child(reader.clone());
         }
@@ -648,7 +678,7 @@ impl Render for Shell {
             if cfg!(target_os = "ios") {
                 SharedString::default()
             } else {
-                tr("The library is empty. Use LECTIO_BOOK to open an EPUB.").into()
+                tr("The library is empty. Use LECTIO_BOOK to open a book.").into()
             }
         });
         let background = match window.appearance() {

@@ -12,27 +12,31 @@ use lectio_core::library::{Book, Collection, CollectionKind, LibraryView, Sort};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
-    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    define_class, msg_send, sel,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGContext, CGInterpolationQuality};
 use objc2_foundation::{NSArray, NSIndexPath, NSInteger, NSString, NSURL};
 use objc2_ui_kit::{
     NSIndexPathUIKitAdditions, NSTextAlignment, UIAction, UIActivityViewController, UIAlertAction,
     UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIBarButtonItem,
-    UIBarButtonItemStyle, UIBarButtonSystemItem, UIButton, UIButtonConfiguration, UICollectionView,
-    UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
+    UIBarButtonItemStyle, UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration,
+    UICollectionView, UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
     UICollectionViewFlowLayout, UIColor, UIContentUnavailableConfiguration,
-    UIContentUnavailableView, UIContextMenuConfiguration, UIEdgeInsets, UIFontWeightRegular,
-    UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UIImage, UIImageView, UILongPressGestureRecognizer, UIMenu,
-    UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions,
-    UIScrollView, UIScrollViewDelegate, UIView, UIViewAutoresizing, UIViewContentMode,
+    UIContentUnavailableView, UIContextMenuConfiguration, UIControl, UIControlEvents, UIEdgeInsets,
+    UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
+    UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
+    UIGraphicsImageRendererFormat, UIImage, UIImageView, UILabel, UILongPressGestureRecognizer,
+    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
+    UIMenuOptions, UIPreviewParameters, UIPreviewTarget, UIScrollView, UIScrollViewDelegate,
+    UITargetedPreview, UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode,
     UIViewController,
 };
 
 use crate::collections::collection_title;
 use crate::localization::{tr, tr_numbers};
-use crate::native::{action, label, symbol};
+use crate::native::{action, label, serif_font, symbol};
 use crate::shell::{Shelf, ShellEvent, localized_fields};
 use crate::tabs::{
     collapse_inline_title, emit, open_book_from_cover, pick_books, show_collections, top_controller,
@@ -47,7 +51,6 @@ const COVER_RATIO: CGFloat = 1.5;
 const CAPTION: CGFloat = 40.0;
 const ROW_GAP: CGFloat = 48.0;
 const GRID_TOP: CGFloat = 34.0;
-const COVER_RADIUS: CGFloat = 3.0;
 // 列表量自新录屏 31.0 秒（`f031000.png`、`crops/list_rows.png`）：行距 106；缩略图 x 32–83、高约 78，
 // 顶边比网格的封面高 22；书名、作者、进度的中心在行顶下 22、37、57，左缘 x 96；"…"中心 x 400、
 // 和进度同高；分隔线在行顶下 89，x 32–408。
@@ -224,7 +227,7 @@ impl LibraryList {
             ))));
         } else {
             configuration.setSecondaryText(Some(&NSString::from_str(&tr(
-                "EPUB books you import or open in Lectio appear here.",
+                "Books you import or open in Lectio appear here.",
             ))));
             let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
             button.setTitle(Some(&NSString::from_str(&tr("Import Books"))));
@@ -271,6 +274,7 @@ impl LibraryList {
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
     /// 多选态下已经不在这一页的书从选中里去掉。
     pub fn show(&self, shelf: Rc<Shelf>) {
+        let before = self.source.with_books(|books| books.to_vec());
         let mut current = self.source.ivars().shelf.borrow_mut();
         let previous = current.replace(shelf.clone());
         drop(current);
@@ -305,6 +309,9 @@ impl LibraryList {
         if books_unchanged {
             return;
         }
+        let same_layout = previous
+            .as_ref()
+            .is_some_and(|previous| previous.view == shelf.view && previous.sort == shelf.sort);
         if previous.is_none_or(|previous| previous.view != shelf.view) {
             self.lay_out(shelf.view);
         }
@@ -316,7 +323,58 @@ impl LibraryList {
         }
         self.source.update_chrome();
         self.empty.setHidden(!ids.is_empty());
-        self.grid.reloadData();
+        let removed: Vec<usize> = (0..before.len())
+            .filter(|&index| !ids.contains(&before[index].id))
+            .collect();
+        let inserted: Vec<usize> = (0..ids.len())
+            .filter(|&index| !before.iter().any(|book| book.id == ids[index]))
+            .collect();
+        let kept_before = before
+            .iter()
+            .map(|book| &book.id)
+            .filter(|id| ids.contains(id));
+        let kept_after = ids
+            .iter()
+            .filter(|id| before.iter().any(|book| &book.id == *id));
+        // 增删书时让格子用系统的插入、删除动画让位；顺序变了或网格还没算过行数（数目对不上）就整体重载，
+        // 不然 performBatchUpdates 会因前后数目不符直接崩。
+        let animate = same_layout
+            && self.grid.window().is_some()
+            && (!removed.is_empty() || !inserted.is_empty())
+            && kept_before.eq(kept_after)
+            && self.grid.numberOfItemsInSection(0) == before.len() as NSInteger;
+        if !animate {
+            self.grid.reloadData();
+            return;
+        }
+        let paths = |indices: &[usize]| {
+            let paths: Vec<Retained<NSIndexPath>> = indices
+                .iter()
+                .map(|&index| NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0))
+                .collect();
+            NSArray::from_retained_slice(&paths)
+        };
+        let changed: Vec<usize> = (0..ids.len())
+            .filter(|&index| {
+                self.source.with_books(|books| {
+                    before
+                        .iter()
+                        .find(|book| book.id == books[index].id)
+                        .is_some_and(|book| book != &books[index])
+                })
+            })
+            .collect();
+        let grid = self.grid.clone();
+        let (gone, new) = (paths(&removed), paths(&inserted));
+        let updates = RcBlock::new(move || {
+            grid.deleteItemsAtIndexPaths(&gone);
+            grid.insertItemsAtIndexPaths(&new);
+        });
+        self.grid
+            .performBatchUpdates_completion(Some(&updates), None);
+        if !changed.is_empty() {
+            self.grid.reconfigureItemsAtIndexPaths(&paths(&changed));
+        }
     }
 
     fn lay_out(&self, view: LibraryView) {
@@ -449,6 +507,40 @@ define_class!(
             self.context_menu_at(view, indexes, point)
         }
 
+        #[unsafe(method_id(collectionView:contextMenuConfiguration:highlightPreviewForItemAtIndexPath:))]
+        fn menu_lift(
+            &self,
+            view: &UICollectionView,
+            _configuration: &UIContextMenuConfiguration,
+            index_path: &NSIndexPath,
+        ) -> Option<Retained<UITargetedPreview>> {
+            cover_preview(view, index_path)
+        }
+
+        #[unsafe(method_id(collectionView:contextMenuConfiguration:dismissalPreviewForItemAtIndexPath:))]
+        fn menu_drop(
+            &self,
+            view: &UICollectionView,
+            _configuration: &UIContextMenuConfiguration,
+            index_path: &NSIndexPath,
+        ) -> Option<Retained<UITargetedPreview>> {
+            cover_preview(view, index_path)
+        }
+
+        #[unsafe(method(collectionView:didHighlightItemAtIndexPath:))]
+        fn highlight(&self, view: &UICollectionView, index_path: &NSIndexPath) {
+            if let Some(cover) = cell_cover(view, index_path) {
+                press_cover(&cover, true);
+            }
+        }
+
+        #[unsafe(method(collectionView:didUnhighlightItemAtIndexPath:))]
+        fn unhighlight(&self, view: &UICollectionView, index_path: &NSIndexPath) {
+            if let Some(cover) = cell_cover(view, index_path) {
+                press_cover(&cover, false);
+            }
+        }
+
         #[unsafe(method(collectionView:didSelectItemAtIndexPath:))]
         fn select(&self, view: &UICollectionView, index_path: &NSIndexPath) {
             view.deselectItemAtIndexPath_animated(index_path, false);
@@ -470,9 +562,7 @@ define_class!(
                 None => false,
             };
             if !toggled {
-                if let Some(cover) = view.cellForItemAtIndexPath(index_path)
-                    .and_then(|cell| cell.contentView().viewWithTag(COVER))
-                {
+                if let Some(cover) = cell_cover(view, index_path) {
                     open_book_from_cover(&id, &cover);
                 } else {
                     emit(ShellEvent::OpenBook(id));
@@ -1346,6 +1436,47 @@ fn fill_cell(
     }
 }
 
+fn cell_cover(view: &UICollectionView, index_path: &NSIndexPath) -> Option<Retained<UIView>> {
+    view.cellForItemAtIndexPath(index_path)?
+        .contentView()
+        .viewWithTag(COVER)
+}
+
+/// 长按出菜单时只托起封面本身（按封面的圆角），不连带下面的进度和"…"。
+fn cover_preview(
+    view: &UICollectionView,
+    index_path: &NSIndexPath,
+) -> Option<Retained<UITargetedPreview>> {
+    let mtm = view.mtm();
+    let cover = cell_cover(view, index_path)?;
+    let container = cover.superview()?;
+    let image = cover.downcast::<UIImageView>().ok()?;
+    let bounds = image.bounds();
+    // 直接托起封面视图时，图层阴影会被拍成一块灰底露在封面右下方；用不带阴影的同图替身。
+    let stand_in = UIImageView::initWithImage(UIImageView::alloc(mtm), image.image().as_deref());
+    stand_in.setFrame(bounds);
+    stand_in.setContentMode(image.contentMode());
+    let outline = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+        bounds,
+        (bounds.size.width * 0.01).clamp(1.0, 2.5),
+    );
+    let parameters = UIPreviewParameters::new(mtm);
+    parameters.setVisiblePath(Some(&outline));
+    parameters.setShadowPath(Some(&outline));
+    parameters.setBackgroundColor(Some(&UIColor::clearColor()));
+    let target = UIPreviewTarget::initWithContainer_center(
+        UIPreviewTarget::alloc(mtm),
+        &container,
+        image.center(),
+    );
+    Some(UITargetedPreview::initWithView_parameters_target(
+        UITargetedPreview::alloc(mtm),
+        &stand_in,
+        &parameters,
+        &target,
+    ))
+}
+
 fn on_reorder_handle(view: &UICollectionView, index: &NSIndexPath, point: CGPoint) -> bool {
     view.cellForItemAtIndexPath(index)
         .and_then(|cell| cell.contentView().viewWithTag(REORDER_HANDLE))
@@ -1378,55 +1509,262 @@ fn check_badge(cover: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
     Retained::into_super(badge)
 }
 
-/// 封面按原比例放进 `frame`，底边和左边贴齐；没有封面时是一块写着书名的灰色。
+/// 封面按原比例放进 `frame`，底边和左边贴齐；没有封面时画一张写着书名和作者的封面。
 pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
-    let image = book.cover.as_ref().and_then(cover_image);
-    let view: Retained<UIView> = match image {
-        Some(image) => {
+    let art = book.cover.as_ref().and_then(cover_image);
+    let size = match &art {
+        Some(art) => {
             // SAFETY: 刚从文件读出的图片，尺寸随时可读。
-            let natural = unsafe { image.size() };
+            let natural = unsafe { art.size() };
             let scale = (frame.size.width / natural.width).min(frame.size.height / natural.height);
-            let size = CGSize::new(natural.width * scale, natural.height * scale);
-            let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
-            view.setFrame(CGRect::new(
-                CGPoint::new(
-                    frame.origin.x,
-                    frame.origin.y + frame.size.height - size.height,
-                ),
-                size,
-            ));
-            Retained::into_super(view)
+            CGSize::new(natural.width * scale, natural.height * scale)
         }
-        None => {
-            let view = UIView::initWithFrame(UIView::alloc(mtm), frame);
-            view.setBackgroundColor(Some(&UIColor::secondarySystemFillColor()));
-            let title = label(
-                &book.title,
-                if frame.size.width > 100.0 { 17.0 } else { 8.0 },
-                unsafe { UIFontWeightSemibold },
-                &UIColor::secondaryLabelColor(),
-                mtm,
-            );
-            title.setNumberOfLines(0);
-            let margin = frame.size.width / 14.0;
-            title.setFrame(CGRect::new(
-                CGPoint::new(margin, margin),
-                CGSize::new(
-                    frame.size.width - margin * 2.0,
-                    frame.size.height - margin * 2.0,
-                ),
-            ));
-            view.addSubview(&title);
-            view
-        }
+        None => frame.size,
     };
+    let key = (
+        book.cover
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&book.id)),
+        (size.width * 100.0) as i64,
+        (size.height * 100.0) as i64,
+    );
+    let image = FINISHED.with(|finished| {
+        if let Some(image) = finished.borrow().get(&key) {
+            return image.clone();
+        }
+        let art = art.unwrap_or_else(|| generated_art(book, size, mtm));
+        let image = finished_cover(&art, size);
+        finished.borrow_mut().insert(key, image.clone());
+        image
+    });
+    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+    view.setFrame(CGRect::new(
+        CGPoint::new(
+            frame.origin.x,
+            frame.origin.y + frame.size.height - size.height,
+        ),
+        size,
+    ));
     view.setTag(COVER);
+    shade_cover(&view, CGRect::new(CGPoint::new(0.0, 0.0), size));
+    Retained::into_super(view)
+}
+
+thread_local! {
+    // 做好的封面按（来源、尺寸）记着：同一本书在网格、列表、主页上尺寸不同，各画一次。
+    static FINISHED: RefCell<HashMap<(PathBuf, i64, i64), Retained<UIImage>>> =
+        RefCell::new(HashMap::new());
+}
+
+// 书脊量自新录屏 5.0 秒 176pt 宽的封面（深、浅两本一起解出黑白两层），80.0 秒商品页 180pt 宽的封面上
+// 位置相同，31.0 秒列表里 51pt 宽的缩略图按宽度等比缩小。每项是（离左缘的 pt，白为正、黑为负的不透明度）。
+// 录屏是 PQ HDR，强度按页面白和标签黑换算，只准到大致。
+const SPINE: [(CGFloat, CGFloat); 12] = [
+    (0.0, -0.22),
+    (1.3, -0.16),
+    (1.8, 0.1),
+    (2.3, 0.5),
+    (3.0, 0.2),
+    (5.3, 0.08),
+    (6.2, -0.06),
+    (7.0, -0.12),
+    (8.2, 0.0),
+    (9.5, 0.25),
+    (10.6, 0.08),
+    (12.0, 0.0),
+];
+const SPINE_COVER_WIDTH: CGFloat = 176.0;
+
+/// 照 Apple 图书把封面画好：`art` 按 `size`（已经是它的比例）缩到设备像素，高质量插值，
+/// 圆角、左边的书脊、一圈细边都画进图里。阴影不在图里，由 `shade_cover` 加在视图上。
+pub(crate) fn finished_cover(art: &UIImage, size: CGSize) -> Retained<UIImage> {
+    let bounds = CGRect::new(CGPoint::new(0.0, 0.0), size);
+    let radius = (size.width * 0.01).clamp(1.0, 2.5);
+    let spine = (size.width / SPINE_COVER_WIDTH).min(1.0);
+    let format = UIGraphicsImageRendererFormat::preferredFormat();
+    let scale = format.scale();
+    let renderer = UIGraphicsImageRenderer::initWithSize_format(
+        UIGraphicsImageRenderer::alloc(),
+        size,
+        &format,
+    );
+    let art = art.retain();
+    let draw = RcBlock::new(move |context: NonNull<UIGraphicsImageRendererContext>| {
+        // SAFETY: UIKit 只在这次同步绘制里交出这个上下文。
+        let context = unsafe { context.as_ref() }.CGContext();
+        CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+        UIBezierPath::bezierPathWithRoundedRect_cornerRadius(bounds, radius).addClip();
+        art.drawInRect(bounds);
+        let width = SPINE[SPINE.len() - 1].0 * spine;
+        let columns = (width * scale).ceil() as usize;
+        for column in 0..columns {
+            let x = (column as CGFloat + 0.5) / scale / spine;
+            let next = SPINE
+                .iter()
+                .position(|&(at, _)| at > x)
+                .unwrap_or(SPINE.len() - 1);
+            let ((x0, a0), (x1, a1)) = (SPINE[next.saturating_sub(1)], SPINE[next]);
+            let t = if x1 > x0 {
+                ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let alpha = a0 + (a1 - a0) * t;
+            let white = if alpha > 0.0 { 1.0 } else { 0.0 };
+            UIColor::colorWithWhite_alpha(white, alpha.abs()).setFill();
+            UIBezierPath::bezierPathWithRect(CGRect::new(
+                CGPoint::new(column as CGFloat / scale, 0.0),
+                CGSize::new(1.0 / scale, size.height),
+            ))
+            .fill();
+        }
+        // 白封面放在白底上也要看得出边。
+        let hairline = 1.0 / scale;
+        let edge = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+            CGRect::new(
+                CGPoint::new(hairline / 2.0, hairline / 2.0),
+                CGSize::new(size.width - hairline, size.height - hairline),
+            ),
+            radius,
+        );
+        edge.setLineWidth(hairline);
+        UIColor::colorWithWhite_alpha(0.0, 0.12).setStroke();
+        edge.stroke();
+    });
+    // SAFETY: 绘制块只在这次调用里同步执行。
+    unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) }
+}
+
+/// 封面底下的阴影，`cover` 是封面在 `view` 里的位置。量自新录屏 5.0 秒 176pt 宽的封面：底边下最深，
+/// 往下约 20pt、往右约 12pt 淡完；小封面按宽度缩小，免得阴影比封面还大。
+pub(crate) fn shade_cover(view: &UIView, cover: CGRect) {
+    let radius = (cover.size.width * 0.01).clamp(1.0, 2.5);
+    let scale = (cover.size.width / SPINE_COVER_WIDTH).min(1.0);
     let layer = view.layer();
-    layer.setCornerRadius(COVER_RADIUS);
-    layer.setShadowOpacity(0.18);
-    layer.setShadowRadius(6.0);
-    layer.setShadowOffset(CGSize::new(0.0, 3.0));
-    view
+    layer.setShadowPath(Some(
+        &UIBezierPath::bezierPathWithRoundedRect_cornerRadius(cover, radius).CGPath(),
+    ));
+    layer.setShadowOpacity(0.3);
+    layer.setShadowRadius((10.0 * scale).max(2.0));
+    layer.setShadowOffset(CGSize::new(0.0, 9.0 * scale));
+}
+
+// 按下封面：量自新录屏 77.8–78.0 秒点书店封面，约 150ms 缩到 0.95，松手弹回后才开始放大过渡。
+const PRESSED_SCALE: CGFloat = 0.95;
+
+/// 按下时封面缩小，松手弹回。用系统弹簧，跟着 120Hz 的显示链走。
+pub(crate) fn press_cover(cover: &UIView, pressed: bool) {
+    let scale = if pressed { PRESSED_SCALE } else { 1.0 };
+    let target = cover.retain();
+    let animations = RcBlock::new(move || {
+        target.setTransform(CGAffineTransform {
+            a: scale,
+            b: 0.0,
+            c: 0.0,
+            d: scale,
+            tx: 0.0,
+            ty: 0.0,
+        });
+    });
+    let (duration, bounce) = if pressed { (0.2, 0.0) } else { (0.4, 0.25) };
+    UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+        duration,
+        bounce,
+        0.0,
+        0.0,
+        UIViewAnimationOptions::AllowUserInteraction | UIViewAnimationOptions::BeginFromCurrentState,
+        &animations,
+        None,
+        cover.mtm(),
+    );
+}
+
+/// 给点得开的控件接上 `press_cover`：按下、拖回控件里缩小，抬手、拖出、取消时弹回。
+pub(crate) fn press_feedback(control: &UIControl, cover: &UIView) {
+    let mtm = control.mtm();
+    for (events, pressed) in [
+        (
+            UIControlEvents::TouchDown | UIControlEvents::TouchDragEnter,
+            true,
+        ),
+        (
+            UIControlEvents::TouchUpInside
+                | UIControlEvents::TouchUpOutside
+                | UIControlEvents::TouchDragExit
+                | UIControlEvents::TouchCancel,
+            false,
+        ),
+    ] {
+        let cover = Weak::from(cover);
+        control.addAction_forControlEvents(
+            &action(
+                move || {
+                    if let Some(cover) = cover.load() {
+                        press_cover(&cover, pressed);
+                    }
+                },
+                mtm,
+            ),
+            events,
+        );
+    }
+}
+
+/// 没有封面的书：按书名挑一种沉稳的底色，衬线书名在上、作者在下，像 Apple 图书给无封面 EPUB 画的那样。
+fn generated_art(book: &Book, size: CGSize, mtm: MainThreadMarker) -> Retained<UIImage> {
+    const PALETTE: [(CGFloat, CGFloat, CGFloat); 6] = [
+        (0.30, 0.37, 0.47),
+        (0.52, 0.33, 0.29),
+        (0.29, 0.43, 0.37),
+        (0.43, 0.36, 0.52),
+        (0.58, 0.46, 0.27),
+        (0.25, 0.29, 0.34),
+    ];
+    let hash = book.title.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as usize)
+    });
+    let (red, green, blue) = PALETTE[hash % PALETTE.len()];
+    let margin = size.width * 0.1;
+    let title = UILabel::new(mtm);
+    title.setText(Some(&NSString::from_str(&book.title)));
+    let (title_font, author_font) = unsafe {
+        (
+            serif_font((size.width * 0.12).max(5.0), UIFontWeightSemibold),
+            serif_font((size.width * 0.075).max(4.0), UIFontWeightRegular),
+        )
+    };
+    // SAFETY: 刚建的标签，字体和颜色都是现成对象。
+    unsafe {
+        title.setFont(Some(&title_font));
+        title.setTextColor(Some(&UIColor::whiteColor()));
+    }
+    title.setTextAlignment(NSTextAlignment::Center);
+    title.setNumberOfLines(4);
+    title.setAdjustsFontSizeToFitWidth(true);
+    let author = UILabel::new(mtm);
+    author.setText(book.author.as_deref().map(NSString::from_str).as_deref());
+    // SAFETY: 同上。
+    unsafe {
+        author.setFont(Some(&author_font));
+        author.setTextColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.8)));
+    }
+    author.setTextAlignment(NSTextAlignment::Center);
+    author.setNumberOfLines(2);
+    let renderer = UIGraphicsImageRenderer::initWithSize(UIGraphicsImageRenderer::alloc(), size);
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        UIColor::colorWithRed_green_blue_alpha(red, green, blue, 1.0).setFill();
+        UIBezierPath::bezierPathWithRect(CGRect::new(CGPoint::new(0.0, 0.0), size)).fill();
+        title.drawTextInRect(CGRect::new(
+            CGPoint::new(margin, size.height * 0.12),
+            CGSize::new(size.width - margin * 2.0, size.height * 0.45),
+        ));
+        author.drawTextInRect(CGRect::new(
+            CGPoint::new(margin, size.height * 0.72),
+            CGSize::new(size.width - margin * 2.0, size.height * 0.16),
+        ));
+    });
+    // SAFETY: 绘制块只在这次调用里同步执行。
+    unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) }
 }
 
 /// 进度那一项，左上角在 (`x`, `y`)：没打开过的书是蓝色 NEW 胶囊，其余是灰色百分比。

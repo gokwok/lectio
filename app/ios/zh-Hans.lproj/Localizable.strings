@@ -23,7 +23,7 @@
 "Add to…" = "添加到…";
 "No Books" = "无图书";
 "Books you add to this collection appear here." = "添加到此藏书的图书将显示在这里。"; /* unverified */
-"EPUB books you import or open in Lectio appear here." = "在Lectio中导入或打开的EPUB图书将显示在这里。"; /* lectio-only */
+"Books you import or open in Lectio appear here." = "在Lectio中导入或打开的图书将显示在这里。"; /* lectio-only */
 "Import Books" = "导入图书"; /* lectio-only */
 "Deselect All" = "取消全选";
 "Grid" = "网格";
@@ -120,14 +120,15 @@
 /* app/src/shell.rs */
 "Can't Open “{0}”" = "无法打开“{0}”"; /* lectio-only */
 "This book couldn’t be opened." = "无法打开这本图书。"; /* lectio-only */
+"This book is protected by DRM and can't be opened." = "这本图书受DRM保护，无法打开。"; /* lectio-only */
 "The library couldn’t be loaded." = "无法加载书库。"; /* lectio-only */
-"The library is empty. Use LECTIO_BOOK to open an EPUB." = "书库为空。请用LECTIO_BOOK打开一本EPUB。"; /* lectio-only */
+"The library is empty. Use LECTIO_BOOK to open a book." = "书库为空。请用LECTIO_BOOK打开一本图书。"; /* lectio-only */
 
 /* app/src/reader.rs */
 "PingFang SC" = "苹方"; /* unverified */
 "Songti SC" = "宋体"; /* unverified */
 "Kaiti SC" = "楷体"; /* unverified */
-"Yuanti SC" = "圆体"; /* unverified */
+"Yuanti SC" = "圆体-简"; /* macOS/iOS localized family name */
 "Hiragino Sans GB" = "冬青黑体"; /* unverified */
 "Heiti SC" = "黑体"; /* unverified */
 "Bookmark: Added" = "已添加书签"; /* unverified */
@@ -194,6 +195,10 @@
 /* app/src/native/customize.rs */
 "B" = "B"; /* unverified */
 "Abc\n↔" = "字词\n↔"; /* unverified */
+"System" = "系统"; /* lectio-only */
+"Serif" = "衬线"; /* lectio-only */
+"Mono" = "等宽"; /* lectio-only */
+"Rounded" = "圆体"; /* lectio-only */
 "Palatino" = "Palatino";
 "Georgia" = "Georgia"; /* unverified */
 "Tap to retry" = "轻点以重试"; /* lectio-only */
@@ -258,7 +263,7 @@
 "Book" = "图书";
 "Check your connection and daily download quota, then try again." = "请检查网络连接和每日下载额度，然后重试。"; /* lectio-only */
 "The book couldn’t be saved on this iPhone. Check your available storage." = "无法将图书保存到此iPhone。请检查可用储存空间。"; /* lectio-only */
-"The downloaded file couldn’t be added to your EPUB library." = "无法将已下载的文件添加到EPUB书库。"; /* lectio-only */
+"The downloaded file couldn’t be added to your library." = "无法将已下载的文件添加到书库。"; /* lectio-only */
 "Couldn’t Download" = "未能下载";
 
 /* app/src/store/account.rs */

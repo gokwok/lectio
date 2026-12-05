@@ -459,7 +459,7 @@ fn home_shelf(
                     .take(12)
                 {
                     let tile = vertical(0.0, mtm);
-                    let cover = cover_view(&store, book, width, height, CoverStyle::Fill, mtm);
+                    let cover = cover_view(&store, book, width, height, mtm);
                     tile.addArrangedSubview(&cover);
                     book_hit_area(&store, &controller, book, &cover, &tile);
                     row.addArrangedSubview(&tile);
@@ -615,7 +615,7 @@ fn fill_hero(store: &Rc<Store>, artwork: &UIView, books: &[BookSummary]) {
             (32.0, 151.0, 0.11, 1.0),
         ])
     {
-        let cover = cover_view(store, book, 116.0, 172.0, CoverStyle::Fill, mtm);
+        let cover = cover_view(store, book, 116.0, 172.0, mtm);
         cover.setAlpha(opacity);
         cover.setTranslatesAutoresizingMaskIntoConstraints(false);
         artwork.addSubview(&cover);
@@ -653,7 +653,7 @@ fn cover_grid(
         let column = vertical(14.0, mtm);
         for book in pair {
             let tile = vertical(0.0, mtm);
-            let cover = cover_view(store, book, 84.0, 120.0, CoverStyle::Fill, mtm);
+            let cover = cover_view(store, book, 84.0, 120.0, mtm);
             tile.addArrangedSubview(&cover);
             book_hit_area(store, controller, book, &cover, &tile);
             column.addArrangedSubview(&tile);
