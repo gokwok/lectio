@@ -50,6 +50,9 @@ cp "$root/app/ios/Info.plist" "$app/Info.plist"
 cp -R "$root/app/ios/"*.lproj "$app/"
 xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
     --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
+xcrun actool "$root/app/ios/Lectio.icon" --compile "$app" --platform iphonesimulator \
+    --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
+    --app-icon Lectio --output-partial-info-plist /dev/null >/dev/null
 codesign --force --sign - "$app"
 
 if [[ -z "$udid" ]]; then
