@@ -321,6 +321,8 @@ pub struct Reader {
     search: search::Search,
     /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
     mark: Option<(usize, Range<usize>)>,
+    /// 配音正在念的那一句：spine 项和章内字符范围。
+    following: Option<(usize, Range<usize>)>,
     /// 接下来可能翻到的几页（`warm_paint`）已经预热完的那一次。
     warmed: Rc<Cell<Option<Warm>>>,
     #[cfg(target_os = "ios")]
@@ -481,6 +483,7 @@ impl Reader {
                 task: Task::ready(()),
             },
             mark: None,
+            following: None,
             warmed: Rc::new(Cell::new(None)),
             #[cfg(target_os = "ios")]
             curl: curl::Curl::new(text_system, now),
@@ -2063,6 +2066,7 @@ impl Reader {
             });
         }
         self.paint_highlights(at.spine, page, &text, &mut paint);
+        self.paint_following(at.spine, page, &text, &mut paint);
         // 搜索命中垫在字底下，像系统的查找高亮。
         if let Some(mark) = mark {
             for rect in page.rects(mark.start.max(page.start), mark.end.min(page.end)) {

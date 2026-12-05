@@ -59,7 +59,7 @@ define_class!(
     }
 );
 
-/// 竖排展开后的分组照录屏第 99.5 秒：Highlight、Add Note｜(Look Up)、Translate、Search、Copy｜Share…｜Speak。
+/// 竖排展开后的分组照录屏第 99.5 秒：Highlight、Add Note｜(Look Up)、Translate、Search、Copy｜Share…｜配音（录屏里这一格是 Speak）。
 /// 横排时系统按宽度放下前几项，其余收进“›”：短选区 Look Up 后面的 Translate 放不下，长选区第三项就是
 /// Translate，正好是录屏第 96.5 和 98.2 秒的样子。
 fn selection_menu(selection: Selection, short: bool, mtm: MainThreadMarker) -> Retained<UIMenu> {
@@ -107,10 +107,7 @@ fn selection_menu(selection: Selection, short: bool, mtm: MainThreadMarker) -> R
             "square.and.arrow.up",
             SelectionAction::Share,
         )]),
-        group(vec![
-            item("Dub", "waveform", SelectionAction::Dub),
-            item("Speak", "play", SelectionAction::Speak),
-        ]),
+        group(vec![item("Dub", "waveform", SelectionAction::Dub)]),
     ];
     UIMenu::menuWithChildren(&NSArray::from_retained_slice(&groups), mtm)
 }

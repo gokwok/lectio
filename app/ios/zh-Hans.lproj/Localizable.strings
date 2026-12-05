@@ -238,7 +238,6 @@
 "Copy" = "拷贝";
 "Highlight" = "高亮标记";
 "Share…" = "共享…";
-"Speak" = "朗读";
 "Dub" = "配音"; /* lectio-only */
 
 /* app/src/theme.rs */

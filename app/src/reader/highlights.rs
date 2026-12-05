@@ -150,6 +150,40 @@ impl Reader {
         }
     }
 
+    /// 配音念到的那一句铺一层淡淡的字色：每个主题里都不抢高亮的颜色。
+    pub(super) fn paint_following(
+        &self,
+        spine: usize,
+        page: &Page,
+        text: &Range<usize>,
+        paint: &mut Vec<Paint>,
+    ) {
+        let Some((following, range)) = &self.following else {
+            return;
+        };
+        if *following != spine {
+            return;
+        }
+        let theme = self.theme();
+        let color = Rgba {
+            a: if theme.dark { 0.16 } else { 0.1 },
+            ..theme.text()
+        };
+        let visible =
+            range.start.max(text.start).max(page.start)..range.end.min(text.end).min(page.end);
+        if visible.is_empty() {
+            return;
+        }
+        for rect in highlight_rects(page, visible) {
+            paint.push(Paint::Quad {
+                rect,
+                radius: 3.0,
+                fill: Fill::Solid(color),
+                border: None,
+            });
+        }
+    }
+
     fn note_marker(&self, first: Rect) -> Rect {
         Rect {
             x: self.leaf_width() - 15.0,
@@ -215,7 +249,6 @@ mod actions {
         Search,
         Copy,
         Share,
-        Speak,
         Dub,
     }
 
@@ -296,14 +329,11 @@ mod actions {
             selection: Selection,
             cx: &mut Context<Self>,
         ) -> Result<()> {
-            if matches!(action, SelectionAction::Speak) && native::highlights::stop_speaking() {
-                return Ok(());
-            }
             ensure!(
                 selection.spine_index() < self.chapters.len(),
                 "选区的章节不存在"
             );
-            let (text, author, language) = {
+            let (text, author) = {
                 let mut epub = self.epub.lock().map_err(|_| anyhow!("打不开电子书"))?;
                 let text = match self
                     .highlights
@@ -322,7 +352,7 @@ mod actions {
                         selection.text(&blocks)
                     }
                 };
-                (text, epub.author.clone(), epub.language.clone())
+                (text, epub.author.clone())
             };
             ensure!(!text.trim().is_empty(), "没有选中文字");
             match action {
@@ -375,7 +405,6 @@ mod actions {
                         native::share(&excerpt);
                     }
                 }
-                SelectionAction::Speak => native::highlights::speak(&text, language.as_deref()),
                 SelectionAction::Dub => self.dub(selection, false, cx)?,
             }
             cx.notify();
@@ -384,9 +413,14 @@ mod actions {
 
         /// 配过音的选区直接放；没配过的在后台生成：（Eleven v3 且配了文本模型时）先写台本，再交给 ElevenLabs。
         fn dub(&mut self, selection: Selection, fresh: bool, cx: &mut Context<Self>) -> Result<()> {
+            self.following = None;
             if !fresh && let Some(clip) = self.library.clip_covering(&self.book_id, selection)? {
-                self.play_clip(clip, cx);
-                return Ok(());
+                if self.library.clip_audio(&clip.id).exists() {
+                    self.play_clip(clip, cx);
+                    return Ok(());
+                }
+                // 音频没了（比如被清理掉）：这条记录放不出来，删掉重新生成。
+                self.library.remove_clip(&self.book_id, clip.selection)?;
             }
             let settings = self.library.dubbing_settings()?;
             let (Some(key), Some(voice_id)) = (crate::dubbing::voice_key(), settings.voice_id)
@@ -516,7 +550,7 @@ mod actions {
                 self.dubbing = None;
                 return;
             }
-            // 每 0.1 秒看一眼放到哪了；播放条关掉就停。
+            // 每 0.1 秒看一眼放到哪了，换了一句才重画；播放条关掉就停。
             let task = cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -524,12 +558,23 @@ mod actions {
                         .await;
                     let open = this
                         .update(cx, |reader, cx| {
-                            let open = crate::dubbing::tick();
-                            if !open {
-                                reader.dubbing = None;
+                            let following = match crate::dubbing::tick() {
+                                crate::dubbing::Tick::Closed => {
+                                    reader.dubbing = None;
+                                    reader.following = None;
+                                    cx.notify();
+                                    return false;
+                                }
+                                crate::dubbing::Tick::Idle => None,
+                                crate::dubbing::Tick::At(seconds) => clip
+                                    .sentence_at(seconds)
+                                    .map(|range| (selection.spine_index(), range)),
+                            };
+                            if reader.following != following {
+                                reader.following = following;
                                 cx.notify();
                             }
-                            open
+                            true
                         })
                         .unwrap_or(false);
                     if !open {
@@ -548,6 +593,7 @@ mod actions {
             command: crate::dubbing::Command,
             cx: &mut Context<Self>,
         ) {
+            self.following = None;
             let Some(selection) = self.dubbing.take().map(|dubbing| dubbing.selection) else {
                 crate::dubbing::close();
                 return;

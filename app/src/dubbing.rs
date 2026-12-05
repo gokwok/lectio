@@ -1397,9 +1397,31 @@ fn show_time(player: &Player) {
     );
 }
 
-/// 阅读界面每 0.1 秒问一次：更新进度。播放条关掉了是假。
-pub(crate) fn tick() -> bool {
-    with_player(|player| show_time(player)).is_some()
+pub(crate) enum Tick {
+    Closed,
+    /// 还在生成，或者还没开始放、已经放完。
+    Idle,
+    /// 放到第几秒；暂停时也是，那一句还亮着。
+    At(f32),
+}
+
+/// 阅读界面每 0.1 秒问一次：更新进度，告诉它放到哪了。
+pub(crate) fn tick() -> Tick {
+    with_player(|player| {
+        show_time(player);
+        let Some(audio) = &player.audio else {
+            return Tick::Idle;
+        };
+        let (playing, now, length) =
+            unsafe { (audio.isPlaying(), audio.currentTime(), audio.duration()) };
+        // 放完时 AVAudioPlayer 停在头上（或者末尾），这时不亮任何一句。
+        if playing || (now > 0.0 && now < length - 0.05) {
+            Tick::At(now as f32)
+        } else {
+            Tick::Idle
+        }
+    })
+    .unwrap_or(Tick::Closed)
 }
 
 pub(crate) fn close() {

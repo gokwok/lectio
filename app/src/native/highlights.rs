@@ -4,9 +4,6 @@ use lectio_core::library::{Highlight, HighlightStyle};
 use lectio_core::typeset::Rect;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_avf_audio::{
-    AVSpeechBoundary, AVSpeechSynthesisVoice, AVSpeechSynthesizer, AVSpeechUtterance,
-};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{
@@ -27,7 +24,6 @@ use crate::reader::SelectionAction;
 
 thread_local! {
     static PALETTE: RefCell<Option<Retained<UIView>>> = const { RefCell::new(None) };
-    static SPEECH: RefCell<Option<Retained<AVSpeechSynthesizer>>> = const { RefCell::new(None) };
 }
 
 fn style_color(style: HighlightStyle) -> Retained<UIColor> {
@@ -373,47 +369,6 @@ pub fn look_up(text: &str) {
         &NSString::from_str(text),
     );
     root.presentViewController_animated_completion(&controller, true, None);
-}
-
-pub fn stop_speaking() -> bool {
-    SPEECH.with(|slot| {
-        let slot = slot.borrow();
-        let Some(synth) = slot.as_ref() else {
-            return false;
-        };
-        // AVSpeechSynthesizer is retained and called on the reader's main thread.
-        let stopped = unsafe {
-            synth.isSpeaking() && synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-        };
-        #[cfg(debug_assertions)]
-        if stopped {
-            eprintln!("lectio: stopped selected text speech");
-        }
-        stopped
-    })
-}
-
-pub fn speak(text: &str, language: Option<&str>) {
-    SPEECH.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        // Keep the synthesizer alive until the utterance finishes or the reader stops it.
-        unsafe {
-            let synth = slot.get_or_insert_with(|| {
-                let synth = AVSpeechSynthesizer::new();
-                synth.setUsesApplicationAudioSession(false);
-                synth
-            });
-            let utterance = AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(text));
-            if let Some(language) = language {
-                let voice =
-                    AVSpeechSynthesisVoice::voiceWithLanguage(Some(&NSString::from_str(language)));
-                utterance.setVoice(voice.as_deref());
-            }
-            synth.speakUtterance(&utterance);
-            #[cfg(debug_assertions)]
-            eprintln!("lectio: queued selected text speech");
-        }
-    });
 }
 
 pub fn update_note_appearance(dark: bool) {

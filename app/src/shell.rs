@@ -391,6 +391,9 @@ impl Shell {
             cx.notify();
         });
         self.checkpoint_reading(Instant::now(), true);
+        // 开着一本书时又打开另一本，旧的阅读界面不经过关书就换掉了：它的配音也要停。
+        #[cfg(target_os = "ios")]
+        crate::dubbing::close();
         self.reader = Some((reader, closed));
         self.state.open_book = Some(book.id);
         self.reading_activity(cx);

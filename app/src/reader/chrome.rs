@@ -383,6 +383,7 @@ impl Reader {
             }
             Event::CloseBook => {
                 self.dubbing = None;
+                self.following = None;
                 crate::dubbing::close();
                 crate::native::hold_page_until_next_book();
                 crate::native::restore_shell_appearance();
