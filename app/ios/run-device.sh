@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 编译 Lectio 的真机版，签名后装到连着的 iPhone 上并启动。
+# 编译 Lectio 的真机版，签名后装到连着的 iPhone 或 iPad 上并启动。LECTIO_DEVICE=<UDID> 指定哪一台。
 # 用法：app/ios/run-device.sh [--debug] [--probe] <要打开的 EPUB 路径>
 #       app/ios/run-device.sh --pull-probe
 # --probe 带着 LECTIO_PROBE=1 启动：App 自己翻 24 页，把帧间隔和正文字体写进容器里的 Documents/probe.log
@@ -34,16 +34,17 @@ app="$target_dir/ios-device/Lectio.app"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
-# 第一台连着的、已配对的真机 iPhone。
-device="$(xcrun devicectl list devices --json-output "$scratch/devices.json" >/dev/null && python3 -c '
+# 第一台连着的、已配对的真机 iPhone 或 iPad。
+device="${LECTIO_DEVICE:-}"
+[[ -n "$device" ]] || device="$(xcrun devicectl list devices --json-output "$scratch/devices.json" >/dev/null && python3 -c '
 import json, sys
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
     hw = d["hardwareProperties"]
-    if hw.get("reality") == "physical" and hw.get("deviceType") == "iPhone" and d["connectionProperties"].get("pairingState") == "paired":
+    if hw.get("reality") == "physical" and hw.get("deviceType") in ("iPhone", "iPad") and d["connectionProperties"].get("pairingState") == "paired":
         print(hw["udid"]); sys.exit()
 ' "$scratch/devices.json")"
 if [[ -z "$device" ]]; then
-    echo "没有找到连着的 iPhone" >&2
+    echo "没有找到连着的 iPhone 或 iPad" >&2
     exit 1
 fi
 
@@ -100,7 +101,7 @@ mkdir -p "$app"
 cp "$target_dir/aarch64-apple-ios/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
 cp -R "$root/app/ios/"*.lproj "$app/"
-xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone \
+xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
     --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
 cp "$provision" "$app/embedded.mobileprovision"
 cp "$book" "$app/book.epub"
