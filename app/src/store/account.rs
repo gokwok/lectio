@@ -9,7 +9,7 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType,
 };
-use objc2_foundation::{NSNumber, NSRange};
+use objc2_foundation::{NSNumber, NSRange, NSURL};
 use objc2_security::{
     SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecDuplicateItem,
     errSecItemNotFound, errSecSuccess, kSecAttrAccessible,
@@ -18,17 +18,19 @@ use objc2_security::{
 };
 use objc2_ui_kit::{
     NSKernAttributeName, UIAction, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIButtonType, UIControlState, UIFontWeightBlack,
-    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIGraphicsImageRendererFormat,
-    UIImagePickerController, UIImagePickerControllerDelegate, UIImagePickerControllerEditedImage,
-    UIImagePickerControllerInfoKey, UIImagePickerControllerOriginalImage,
-    UIImagePickerControllerSourceType, UIKeyboardType, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIModalPresentationStyle, UINavigationControllerDelegate,
-    UIReturnKeyType, UITextAutocapitalizationType, UITextBorderStyle, UITextContentTypePassword,
-    UITextContentTypeUsername, UITextField, UITextFieldViewMode,
+    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIButtonType,
+    UIControlState, UIFontWeightBlack, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
+    UIGraphicsImageRendererFormat, UIImagePickerController, UIImagePickerControllerDelegate,
+    UIImagePickerControllerEditedImage, UIImagePickerControllerInfoKey,
+    UIImagePickerControllerOriginalImage, UIImagePickerControllerSourceType, UIKeyboardType,
+    UIMenu, UIMenuElement, UIMenuElementAttributes, UIModalPresentationStyle,
+    UINavigationControllerDelegate, UIReturnKeyType, UITextAutocapitalizationType,
+    UITextBorderStyle, UITextContentTypePassword, UITextContentTypeUsername, UITextField,
+    UITextFieldViewMode,
 };
 
 use super::*;
+use crate::appearance::Interface;
 use crate::native::{field_text, set_text_input_trait};
 
 fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
@@ -175,10 +177,7 @@ impl Store {
         account
             .view()
             .expect("Account view")
-            .setBackgroundColor(Some(&appearance_color(
-                rgb(0xF9F8F7),
-                UIColor::blackColor(),
-            )));
+            .setBackgroundColor(Some(&page_color()));
         account
             .navigationItem()
             .setRightBarButtonItem(Some(&close_item(&account)));
@@ -464,6 +463,7 @@ fn render(page: &AccountController) {
     }
     content.addArrangedSubview(&section(&tr("Store Account"), &rows, mtm));
 
+    let mut signed_in_footer = None;
     if session.is_some() {
         let quota = match fetched.as_ref() {
             None => value_row(&tr("Checking download quota…"), "", mtm),
@@ -487,9 +487,328 @@ fn render(page: &AccountController) {
                 );
             }
         });
+        signed_in_footer = Some(sign_out);
+    }
+
+    let owner = Weak::from(page);
+    let appearance = nav_row(
+        "circle.lefthalf.filled",
+        &tr("Appearance"),
+        &tr(Interface::stored().name()),
+        mtm,
+        move || {
+            if let Some(owner) = owner.load() {
+                appearance_page(&owner);
+            }
+        },
+    );
+    let language = nav_row("globe", &tr("Language"), &app_language(), mtm, move || {
+        // 语言交给系统设置里本 App 的「语言」：系统会重启 App，相册、提示框这些系统给的字也一起换，
+        // 不会出现一半中文一半英文。
+        if let Some(url) = NSURL::URLWithString(unsafe { UIApplicationOpenSettingsURLString }) {
+            unsafe {
+                UIApplication::sharedApplication(mtm).openURL_options_completionHandler(
+                    &url,
+                    &NSDictionary::new(),
+                    None,
+                )
+            };
+        }
+    });
+    content.addArrangedSubview(&section(&tr("General"), &[appearance, language], mtm));
+    if let Some(sign_out) = signed_in_footer {
         content.addArrangedSubview(&section("", &[sign_out], mtm));
     }
     content.addArrangedSubview(&footer(mtm));
+}
+
+fn app_language() -> String {
+    let language = objc2_foundation::NSBundle::mainBundle()
+        .preferredLocalizations()
+        .firstObject()
+        .map(|language| language.to_string())
+        .unwrap_or_default();
+    if language.starts_with("zh") {
+        "简体中文".to_owned()
+    } else {
+        "English".to_owned()
+    }
+}
+
+/// 二级设置页：和账户页同样的底色，推进账户页的导航栈，左上角是系统的返回。
+pub(crate) fn subpage(
+    owner: &UIViewController,
+    title: &str,
+) -> (Retained<UIViewController>, Retained<UIStackView>) {
+    let mtm = owner.mtm();
+    let controller = UIViewController::new(mtm);
+    let (_, content) = page(&controller, title, 30.0, insets(14.0, 0.0, 40.0, 0.0));
+    controller
+        .view()
+        .expect("Settings page view")
+        .setBackgroundColor(Some(&page_color()));
+    if let Some(nav) = owner.navigationController() {
+        nav.pushViewController_animated(&controller, true);
+    }
+    (controller, content)
+}
+
+fn page_color() -> Retained<UIColor> {
+    appearance_color(rgb(0xF9F8F7), UIColor::blackColor())
+}
+
+/// 跳到下一级的行：左边 20pt 线条图标，右边当前值和 ›，按下时整行压暗。
+pub(crate) fn nav_row(
+    icon: &str,
+    title: &str,
+    value: &str,
+    mtm: MainThreadMarker,
+    handler: impl Fn() + 'static,
+) -> Retained<UIView> {
+    let row = horizontal(16.0, mtm);
+    row.setDirectionalLayoutMargins(insets(12.0, 18.0, 12.0, 18.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    row.setUserInteractionEnabled(false);
+    let glyph = UIImageView::initWithImage(UIImageView::alloc(mtm), symbol(icon, 18.0).as_deref());
+    unsafe {
+        glyph.setTintColor(Some(&appearance_color(
+            rgb(0x8C8C8C),
+            UIColor::colorWithWhite_alpha(1.0, 0.5),
+        )))
+    };
+    glyph.setContentMode(UIViewContentMode::Center);
+    activate(&[glyph.widthAnchor().constraintEqualToConstant(22.0)], mtm);
+    row.addArrangedSubview(&glyph);
+    row.addArrangedSubview(&label(
+        title,
+        17.0,
+        unsafe { UIFontWeightRegular },
+        &ink(),
+        mtm,
+    ));
+    let value = label(value, 17.0, unsafe { UIFontWeightRegular }, &caption(), mtm);
+    value.setTextAlignment(objc2_ui_kit::NSTextAlignment::Right);
+    value.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
+    row.addArrangedSubview(&value);
+    let chevron = UIImageView::initWithImage(
+        UIImageView::alloc(mtm),
+        symbol("chevron.right", 13.0).as_deref(),
+    );
+    unsafe {
+        chevron.setTintColor(Some(&appearance_color(
+            rgb(0xB7B6B6),
+            UIColor::colorWithWhite_alpha(1.0, 0.3),
+        )))
+    };
+    row.addArrangedSubview(&chevron);
+
+    let button = UIButton::new(mtm);
+    button.setAccessibilityLabel(Some(&NSString::from_str(title)), mtm);
+    button.addAction_forControlEvents(&action(handler, mtm), UIControlEvents::TouchUpInside);
+    let pressed = Weak::from(&*button);
+    button.addAction_forControlEvents(
+        &action(
+            move || {
+                if let Some(button) = pressed.load() {
+                    button.setBackgroundColor(Some(&appearance_color(
+                        UIColor::colorWithWhite_alpha(0.0, 0.09),
+                        UIColor::colorWithWhite_alpha(1.0, 0.1),
+                    )));
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::TouchDown | UIControlEvents::TouchDragEnter,
+    );
+    let released = Weak::from(&*button);
+    button.addAction_forControlEvents(
+        &action(
+            move || {
+                if let Some(button) = released.load() {
+                    UIView::animateWithDuration_animations(
+                        0.2,
+                        &RcBlock::new({
+                            let button = button.clone();
+                            move || button.setBackgroundColor(None)
+                        }),
+                        mtm,
+                    );
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::TouchUpInside
+            | UIControlEvents::TouchUpOutside
+            | UIControlEvents::TouchCancel
+            | UIControlEvents::TouchDragExit,
+    );
+    row.setTranslatesAutoresizingMaskIntoConstraints(false);
+    button.addSubview(&row);
+    activate(
+        &[
+            row.topAnchor().constraintEqualToAnchor(&button.topAnchor()),
+            row.bottomAnchor()
+                .constraintEqualToAnchor(&button.bottomAnchor()),
+            row.leadingAnchor()
+                .constraintEqualToAnchor(&button.leadingAnchor()),
+            row.trailingAnchor()
+                .constraintEqualToAnchor(&button.trailingAnchor()),
+            button
+                .heightAnchor()
+                .constraintGreaterThanOrEqualToConstant(56.0),
+        ],
+        mtm,
+    );
+    button.into_super().into_super()
+}
+
+/// 外观：三台小手机，「跟随系统」画成半明半暗，选中的一台外面一圈 2pt 的环（照 quiet.md 外观页）。
+fn appearance_page(owner: &UIViewController) {
+    let (controller, content) = subpage(owner, &tr("Appearance"));
+    let mtm = controller.mtm();
+    let render = Rc::new(RefCell::new(None::<Box<dyn Fn()>>));
+    let weak_content = Weak::from(&*content);
+    let again = render.clone();
+    *render.borrow_mut() = Some(Box::new(move || {
+        let Some(content) = weak_content.load() else {
+            return;
+        };
+        remove_content(&content);
+        let current = Interface::stored();
+        let choices = horizontal(0.0, mtm);
+        choices.setDistribution(objc2_ui_kit::UIStackViewDistribution::EqualSpacing);
+        choices.setAlignment(UIStackViewAlignment::Top);
+        for choice in Interface::ALL {
+            let again = again.clone();
+            choices.addArrangedSubview(&phone_choice(choice, choice == current, mtm, move || {
+                choice.save(mtm);
+                if let Some(render) = again.borrow().as_ref() {
+                    render();
+                }
+            }));
+        }
+        let card = vertical(0.0, mtm);
+        card.addArrangedSubview(&padded(&choices, insets(22.0, 28.0, 20.0, 28.0)));
+        content.addArrangedSubview(&section(&tr("Mode"), &[card.into_super()], mtm));
+    }));
+    if let Some(render) = render.borrow().as_ref() {
+        render();
+    }
+}
+
+fn phone_choice(
+    choice: Interface,
+    selected: bool,
+    mtm: MainThreadMarker,
+    handler: impl Fn() + 'static,
+) -> Retained<UIView> {
+    const WIDTH: f64 = 70.0;
+    const HEIGHT: f64 = 136.0;
+    const GAP: f64 = 5.0;
+    let stack = vertical(10.0, mtm);
+    stack.setAlignment(UIStackViewAlignment::Center);
+    let ring = UIButton::new(mtm);
+    ring.layer().setCornerRadius(16.0 + GAP);
+    ring.layer()
+        .setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+    // 环用底色画：一层字色，里面盖一层卡片色，留出 2pt。CGColor 不随深浅变，动态 UIColor 才会。
+    if selected {
+        ring.setBackgroundColor(Some(&UIColor::labelColor()));
+        let inner = UIView::new(mtm);
+        inner.setFrame(CGRect::new(
+            CGPoint::new(2.0, 2.0),
+            CGSize::new(WIDTH + GAP * 2.0 - 4.0, HEIGHT + GAP * 2.0 - 4.0),
+        ));
+        inner.setBackgroundColor(Some(&appearance_color(rgb(0xF1F0EF), rgb(0x1C1C1E))));
+        inner.layer().setCornerRadius(16.0 + GAP - 2.0);
+        inner
+            .layer()
+            .setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+        inner.setUserInteractionEnabled(false);
+        ring.addSubview(&inner);
+    }
+    activate(
+        &[
+            ring.widthAnchor()
+                .constraintEqualToConstant(WIDTH + GAP * 2.0),
+            ring.heightAnchor()
+                .constraintEqualToConstant(HEIGHT + GAP * 2.0),
+        ],
+        mtm,
+    );
+    let phone = UIView::new(mtm);
+    phone.setFrame(CGRect::new(
+        CGPoint::new(GAP, GAP),
+        CGSize::new(WIDTH, HEIGHT),
+    ));
+    phone.layer().setCornerRadius(16.0);
+    phone
+        .layer()
+        .setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+    // SAFETY: 只取一个固定颜色的 CGColor。
+    let edge = unsafe { UIColor::colorWithWhite_alpha(0.5, 0.35).CGColor() };
+    phone.layer().setBorderWidth(1.0 / 3.0);
+    phone.layer().setBorderColor(Some(&edge));
+    phone.setClipsToBounds(true);
+    phone.setUserInteractionEnabled(false);
+    let halves: &[(bool, f64, f64)] = match choice {
+        Interface::Light => &[(false, 0.0, WIDTH)],
+        Interface::Dark => &[(true, 0.0, WIDTH)],
+        Interface::System => &[(false, 0.0, WIDTH / 2.0), (true, WIDTH / 2.0, WIDTH / 2.0)],
+    };
+    for &(dark, x, width) in halves {
+        let half = UIView::new(mtm);
+        half.setFrame(CGRect::new(
+            CGPoint::new(x, 0.0),
+            CGSize::new(width, HEIGHT),
+        ));
+        half.setClipsToBounds(true);
+        let paper = if dark { rgb(0x1C1C1E) } else { rgb(0xF9F8F7) };
+        half.setBackgroundColor(Some(&paper));
+        let ink = if dark {
+            UIColor::colorWithWhite_alpha(1.0, 0.28)
+        } else {
+            UIColor::colorWithWhite_alpha(0.0, 0.12)
+        };
+        // 画面里的「内容」：一个标题条、一张卡片、几行字，坐标相对整台手机，半边各自裁掉另一半。
+        let bars = [
+            (10.0, 18.0, 30.0, 6.0, 3.0),
+            (10.0, 32.0, 50.0, 34.0, 7.0),
+            (10.0, 76.0, 50.0, 4.0, 2.0),
+            (10.0, 86.0, 42.0, 4.0, 2.0),
+            (10.0, 96.0, 46.0, 4.0, 2.0),
+        ];
+        for (bx, by, bw, bh, radius) in bars {
+            let bar = UIView::new(mtm);
+            bar.setFrame(CGRect::new(CGPoint::new(bx - x, by), CGSize::new(bw, bh)));
+            bar.setBackgroundColor(Some(&ink));
+            bar.layer().setCornerRadius(radius);
+            half.addSubview(&bar);
+        }
+        phone.addSubview(&half);
+    }
+    ring.addSubview(&phone);
+    ring.setAccessibilityLabel(Some(&NSString::from_str(&tr(choice.name()))), mtm);
+    ring.addAction_forControlEvents(&action(handler, mtm), UIControlEvents::TouchUpInside);
+    stack.addArrangedSubview(&ring);
+    let name_color = if selected {
+        UIColor::labelColor()
+    } else {
+        caption()
+    };
+    let name = label(
+        &tr(choice.name()),
+        15.0,
+        if selected {
+            unsafe { UIFontWeightSemibold }
+        } else {
+            unsafe { UIFontWeightRegular }
+        },
+        &name_color,
+        mtm,
+    );
+    stack.addArrangedSubview(&name);
+    stack.into_super()
 }
 
 /// 头像、名字、邮箱，居中。点头像换照片，点名字改名。
@@ -641,7 +960,7 @@ fn profile_header(
     header
 }
 
-fn menu_item(
+pub(crate) fn menu_item(
     title: &str,
     icon: &str,
     mtm: MainThreadMarker,
@@ -755,7 +1074,11 @@ fn rename_prompt(page: &AccountController, current: &str) {
 }
 
 /// 分组：18pt 粗体标题，下面一张不描边的圆角卡片，行间 1 像素的线（照 quiet.md 的设置页）。
-fn section(title: &str, rows: &[Retained<UIView>], mtm: MainThreadMarker) -> Retained<UIStackView> {
+pub(crate) fn section(
+    title: &str,
+    rows: &[Retained<UIView>],
+    mtm: MainThreadMarker,
+) -> Retained<UIStackView> {
     let group = vertical(10.0, mtm);
     if !title.is_empty() {
         let title = label(title, 18.0, unsafe { UIFontWeightBold }, &ink(), mtm);
@@ -788,7 +1111,7 @@ fn section(title: &str, rows: &[Retained<UIView>], mtm: MainThreadMarker) -> Ret
     group
 }
 
-fn value_row(title: &str, value: &str, mtm: MainThreadMarker) -> Retained<UIView> {
+pub(crate) fn value_row(title: &str, value: &str, mtm: MainThreadMarker) -> Retained<UIView> {
     let row = horizontal(16.0, mtm);
     row.setDirectionalLayoutMargins(insets(12.0, 18.0, 12.0, 18.0));
     row.setLayoutMarginsRelativeArrangement(true);
@@ -912,12 +1235,12 @@ fn quota_row(quota: &store::DownloadQuota, mtm: MainThreadMarker) -> Retained<UI
     wrapper.into_super()
 }
 
-enum Tone {
+pub(crate) enum Tone {
     Plain,
     Danger,
 }
 
-fn action_row(
+pub(crate) fn action_row(
     title: &str,
     tone: Tone,
     mtm: MainThreadMarker,
@@ -981,16 +1304,16 @@ fn footer(mtm: MainThreadMarker) -> Retained<UIView> {
     footer.into_super()
 }
 
-fn rgb(hex: u32) -> Retained<UIColor> {
+pub(crate) fn rgb(hex: u32) -> Retained<UIColor> {
     let channel = |shift: u32| f64::from((hex >> shift) & 0xFF) / 255.0;
     UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
 }
 
-fn ink() -> Retained<UIColor> {
+pub(crate) fn ink() -> Retained<UIColor> {
     appearance_color(rgb(0x4A4C4D), UIColor::colorWithWhite_alpha(1.0, 0.82))
 }
 
-fn caption() -> Retained<UIColor> {
+pub(crate) fn caption() -> Retained<UIColor> {
     appearance_color(rgb(0x737477), UIColor::colorWithWhite_alpha(1.0, 0.55))
 }
 

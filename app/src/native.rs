@@ -401,14 +401,20 @@ pub fn restore_shell_appearance() {
         views.metal.window()
     });
     if let Some(window) = window {
-        window.setOverrideUserInterfaceStyle(UIUserInterfaceStyle::Unspecified);
+        window.setOverrideUserInterfaceStyle(crate::appearance::Interface::stored().style());
         if let Some(root) = window.rootViewController() {
             crate::ios::set_home_indicator_hidden(&root, false);
         }
     }
 }
 
+/// 阅读器「自动」外观跟的是 App 的外观设置；跟随系统时才看场景。
 pub fn device_dark(window: &Window) -> bool {
+    match crate::appearance::Interface::stored() {
+        crate::appearance::Interface::Light => return false,
+        crate::appearance::Interface::Dark => return true,
+        crate::appearance::Interface::System => {}
+    }
     let Some(scene) = metal_view(window)
         .and_then(|view| view.window())
         .and_then(|window| window.windowScene())

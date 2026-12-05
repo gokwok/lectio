@@ -138,6 +138,11 @@ pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) -> bool {
     hidden_changed || light_changed
 }
 
+/// 只换深浅，隐藏与否不动：外观设置改了以后用。
+pub fn set_status_bar_style(style: StatusBarContentStyle) {
+    set_status_bar(STATUS_BAR_HIDDEN.load(Ordering::Relaxed), style);
+}
+
 /// 每帧都可以调用，只有变了才让 UIKit 重新读取 prefersHomeIndicatorAutoHidden。
 pub fn set_home_indicator_hidden(controller: &UIViewController, hidden: bool) {
     if HOME_INDICATOR_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {

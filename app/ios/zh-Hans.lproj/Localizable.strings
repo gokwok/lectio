@@ -302,6 +302,11 @@
 "Shown on your account." = "显示在你的账户上。"; /* lectio-only */
 "The photo couldn’t be saved on this iPhone." = "无法将照片保存到此iPhone。"; /* lectio-only */
 "Version {0}" = "版本 {0}";
+"General" = "通用";
+"Appearance" = "外观";
+"Language" = "语言";
+"Automatic" = "跟随系统"; /* lectio-only */
+"Mode" = "模式"; /* lectio-only */
 "Theme" = "主题";
 "Text Size" = "文字大小";
 "Page Turn" = "翻页";
