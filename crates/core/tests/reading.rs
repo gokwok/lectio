@@ -28,6 +28,7 @@ fn main() {
 
 fn open_book_paginate_and_jump(text_system: &Arc<TextSystem>) {
     let mut book = Epub::open(&local_fixture("mowang-vol1.epub")).unwrap();
+    assert!(book.latin_language().is_none());
 
     let blocks = load_chapter(&mut book, 2).unwrap();
     let text = chapter_text(&blocks);

@@ -2,14 +2,19 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::ptr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use icu_locale::{Locale, LocaleExpander, subtags::script};
+use objc2_core_foundation::{CFMutableString, CFString};
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
 
+use crate::flow::sample_chapter_letters;
+
 pub struct Epub {
     archive: ZipArchive<File>,
+    latin_language: Option<String>,
     pub title: String,
     pub author: Option<String>,
     pub language: Option<String>,
@@ -41,13 +46,7 @@ struct ManifestItem {
 
 impl Epub {
     pub fn latin_language(&self) -> Option<&str> {
-        let language = self.language.as_deref()?.trim();
-        let mut locale: Locale = language.parse().ok()?;
-        if locale.id.language.is_unknown() && locale.id.script.is_none() {
-            return None;
-        }
-        LocaleExpander::new_extended().maximize(&mut locale.id);
-        (locale.id.script == Some(script!("Latn"))).then_some(language)
+        self.latin_language.as_deref()
     }
 
     pub fn open(path: &Path) -> Result<Epub> {
@@ -169,20 +168,89 @@ impl Epub {
             (None, None) => Vec::new(),
         };
 
-        Ok(Epub {
+        let mut book = Epub {
             archive,
+            latin_language: None,
             title: title.unwrap_or_default(),
             author,
             language,
             spine,
             toc,
             cover_image,
-        })
+        };
+        let declared = book
+            .language
+            .as_deref()
+            .and_then(|language| language.parse::<Locale>().ok())
+            .filter(|locale| !locale.id.language.is_unknown() || locale.id.script.is_some());
+        if let Some(mut locale) = declared {
+            LocaleExpander::new_extended().maximize(&mut locale.id);
+            if locale.id.script == Some(script!("Latn")) {
+                book.latin_language.clone_from(&book.language);
+            }
+        } else if book.has_latin_text() {
+            book.latin_language = Some("en".to_owned());
+        }
+        Ok(book)
+    }
+
+    fn has_latin_text(&mut self) -> bool {
+        // Three 512-letter samples bound the work, and a 3:1 lead tolerates brief quotations.
+        let mut sample = String::new();
+        let mut chapters = 0;
+        let mut candidates = 0;
+        for index in 0..self.spine.len() {
+            let item = &self.spine[index];
+            if !item.linear
+                || !matches!(
+                    item.media_type.as_str(),
+                    "application/xhtml+xml" | "text/html"
+                )
+            {
+                continue;
+            }
+            candidates += 1;
+            if let Ok(letters) = sample_chapter_letters(self, index, 512)
+                && letters.chars().count() >= 80
+            {
+                sample.push_str(&letters);
+                chapters += 1;
+            }
+            if chapters == 3 || candidates == 12 {
+                break;
+            }
+        }
+        if sample.is_empty() {
+            return false;
+        }
+        if sample.is_ascii() {
+            return true;
+        }
+
+        let text = CFString::from_str(&sample);
+        let latin = script_letter_count(&text, "[^[[:L:]&[:sc=Latn:]]] Remove");
+        let cjk = script_letter_count(
+            &text,
+            "[^[[:L:]&[[:sc=Hani:][:sc=Hira:][:sc=Kana:][:sc=Hang:]]]] Remove",
+        );
+        matches!((latin, cjk), (Some(latin), Some(cjk))
+            if latin * 2 > sample.chars().count() && latin >= 3 * cjk)
     }
 
     pub fn read(&mut self, href: &str) -> Result<Vec<u8>> {
         read_entry(&mut self.archive, href)
     }
+}
+
+fn script_letter_count(text: &CFString, transform: &'static str) -> Option<usize> {
+    let filtered = CFMutableString::new_copy(None, 0, Some(text))?;
+    let transform = CFString::from_static_str(transform);
+    // Core Foundation accepts a null range to transform the entire mutable string.
+    let transformed = unsafe {
+        CFMutableString::transform(Some(&filtered), ptr::null_mut(), Some(&transform), false)
+    };
+    let filtered: &CFString = &filtered;
+    transformed.then(|| filtered.to_string().chars().count())
 }
 
 /// EPUB 3 导航文档：只取 `epub:type="toc"` 的那个 <nav>，按 <ol> 的嵌套层数记深度。
