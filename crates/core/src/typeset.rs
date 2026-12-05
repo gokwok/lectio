@@ -1,4 +1,6 @@
-use objc2_core_foundation::{CFLocale, CFRange, CFString};
+use objc2_core_foundation::{
+    CFLocale, CFRange, CFString, CFStringTokenizer, kCFStringTokenizerUnitWord,
+};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -13,7 +15,7 @@ pub struct Rect {
 }
 
 /// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数，
-/// `letter_spacing` 加在每个字符后面、`word_spacing` 再加在每个空格后面，都是所在那段文字字号的倍数。
+/// `letter_spacing` 加在字符间、`word_spacing` 再加在词间，都是所在那段文字字号的倍数。
 /// 字体 id 是 app 的句柄，排版时原样交回 `shape`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageSpec {
@@ -407,6 +409,49 @@ struct LineGlyph {
     offset: usize,
 }
 
+// 中文等不以空格分词的文字，用系统分词来找相邻词的边界。
+pub fn word_spacing_after(text: &str) -> Vec<usize> {
+    let mut boundaries = Vec::new();
+    if !text.is_ascii() {
+        let string = CFString::from_str(text);
+        // SAFETY: the range spans the entire CFString in UTF-16 code units.
+        if let Some(tokenizer) = unsafe {
+            CFStringTokenizer::new(
+                None,
+                Some(&string),
+                CFRange::new(0, string.length()),
+                kCFStringTokenizerUnitWord,
+                None,
+            )
+        } {
+            let mut previous_end = 0;
+            while !tokenizer.advance_to_next_token().is_empty() {
+                let token = tokenizer.current_token_range();
+                if token.location > 0 && token.location == previous_end {
+                    boundaries.push(token.location as usize);
+                }
+                previous_end = token.location + token.length;
+            }
+        }
+    }
+    let mut boundaries = boundaries.into_iter().peekable();
+    let mut chars = text.chars().enumerate().peekable();
+    let mut utf16_end = 0;
+    let mut slots = Vec::new();
+    while let Some((index, c)) = chars.next() {
+        utf16_end += c.len_utf16();
+        let between_tokens = boundaries.next_if_eq(&utf16_end).is_some();
+        if (c.is_whitespace() && !matches!(c, '\r' | '\n'))
+            || (between_tokens
+                && c.is_alphanumeric()
+                && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric()))
+        {
+            slots.push(index);
+        }
+    }
+    slots
+}
+
 impl Line {
     fn total_height(&self) -> f32 {
         self.space_before + self.height
@@ -489,7 +534,7 @@ fn set_segment(
         }
     }
     let mut cluster_starts = Vec::new();
-    if style.word_based {
+    if style.word_based || style.letter_spacing != 0.0 {
         cluster_starts.resize(char_count + 1, false);
         cluster_starts[char_count] = true;
         for (byte, _) in text.grapheme_indices(true) {
@@ -505,14 +550,21 @@ fn set_segment(
     }
     // 字形在自己字符里的位置按塑形结果算，字符的起点再加上前面累计的字距和词距。
     let glyph_origin = char_x.clone();
+    let mut word_slots = if style.word_spacing != 0.0 {
+        word_spacing_after(text)
+    } else {
+        Vec::new()
+    }
+    .into_iter()
+    .peekable();
     let mut spacing = 0.0;
     for (index, x) in char_x.iter_mut().enumerate() {
         *x += spacing;
-        if let Some(&(_, c)) = chars.get(index) {
+        if cluster_starts.get(index + 1) == Some(&true) {
             spacing += style.letter_spacing * style.size;
-            if c == ' ' {
-                spacing += style.word_spacing * style.size;
-            }
+        }
+        if word_slots.next_if_eq(&index).is_some() {
+            spacing += style.word_spacing * style.size;
         }
     }
     let glyph_chars: Vec<usize> = shaped.glyphs.iter().map(|g| char_of_byte(g.byte)).collect();
