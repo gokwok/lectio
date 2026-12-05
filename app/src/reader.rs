@@ -144,6 +144,15 @@ struct Position {
     page: usize,
 }
 
+/// 刚点的主题或字号和点的时刻：旧样子的字淡出后（`RESTYLE_OUT`）才换上 `theme`、`font_step`，
+/// 空白一会儿再淡入新的（P7、P14）。
+#[derive(Clone, Copy)]
+struct Restyle {
+    since: Instant,
+    theme: usize,
+    font_step: usize,
+}
+
 /// 预热过的是哪一套字形：排版代次（字体、字号）、当前页、Scroll 时滚到第几屏，和主题（字的颜色）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Warm {
@@ -269,8 +278,7 @@ pub struct Reader {
     scrub_page: Option<usize>,
     back: Option<(Locator, Task<()>)>,
     theme: usize,
-    /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
-    restyle: Option<(Instant, usize)>,
+    restyle: Option<Restyle>,
     font_step: usize,
     page_turn: PageTurn,
     appearance: Appearance,
@@ -460,6 +468,29 @@ impl Reader {
             #[cfg(target_os = "ios")]
             curl: curl::Curl::new(text_system, now),
         })
+    }
+
+    /// 换成 `theme`、`font_step`：正在淡出时接着淡出，已经换过、正空白或淡入时从空白接着走。
+    fn restyle_to(&mut self, theme: usize, font_step: usize) {
+        let now = Instant::now();
+        let since = match self.restyle {
+            Some(restyle) if now.duration_since(restyle.since) < RESTYLE_OUT => restyle.since,
+            Some(_) => now - RESTYLE_OUT,
+            None => now,
+        };
+        self.restyle = Some(Restyle {
+            since,
+            theme,
+            font_step,
+        });
+    }
+
+    /// 点过但还没换上的主题和字号，没有就是现在的。设置面板照它显示。
+    fn pending_style(&self) -> (usize, usize) {
+        self.restyle
+            .map_or((self.theme, self.font_step), |restyle| {
+                (restyle.theme, restyle.font_step)
+            })
     }
 
     fn theme(&self) -> &'static Theme {
@@ -2275,13 +2306,22 @@ impl Render for Reader {
             self.palette = palette;
             (false, None)
         };
-        // 换主题：旧主题的字淡出，到点换上新主题（这时才重排），空白一会儿后新的字淡入。
+        // 换主题、字号：旧的字淡出，到点换上新的（这时才重排），空白一会儿后新的字淡入。
+        // 新排版的第一章还没排好就一直空白着，排好了再淡入，不让旧排版先淡回来再跳。
         let mut text_opacity = 1.0;
-        if let Some((since, index)) = self.restyle {
-            let age = now.duration_since(since);
-            if age >= RESTYLE_OUT && self.theme != index {
-                self.theme = index;
+        if let Some(mut restyle) = self.restyle {
+            let mut age = now.duration_since(restyle.since);
+            if age >= RESTYLE_OUT
+                && (self.theme, self.font_step) != (restyle.theme, restyle.font_step)
+            {
+                (self.theme, self.font_step) = (restyle.theme, restyle.font_step);
                 self.save_settings();
+            }
+            let blank_until = RESTYLE_OUT + RESTYLE_GAP;
+            if age > blank_until && self.shown_generation != self.generation {
+                restyle.since = now - blank_until;
+                self.restyle = Some(restyle);
+                age = blank_until;
             }
             let share = |part: Duration, from: Duration| {
                 (age.saturating_sub(from).as_secs_f32() / part.as_secs_f32()).min(1.0)

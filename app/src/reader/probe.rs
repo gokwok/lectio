@@ -93,11 +93,11 @@ impl Reader {
             );
             let _ = log.write_all(fonts.as_bytes());
 
-            // LECTIO_PROBE=1 走全部操作；写成操作名的一部分（如 `chrome`）就只走名字含它的几种，剖析时用。
-            let only = std::env::var("LECTIO_PROBE").unwrap_or_default();
+            // LECTIO_PROBE_ONLY 写成操作名的一部分（如 `chrome`）就只走名字含它的几种，剖析时用。
+            let only = std::env::var("LECTIO_PROBE_ONLY").unwrap_or_default();
             for scenario in scenarios()
                 .into_iter()
-                .filter(|scenario| only == "1" || scenario.name.contains(only.as_str()))
+                .filter(|scenario| scenario.name.contains(only.as_str()))
             {
                 if laid_out(&this, cx, true).await.is_none() {
                     return;
@@ -456,21 +456,27 @@ fn scenarios() -> Vec<Scenario> {
             .collect(),
             settle: ms(300),
         },
-        // 换主题：旧字淡出、空白、新字淡入，再换回来。
+        // 换主题、字号：旧字淡出、空白、新字淡入，各换过去再换回来。
         Scenario {
-            name: "theme switch",
+            name: "theme + font size",
             setup: vec![set_turn(PageTurn::Slide, 24)],
-            steps: (0..2)
-                .map(|_| {
-                    act(
-                        |reader, _| {
-                            let other = if reader.theme == 0 { 1 } else { 0 };
-                            reader.restyle = Some((Instant::now(), other));
-                        },
-                        ms(1500),
-                    )
-                })
-                .collect(),
+            steps: [
+                |reader: &mut Reader| (if reader.theme == 0 { 1 } else { 0 }, reader.font_step),
+                |reader: &mut Reader| (if reader.theme == 0 { 1 } else { 0 }, reader.font_step),
+                |reader: &mut Reader| (reader.theme, reader.font_step + 1),
+                |reader: &mut Reader| (reader.theme, reader.font_step - 1),
+            ]
+            .into_iter()
+            .map(|style| {
+                act(
+                    move |reader, _| {
+                        let (theme, font_step) = style(reader);
+                        reader.restyle_to(theme, font_step);
+                    },
+                    ms(1500),
+                )
+            })
+            .collect(),
             settle: ms(300),
         },
         // 换字号重排，读者所在一章先排好后马上往后连点，下一章落地时正赶上翻页。
