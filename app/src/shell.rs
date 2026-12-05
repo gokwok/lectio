@@ -369,6 +369,7 @@ impl Shell {
                 #[cfg(target_os = "ios")]
                 {
                     crate::native::listen(cx);
+                    Reader::warm_selection(cx);
                     if let Some(log) = probe_log {
                         Reader::start_probe(log, cx);
                     }
