@@ -1745,7 +1745,6 @@ impl Reader {
         let Some(page) = self.page(at) else {
             return paint;
         };
-        let theme = self.theme();
         for image in &page.images {
             let Some(decoded) = self
                 .images
@@ -1787,28 +1786,33 @@ impl Reader {
             paint.extend(self.band_paint(page, &band, 0.0, veil));
         }
         if folio > 0.0 {
-            let muted = Rgba {
-                a: folio,
-                ..theme.muted()
-            };
-            let number = self
-                .page_number(Locator {
-                    spine_index: at.spine,
-                    char_offset: page.start,
-                })
-                .map(|number| number.to_string());
-            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
-                let Some(text) = text else {
-                    continue;
-                };
-                paint.extend(centered_glyphs(
-                    &text,
-                    center_y,
-                    self.page_width,
-                    muted,
-                    window,
-                ));
-            }
+            let number = self.page_number(Locator {
+                spine_index: at.spine,
+                char_offset: page.start,
+            });
+            paint.extend(self.folio_paint(folio, number, window));
+        }
+        paint
+    }
+
+    fn folio_paint(&self, opacity: f32, number: Option<usize>, window: &Window) -> Vec<Paint> {
+        let muted = Rgba {
+            a: opacity,
+            ..self.theme().muted()
+        };
+        let header = self
+            .notice
+            .as_ref()
+            .map_or(&self.title, |(notice, _)| notice);
+        let mut paint = centered_glyphs(header, HEADER_Y, self.page_width, muted, window);
+        if let Some(number) = number {
+            paint.extend(centered_glyphs(
+                &number.to_string(),
+                FOLIO_Y,
+                self.page_width,
+                muted,
+                window,
+            ));
         }
         paint
     }
@@ -1980,21 +1984,11 @@ impl Reader {
                     gpui::linear_color_stop(clear, 1.0),
                 ))
         };
-        let mut folio_paint = Vec::new();
-        if folio > 0.0 {
-            let muted = Rgba {
-                a: folio,
-                ..self.theme().muted()
-            };
-            let number = self
-                .page_number(self.reading_at())
-                .map(|number| number.to_string());
-            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
-                if let Some(text) = text {
-                    folio_paint.extend(centered_glyphs(&text, center_y, width, muted, window));
-                }
-            }
-        }
+        let folio_paint = if folio > 0.0 {
+            self.folio_paint(folio, self.page_number(self.reading_at()), window)
+        } else {
+            Vec::new()
+        };
         div()
             .absolute()
             .size_full()
@@ -2080,10 +2074,14 @@ impl Render for Reader {
         let turning = turning || faded.is_some();
         let fading = now.duration_since(self.overlay_changed) < FADE
             || now.duration_since(self.guide_toggled.0) < FADE;
-        let noticing = self
+        if self
             .notice
             .as_ref()
-            .is_some_and(|(_, since)| now.duration_since(*since) < NOTICE + FADE)
+            .is_some_and(|(_, since)| now.duration_since(*since) >= NOTICE + FADE)
+        {
+            self.notice = None;
+        }
+        let noticing = self.notice.is_some()
             || self
                 .font_changed
                 .is_some_and(|since| now.duration_since(since) < NOTICE + FADE);
