@@ -526,6 +526,7 @@ impl Reader {
             bookmarked: self.is_bookmarked(),
             dark: self.theme().dark,
             line_guide: self.guide.map(|_| self.dimming),
+            home_indicator_hidden: self.overlay == Overlay::None,
         }
     }
 }
