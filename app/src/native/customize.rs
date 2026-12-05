@@ -29,13 +29,15 @@ use objc2_ui_kit::{
     UIFontDescriptor, UIFontDescriptorFamilyAttribute, UIFontDescriptorTraitsAttribute,
     UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold, UIFontWeightTrait,
     UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel, UIMenu,
-    UIMenuElement, UIMenuElementState, UIMutableTraits, UINavigationController,
+    UIMenuElement, UIMenuElementState, UINavigationController,
     UINavigationItemLargeTitleDisplayMode, UIScrollView, UISlider, UISwitch, UIView,
     UIViewController,
 };
 
+use crate::localization::{tr, tr_numbers};
+
 use super::{
-    Event, SHEET, SINK, action, emit, interface_style, label, rgb, styled, symbol, ui_weight,
+    Event, SHEET, SINK, action, emit, label, rgb, set_sheet_appearance, styled, symbol, ui_weight,
 };
 
 /// Customize Theme 要显示的全部内容。
@@ -132,7 +134,7 @@ impl Spacing {
         match self {
             Spacing::Line => format!("{value:.2}"),
             Spacing::Character | Spacing::Word | Spacing::Margins => {
-                format!("{}%", value.round() as i32)
+                tr("{0}%").replace("{0}", &(value.round() as i32).to_string())
             }
         }
     }
@@ -167,17 +169,17 @@ const COLUMNS_CARD: f64 = 652.0;
 const RESET_CARD: (f64, f64) = (780.0, 50.0);
 const CONTENT_HEIGHT: f64 = 964.0;
 
-const SAMPLE: &str = "夜色渐深，我在窗边坐下，翻开那本读了一半的书，想趁着安静把它读完。窗外的风停了，灯下只剩书页翻动的声音。";
+const SAMPLE: &str = "As night fell, I sat by the window and opened the book I had left half-read. I hoped to finish it in the quiet. Outside, the wind had stopped, and under the lamp I could hear only the turning of pages.";
 const SAMPLE_LATIN: &str = "At dusk I took a book to the window and settled in to read. The wind had dropped outside, and the room was quiet enough to hear each page turn.";
-const FONT_CHOICES: [(&str, &str, bool); 8] = [
-    ("苹方", "PingFang SC", false),
-    ("宋体", "Songti SC", true),
-    ("楷体", "Kaiti SC", true),
-    ("圆体", "Yuanti SC", true),
-    ("冬青黑体", "Hiragino Sans GB", false),
-    ("黑体", "Heiti SC", false),
-    ("Palatino", "Palatino", false),
-    ("Georgia", "Georgia", false),
+const FONT_CHOICES: [(&str, bool); 8] = [
+    ("PingFang SC", false),
+    ("Songti SC", true),
+    ("Kaiti SC", true),
+    ("Yuanti SC", true),
+    ("Hiragino Sans GB", false),
+    ("Heiti SC", false),
+    ("Palatino", false),
+    ("Georgia", false),
 ];
 
 struct CustomizeSheet {
@@ -240,7 +242,7 @@ pub fn open_customize(customize: Customize) {
     let width = 440.0;
 
     let item = root.navigationItem();
-    item.setTitle(Some(&NSString::from_str("Customize Theme")));
+    item.setTitle(Some(&NSString::from_str(&tr("Customize Theme"))));
     item.setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Never);
     let close = UIBarButtonItem::initWithBarButtonSystemItem_primaryAction(
         UIBarButtonItem::alloc(mtm),
@@ -260,13 +262,10 @@ pub fn open_customize(customize: Customize) {
         UIView::alloc(mtm),
         CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, DIVIDER_Y)),
     );
-    // 行距拉大时第三行越过分隔线，截掉。
-    preview.setClipsToBounds(true);
     view.addSubview(&preview);
     let glyphs = UILabel::new(mtm);
     preview.addSubview(&glyphs);
     let sample = UILabel::new(mtm);
-    sample.setNumberOfLines(3);
     preview.addSubview(&sample);
     let divider = UIView::initWithFrame(
         UIView::alloc(mtm),
@@ -289,7 +288,7 @@ pub fn open_customize(customize: Customize) {
 
     let header = |text: &str, center_y: f64| {
         let header = label(
-            text,
+            &tr(text),
             20.0,
             unsafe { UIFontWeightSemibold },
             &UIColor::labelColor(),
@@ -327,7 +326,7 @@ pub fn open_customize(customize: Customize) {
     };
     let row_label = |text: &str, x: f64, center_y: f64| {
         let row = label(
-            text,
+            &tr(text),
             17.0,
             unsafe { UIFontWeightRegular },
             &UIColor::labelColor(),
@@ -391,7 +390,7 @@ pub fn open_customize(customize: Customize) {
     scroll.addSubview(&font);
     separator(TEXT_CARD + ROW, ICON_TEXT_X);
     let bold_icon = label(
-        "B",
+        &tr("B"),
         22.0,
         unsafe { UIFontWeightBold },
         &UIColor::labelColor(),
@@ -416,7 +415,7 @@ pub fn open_customize(customize: Customize) {
             let top = LAYOUT_CARD + ROW + index as f64 * SPACING_BLOCK;
             separator(top, ROW_TEXT_X);
             let title = label(
-                spacing.title(),
+                &tr(spacing.title()),
                 15.0,
                 unsafe { UIFontWeightRegular },
                 &UIColor::tertiaryLabelColor(),
@@ -429,7 +428,7 @@ pub fn open_customize(customize: Customize) {
             scroll.addSubview(&title);
             let icon: Retained<UIView> = if matches!(spacing, Spacing::Character) {
                 let icon = label(
-                    "Abc\n↔",
+                    &tr("Abc\n↔"),
                     13.0,
                     unsafe { UIFontWeightRegular },
                     &UIColor::labelColor(),
@@ -514,7 +513,7 @@ pub fn open_customize(customize: Customize) {
     card(RESET_CARD.0, RESET_CARD.1);
     let reset_configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
     reset_configuration.setAttributedTitle(Some(&styled(
-        "Reset Theme",
+        &tr("Reset Theme"),
         &UIFont::systemFontOfSize(17.0),
         &UIColor::systemRedColor(),
     )));
@@ -552,7 +551,7 @@ pub fn open_customize(customize: Customize) {
     }
     controller.setModalInPresentation(true);
     apply(&views, &customize, None, mtm);
-    style(&controller, customize.dark);
+    set_sheet_appearance(&controller, customize.dark);
     CUSTOMIZE.with(|slot| {
         *slot.borrow_mut() = Some(CustomizeSheet {
             controller: controller.clone(),
@@ -581,7 +580,7 @@ pub fn update_customize(customize: &Customize) {
     };
     apply(&views, customize, Some(&previous), mtm);
     if previous.dark != customize.dark {
-        style(&controller, customize.dark);
+        set_sheet_appearance(&controller, customize.dark);
     }
 }
 
@@ -592,14 +591,6 @@ pub fn close_customize() {
     };
     if let Some(presenting) = sheet.controller.presentingViewController() {
         presenting.dismissViewControllerAnimated_completion(true, None);
-    }
-}
-
-fn style(controller: &UINavigationController, dark: bool) {
-    let style = interface_style(dark);
-    controller.setOverrideUserInterfaceStyle(style);
-    if let Some(presentation) = controller.presentationController() {
-        presentation.traitOverrides().setUserInterfaceStyle(style);
     }
 }
 
@@ -616,13 +607,10 @@ fn apply(
         draw_preview(views, &customize.preview);
     }
     if differs(&|previous| previous.preview.family != customize.preview.family) {
-        let name = FONT_CHOICES
-            .iter()
-            .find(|(_, family, _)| *family == customize.preview.family.as_ref())
-            .map_or(customize.preview.family.as_ref(), |(name, _, _)| *name);
+        let name = tr(&customize.preview.family);
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         configuration.setAttributedTitle(Some(&styled(
-            name,
+            &name,
             &UIFont::systemFontOfSize(17.0),
             &UIColor::secondaryLabelColor(),
         )));
@@ -687,12 +675,9 @@ fn draw_preview(views: &CustomizeViews, preview: &Preview) {
 
     let sample = &views.sample;
     let line = SAMPLE_SIZE * f64::from(preview.line_height);
-    let passage = if preview.latin { SAMPLE_LATIN } else { SAMPLE };
-    let text = styled(
-        passage,
-        &family_font(&preview.family, SAMPLE_SIZE, weight),
-        &color,
-    );
+    let passage = tr(if preview.latin { SAMPLE_LATIN } else { SAMPLE });
+    let face = family_font(&preview.family, SAMPLE_SIZE, weight);
+    let text = styled(&passage, &face, &color);
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setMinimumLineHeight(line);
     paragraph.setMaximumLineHeight(line);
@@ -709,7 +694,7 @@ fn draw_preview(views: &CustomizeViews, preview: &Preview) {
         text.addAttribute_value_range(NSKernAttributeName, &kern, range);
     }
     if preview.word_spacing != 0.0 {
-        let mut slots = word_spacing_after(passage).into_iter().peekable();
+        let mut slots = word_spacing_after(&passage).into_iter().peekable();
         let kern = NSNumber::numberWithDouble(
             SAMPLE_SIZE * f64::from(preview.letter_spacing + preview.word_spacing),
         );
@@ -733,12 +718,20 @@ fn draw_preview(views: &CustomizeViews, preview: &Preview) {
     // 折行模式只截掉第三行之后的字，不加省略号。
     sample.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     let inset = SAMPLE_INSET + f64::from(preview.margin);
+    let top = (SAMPLE_FIRST_LINE - line / 2.0).max(GLYPHS.1 + 22.0);
+    let row_height = line.max(unsafe { face.lineHeight() }).ceil();
+    let rows = (((DIVIDER_Y - top - 4.0) / row_height).floor() as isize).clamp(1, 3);
+    sample.setNumberOfLines(rows);
     let frame = CGRect::new(
-        CGPoint::new(inset, SAMPLE_FIRST_LINE - line / 2.0),
-        CGSize::new(440.0 - 2.0 * inset, 3.0 * line),
+        CGPoint::new(inset, top),
+        CGSize::new(
+            views.preview.bounds().size.width - 2.0 * inset,
+            rows as f64 * row_height,
+        ),
     );
     sample.setFrame(frame);
-    sample.setMaskView(Some(&fade_mask(frame.size, line, sample.mtm())));
+    let fade = (rows == 3).then(|| fade_mask(frame.size, row_height, sample.mtm()));
+    sample.setMaskView(fade.as_deref());
 }
 
 /// 第三行往下渐隐（录屏第 83.75 秒），前两行不动。
@@ -780,14 +773,18 @@ pub(super) fn glyph_pair(
     small: &UIFont,
     color: &UIColor,
 ) -> Retained<NSMutableAttributedString> {
-    let glyphs = styled("大小", large, color);
-    // SAFETY: 字体属性的值就是 UIFont。
-    unsafe {
-        glyphs.addAttribute_value_range(
-            objc2_ui_kit::NSFontAttributeName,
-            small,
-            NSRange::new(1, 1),
-        );
+    let pair = tr("Aa");
+    let glyphs = styled(&pair, large, color);
+    if let Some((last, _)) = pair.char_indices().last().filter(|(index, _)| *index > 0) {
+        let start = pair[..last].encode_utf16().count();
+        // SAFETY: 字体属性的值就是 UIFont。
+        unsafe {
+            glyphs.addAttribute_value_range(
+                objc2_ui_kit::NSFontAttributeName,
+                small,
+                NSRange::new(start, glyphs.length() - start),
+            );
+        }
     }
     glyphs
 }
@@ -830,7 +827,7 @@ fn columns_menu(current: Columns, mtm: MainThreadMarker) -> Retained<UIMenu> {
             RcBlock::new(move |_: NonNull<UIAction>| change(|values| values.columns = columns));
         let item = unsafe {
             UIAction::actionWithTitle_image_identifier_handler(
-                &NSString::from_str(title),
+                &NSString::from_str(&tr(title)),
                 None,
                 None,
                 RcBlock::as_ptr(&handler),
@@ -860,19 +857,19 @@ fn push_fonts() {
     };
     let list = UIViewController::new(mtm);
     list.navigationItem()
-        .setTitle(Some(&NSString::from_str("Font")));
+        .setTitle(Some(&NSString::from_str(&tr("Font"))));
     let Some(view) = list.view() else {
         return;
     };
     view.setBackgroundColor(Some(&UIColor::systemGroupedBackgroundColor()));
     let top = 72.0;
-    let choices: Vec<_> = std::iter::once(("Original", None, true))
+    let choices: Vec<_> = std::iter::once((None, true))
         .chain(
             FONT_CHOICES
                 .into_iter()
-                .filter_map(|(name, family, downloadable)| {
+                .filter_map(|(family, downloadable)| {
                     let installed = font_installed(family);
-                    (installed || downloadable).then_some((name, Some(family), installed))
+                    (installed || downloadable).then_some((Some(family), installed))
                 }),
         )
         .collect();
@@ -888,14 +885,16 @@ fn push_fonts() {
     card.setCornerConfiguration(&rounded(CARD_RADIUS));
     view.addSubview(&card);
     let downloading = std::rc::Rc::new(std::cell::Cell::new(false));
-    for (index, (name, family, installed)) in choices.into_iter().enumerate() {
+    for (index, (family, installed)) in choices.into_iter().enumerate() {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         let face = if let Some(family) = family.filter(|_| installed) {
             family_font(family, 17.0, unsafe { UIFontWeightRegular })
         } else {
             UIFont::systemFontOfSize(17.0)
         };
-        configuration.setAttributedTitle(Some(&styled(name, &face, &UIColor::labelColor())));
+        // Apple 图书的中文字体列表也将默认选项写作 Original。
+        let name = family.map_or_else(|| "Original".to_owned(), tr);
+        configuration.setAttributedTitle(Some(&styled(&name, &face, &UIColor::labelColor())));
         let selected = family == customize.values.font.as_deref();
         let y = top + index as f64 * ROW;
         if selected || !installed {
@@ -1052,7 +1051,7 @@ pub async fn activate_reader_font(
 ) {
     if !FONT_CHOICES
         .iter()
-        .any(|&(_, name, downloadable)| downloadable && name == family.as_ref())
+        .any(|&(name, downloadable)| downloadable && name == family.as_ref())
     {
         return;
     }
@@ -1094,11 +1093,11 @@ fn download_font(
         return;
     };
     let Some(progress) = begin_font_match(family) else {
-        label.setText(Some(&NSString::from_str("Tap to retry")));
+        label.setText(Some(&NSString::from_str(&tr("Tap to retry"))));
         downloading.set(false);
         return;
     };
-    label.setText(Some(&NSString::from_str("Downloading…")));
+    label.setText(Some(&NSString::from_str(&tr("Downloading…"))));
     let controller = objc2::rc::Weak::from_retained(controller);
     let list = objc2::rc::Weak::from_retained(list);
     let timer = cx.background_executor().clone();
@@ -1119,11 +1118,14 @@ fn download_font(
                         break;
                     }
                     FONT_MATCH_FAILED | FONT_MATCHED => {
-                        label.setText(Some(&NSString::from_str("Tap to retry")));
+                        label.setText(Some(&NSString::from_str(&tr("Tap to retry"))));
                         break;
                     }
                     0 => {}
-                    percent => label.setText(Some(&NSString::from_str(&format!("{percent}%")))),
+                    percent => label.setText(Some(&NSString::from_str(&tr_numbers(
+                        "{0}%",
+                        &[percent as usize],
+                    )))),
                 }
             }
             downloading.set(false);

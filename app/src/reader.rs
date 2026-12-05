@@ -21,6 +21,7 @@ use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
 
+use crate::localization::tr;
 use crate::theme::{DARK_THEMES, THEMES, Theme};
 
 mod chrome;
@@ -249,8 +250,9 @@ pub struct Reader {
     customizations: [ThemeCustomization; 6],
     /// Customize Theme 开着时，打开那一刻当前主题的样子：点 ✕ 回到它。
     customizing: Option<ThemeCustomization>,
-    /// 系统是深色外观（Match Device 跟着它），由原生层在启动和系统切换时告诉 Reader。
-    system_dark: bool,
+    palette: &'static [Theme; 6],
+    #[cfg(target_os = "ios")]
+    appearance_snapshot: Option<(crate::native::PageSnapshot, u8)>,
     /// 周围暗（Match Surroundings 跟着它）。iOS 没有公开的环境光接口，用屏幕亮度代替：
     /// 自动亮度开着时，它随环境光变。
     surroundings_dark: bool,
@@ -396,7 +398,9 @@ impl Reader {
             appearance: settings.appearance,
             customizations,
             customizing: None,
-            system_dark: false,
+            palette: &THEMES,
+            #[cfg(target_os = "ios")]
+            appearance_snapshot: None,
             surroundings_dark: false,
             bookmarks,
             highlights,
@@ -423,11 +427,7 @@ impl Reader {
     }
 
     fn theme(&self) -> &'static Theme {
-        if self.night() {
-            &DARK_THEMES[self.theme]
-        } else {
-            &THEMES[self.theme]
-        }
+        &self.palette[self.theme]
     }
 
     /// 主题自己的字体，读者选的字体在 layout_for 里覆盖它。
@@ -498,14 +498,23 @@ impl Reader {
         }
     }
 
-    /// 外观此刻是不是深色。
-    fn night(&self) -> bool {
-        match self.appearance {
+    fn resolve_palette(&self, window: &Window) -> &'static [Theme; 6] {
+        let dark = match self.appearance {
             Appearance::Light => false,
             Appearance::Dark => true,
-            Appearance::MatchDevice => self.system_dark,
+            Appearance::MatchDevice => {
+                #[cfg(target_os = "ios")]
+                {
+                    crate::native::device_dark(window)
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    window.appearance() == gpui::WindowAppearance::Dark
+                }
+            }
             Appearance::MatchSurroundings => self.surroundings_dark,
-        }
+        };
+        if dark { &DARK_THEMES } else { &THEMES }
     }
 
     fn pages(&self, spine: usize) -> Option<&Arc<Vec<Page>>> {
@@ -1726,7 +1735,7 @@ impl Reader {
         } else {
             "Bookmark: Removed"
         };
-        self.notice = Some((message.into(), Instant::now()));
+        self.notice = Some((tr(message).into(), Instant::now()));
     }
 
     fn is_bookmarked(&self) -> bool {
@@ -2047,6 +2056,42 @@ impl Render for Reader {
         self.page_width = width;
         self.page_height = height;
         let now = Instant::now();
+        let palette = self.resolve_palette(window);
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.palette = palette;
+        }
+        #[cfg(target_os = "ios")]
+        let previous_appearance = (self.theme().dark, self.palette);
+        #[cfg(target_os = "ios")]
+        let (appearance_pending, reveal) = if let Some((_, frames)) = &mut self.appearance_snapshot
+        {
+            // Metal 和 Core Animation 分开上屏。先让旧页快照盖住 Metal，再画新页，最后连同 UIKit 外观一起揭开。
+            if self.palette != palette {
+                self.palette = palette;
+                *frames = 1;
+                (true, None)
+            } else if *frames > 0 {
+                *frames -= 1;
+                (true, None)
+            } else {
+                (
+                    false,
+                    self.appearance_snapshot
+                        .take()
+                        .map(|(snapshot, _)| snapshot),
+                )
+            }
+        } else if self.palette != palette
+            && self.layout_key.is_some()
+            && let Some(snapshot) = crate::native::hold_current_page(window)
+        {
+            self.appearance_snapshot = Some((snapshot, 0));
+            (true, None)
+        } else {
+            self.palette = palette;
+            (false, None)
+        };
         // 换主题：旧主题的字淡出，到点换上新主题（这时才重排），空白一会儿后新的字淡入。
         let mut text_opacity = 1.0;
         if let Some((since, index)) = self.restyle {
@@ -2105,14 +2150,6 @@ impl Render for Reader {
         #[cfg(target_os = "ios")]
         {
             crate::ios::set_animating(animating);
-            crate::ios::set_status_bar(
-                self.overlay == Overlay::None,
-                if theme.dark {
-                    gpui_ios::StatusBarContentStyle::Light
-                } else {
-                    gpui_ios::StatusBarContentStyle::Dark
-                },
-            );
             // 录屏第 52、72 秒：设置面板开着时右上角的书签还在。界面栏收着时，有书签的页也留着它，
             // 随这一页滑进来显现（第 92.5 秒）。
             let shown = self.presence(now, FADE, |o| {
@@ -2132,23 +2169,43 @@ impl Render for Reader {
                 window.request_animation_frame();
             }
             let bookmark = shown.max(on_page);
-            crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+            let update_appearance = || {
+                crate::ios::set_status_bar(
+                    self.overlay == Overlay::None,
+                    if theme.dark {
+                        gpui_ios::StatusBarContentStyle::Light
+                    } else {
+                        gpui_ios::StatusBarContentStyle::Dark
+                    },
+                );
+                crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+                match self.overlay {
+                    Overlay::Contents => crate::native::update_contents(&self.native_contents()),
+                    Overlay::Settings => {
+                        crate::native::update_settings(self.native_settings(now));
+                        if self.customizing.is_some() {
+                            crate::native::update_customize(&self.native_customize(width, height));
+                        }
+                    }
+                    Overlay::Search => crate::native::update_search(&self.native_search()),
+                    Overlay::Note => crate::native::highlights::update_note_appearance(theme.dark),
+                    _ => {}
+                }
+                if let Some(snapshot) = &reveal {
+                    snapshot.reveal();
+                }
+            };
+            if appearance_pending {
+                window.request_animation_frame();
+            } else if reveal.is_some() || previous_appearance != (theme.dark, self.palette) {
+                crate::native::without_appearance_animation(update_appearance);
+            } else {
+                update_appearance();
+            }
             if self.drive_selection(now) {
                 window.request_animation_frame();
             }
             self.drive_curl(window, cx);
-            if self.overlay == Overlay::Contents {
-                crate::native::update_contents(&self.native_contents());
-            }
-            if self.overlay == Overlay::Settings {
-                crate::native::update_settings(self.native_settings(now));
-                if self.customizing.is_some() {
-                    crate::native::update_customize(&self.native_customize(width, height));
-                }
-            }
-            if self.overlay == Overlay::Search {
-                crate::native::update_search(&self.native_search());
-            }
         }
 
         // 整设备像素对齐：页面停在小数位置时，所有字形都会按新的亚像素位置重新光栅化。

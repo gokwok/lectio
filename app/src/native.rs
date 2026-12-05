@@ -53,6 +53,7 @@ use objc2_ui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::localization::{tr, tr_numbers};
 use crate::reader::{Press, Reader, SelectionAction};
 use crate::theme::Theme;
 
@@ -99,8 +100,7 @@ pub enum Event {
     CloseCustomize {
         keep: bool,
     },
-    /// 系统外观是不是深色。启动时报一次，之后系统切换时再报。
-    SystemDark(bool),
+    DeviceAppearanceChanged,
     /// 屏幕亮度（0–1）。启动时报一次，之后变了再报。
     Brightness(f32),
     LineGuideOn,
@@ -297,17 +297,22 @@ pub fn chrome(window: &Window, chrome: Chrome) {
         views.overlay.ivars().scrub.set(chrome.scrub);
         views.back.setHidden(chrome.back.is_none());
         if let Some((frame, page)) = chrome.back {
-            views.back.setFrame(cg_rect(frame));
             if previous.and_then(|previous| previous.back.map(|(_, page)| page)) != Some(page) {
                 let configuration = glass_configuration(None, mtm);
                 configuration.setCornerStyle(UIButtonConfigurationCornerStyle::Capsule);
                 configuration.setAttributedTitle(Some(&styled(
-                    &format!("Back to page {page}"),
+                    &tr_numbers("Back to page {0}", &[page]),
                     &UIFont::systemFontOfSize_weight(15.0, unsafe { UIFontWeightMedium }),
                     &UIColor::labelColor(),
                 )));
                 views.back.setConfiguration(Some(&configuration));
             }
+            let mut frame = cg_rect(frame);
+            let fitted = views
+                .back
+                .sizeThatFits(CGSize::new(f64::MAX, frame.size.height));
+            frame.size.width = frame.size.width.max(fitted.width);
+            views.back.setFrame(frame);
         }
         for (button, frame, opacity) in [
             (&views.close, chrome.close, chrome.opacity),
@@ -320,6 +325,14 @@ pub fn chrome(window: &Window, chrome: Chrome) {
             button.setHidden(opacity == 0.0);
         }
         if previous.is_none_or(|previous| previous.bookmarked != chrome.bookmarked) {
+            highlights::accessibility_label(
+                &views.bookmark,
+                if chrome.bookmarked {
+                    "Remove Bookmark"
+                } else {
+                    "Add Bookmark"
+                },
+            );
             let image = if chrome.bookmarked {
                 // 录屏第 12 秒的红书签，#F2483B，比 systemRed 暗一点。玻璃按钮不理 baseForegroundColor，
                 // 只能把颜色画进图里。
@@ -337,9 +350,12 @@ pub fn chrome(window: &Window, chrome: Chrome) {
                 .setConfiguration(Some(&glass_configuration(image.as_deref(), mtm)));
         }
         if previous.is_none_or(|previous| previous.dark != chrome.dark) {
-            views
-                .overlay
-                .setOverrideUserInterfaceStyle(interface_style(chrome.dark));
+            let style = interface_style(chrome.dark);
+            // 系统切换外观时，阅读窗口继续使用已上屏的纸色，直到新的一帧揭开。
+            if let Some(window) = views.metal.window() {
+                window.setOverrideUserInterfaceStyle(style);
+            }
+            views.overlay.setOverrideUserInterfaceStyle(style);
         }
         if previous.is_none_or(|previous| previous.line_guide != chrome.line_guide) {
             views.more.setMenu(Some(&more_menu(chrome.line_guide, mtm)));
@@ -347,26 +363,85 @@ pub fn chrome(window: &Window, chrome: Chrome) {
     });
 }
 
-/// Match Device 和 Match Surroundings 跟着的两样系统状态：系统外观和屏幕亮度。现在各报一次，之后变了再报。
+pub fn restore_shell_appearance() {
+    let window = VIEWS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let views = slot.as_mut()?;
+        views.chrome = None;
+        views.metal.window()
+    });
+    if let Some(window) = window {
+        window.setOverrideUserInterfaceStyle(UIUserInterfaceStyle::Unspecified);
+    }
+}
+
+pub fn device_dark(window: &Window) -> bool {
+    let Some(scene) = metal_view(window)
+        .and_then(|view| view.window())
+        .and_then(|window| window.windowScene())
+    else {
+        return window.appearance() == gpui::WindowAppearance::Dark;
+    };
+    unsafe { scene.traitCollection().userInterfaceStyle() == UIUserInterfaceStyle::Dark }
+}
+
+pub struct PageSnapshot(Retained<UIView>);
+
+impl PageSnapshot {
+    pub fn reveal(&self) {
+        self.0.removeFromSuperview();
+    }
+}
+
+impl Drop for PageSnapshot {
+    fn drop(&mut self) {
+        self.reveal();
+    }
+}
+
+pub fn hold_current_page(window: &Window) -> Option<PageSnapshot> {
+    let metal = metal_view(window)?;
+    let parent = metal.superview()?;
+    // 拷贝像素，避免视图快照在系统过渡期间仍采到新提交的 Metal 表面。
+    let bounds = metal.bounds();
+    let rendered = std::rc::Rc::new(Cell::new(false));
+    let captured = rendered.clone();
+    let view = metal.clone();
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        captured.set(view.drawViewHierarchyInRect_afterScreenUpdates(bounds, false));
+    });
+    let renderer =
+        UIGraphicsImageRenderer::initWithSize(UIGraphicsImageRenderer::alloc(), bounds.size);
+    // SAFETY: UIKit calls the render block synchronously on the main thread.
+    let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+    let snapshot = if rendered.get() {
+        Retained::into_super(UIImageView::initWithImage(
+            UIImageView::alloc(metal.mtm()),
+            Some(&image),
+        ))
+    } else {
+        metal.snapshotViewAfterScreenUpdates(false)?
+    };
+    snapshot.setFrame(metal.frame());
+    snapshot.setUserInteractionEnabled(false);
+    parent.insertSubview_aboveSubview(&snapshot, &metal);
+    Some(PageSnapshot(snapshot))
+}
+
+pub fn without_appearance_animation(update: impl Fn()) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        UIView::performWithoutAnimation(&RcBlock::new(update), mtm);
+    }
+}
+
 /// 外观从窗口场景读：浮层和面板都改过自己的外观，场景没有，它的就是系统的。
 fn observe_environment(view: &UIView) {
-    let Some(window) = view.window() else {
+    let Some(scene) = view.window().and_then(|window| window.windowScene()) else {
         return;
     };
-    let Some(scene) = window.windowScene() else {
-        return;
-    };
-    // SAFETY: 只在主线程上读。
-    let is_dark = |traits: &UITraitCollection| {
-        (unsafe { traits.userInterfaceStyle() }) == UIUserInterfaceStyle::Dark
-    };
-    emit(Event::SystemDark(is_dark(&scene.traitCollection())));
     let handler = RcBlock::new(
-        move |environment: NonNull<ProtocolObject<dyn UITraitEnvironment>>,
-              _previous: NonNull<UITraitCollection>| {
-            // SAFETY: UIKit 交来的是正在通知的那个场景，回调期间活着。
-            let traits = unsafe { environment.as_ref() }.traitCollection();
-            emit(Event::SystemDark(is_dark(&traits)));
+        |_: NonNull<ProtocolObject<dyn UITraitEnvironment>>, _: NonNull<UITraitCollection>| {
+            emit(Event::DeviceAppearanceChanged);
         },
     );
     // SAFETY: 类对象也是对象；UIKit 要的正是一组特征类。
@@ -392,6 +467,15 @@ fn observe_environment(view: &UIView) {
             &brightness,
         )
     };
+}
+
+fn set_sheet_appearance(controller: &UIViewController, dark: bool) {
+    let style = interface_style(dark);
+    // 浮动面板的玻璃也会读取 presentation 的 trait。
+    if let Some(presentation) = controller.presentationController() {
+        presentation.traitOverrides().setUserInterfaceStyle(style);
+    }
+    controller.setOverrideUserInterfaceStyle(style);
 }
 
 fn interface_style(dark: bool) -> UIUserInterfaceStyle {
@@ -452,13 +536,17 @@ impl Overlay {
     }
 }
 
-fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
+fn metal_view(window: &Window) -> Option<Retained<UIView>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
         return None;
     };
     // SAFETY: gpui-pre-ios 交出来的窗口句柄就是它的 Metal 视图，窗口在它就在。
-    let metal = unsafe { Retained::retain(handle.ui_view.as_ptr().cast::<UIView>()) }?;
+    unsafe { Retained::retain(handle.ui_view.as_ptr().cast::<UIView>()) }
+}
+
+fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
+    let metal = metal_view(window)?;
     let superview = metal.superview()?;
     let pages = unsafe {
         UIPageViewController::initWithTransitionStyle_navigationOrientation_options(
@@ -532,6 +620,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         )
     };
     let close = glass_button("xmark");
+    highlights::accessibility_label(&close, "Close");
     close.addAction_forControlEvents(
         &action(|| emit(Event::CloseBook), mtm),
         UIControlEvents::PrimaryActionTriggered,
@@ -548,6 +637,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         UIControlEvents::PrimaryActionTriggered,
     );
     let more = glass_button("ellipsis");
+    highlights::accessibility_label(&more, "Menu");
     more.setMenu(Some(&more_menu(None, mtm)));
     more.setShowsMenuAsPrimaryAction(true);
     // 菜单从底部的按钮往上长。默认顺序会把第一项翻到离按钮最近处，Apple 图书是 Line Guide 一排在最上面。
@@ -940,7 +1030,7 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
             .collect();
             let section = |title: &str, children: &[Retained<UIMenuElement>]| {
                 Retained::into_super(UIMenu::menuWithTitle_image_identifier_options_children(
-                    &NSString::from_str(title),
+                    &NSString::from_str(&tr(title)),
                     None,
                     None,
                     UIMenuOptions::DisplayInline,
@@ -950,7 +1040,7 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
             };
             let turn_off = menu_item("Turn Off Line Guide", "", Event::LineGuideOff, mtm);
             Retained::into_super(UIMenu::menuWithTitle_image_identifier_options_children(
-                &NSString::from_str("Line Guide"),
+                &NSString::from_str(&tr("Line Guide")),
                 symbol(LINE_GUIDE_SYMBOL, MENU_SYMBOL).as_deref(),
                 None,
                 UIMenuOptions::empty(),
@@ -1012,7 +1102,7 @@ fn menu_item(title: &str, symbol: &str, event: Event, mtm: MainThreadMarker) -> 
     };
     unsafe {
         UIAction::actionWithTitle_image_identifier_handler(
-            &NSString::from_str(title),
+            &NSString::from_str(&tr(title)),
             image.as_deref(),
             None,
             RcBlock::as_ptr(&handler),
@@ -1127,7 +1217,9 @@ enum SheetContent {
         table: Retained<UITableView>,
         bar: SearchBar,
     },
-    Note,
+    Note {
+        dark: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1277,7 +1369,7 @@ pub fn open_contents(contents: Contents) {
         CGPoint::new(0.0, 0.0),
         CGSize::new(width, root_view.bounds().size.height - SHEET_TOP),
     ));
-    controller.setOverrideUserInterfaceStyle(interface_style(contents.dark));
+    set_sheet_appearance(&controller, contents.dark);
     // 面板自带的底色跟着弹出它的那一侧（浅色），深色主题下得自己铺一层，不然白底白字。
     view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
 
@@ -1339,6 +1431,7 @@ pub fn open_contents(contents: Contents) {
         &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
         Some(&action(|| emit(Event::CloseSheet), mtm)),
     );
+    highlights::accessibility_label(&close, "Close");
     close.setFrame(CGRect::new(
         CGPoint::new(SHEET_CLOSE.0 - 22.0, SHEET_CLOSE.1 - 22.0),
         CGSize::new(44.0, 44.0),
@@ -1445,7 +1538,7 @@ pub fn open_contents(contents: Contents) {
             });
             unsafe {
                 UIAction::actionWithTitle_image_identifier_handler(
-                    &NSString::from_str(title),
+                    &NSString::from_str(&tr(title)),
                     None,
                     None,
                     RcBlock::as_ptr(&handler),
@@ -1542,7 +1635,7 @@ pub fn update_contents(contents: &Contents) {
         set_position(&position, contents.position);
     }
     if previous.dark != contents.dark {
-        controller.setOverrideUserInterfaceStyle(interface_style(contents.dark));
+        set_sheet_appearance(&controller, contents.dark);
     }
     let changed = match list.ivars().tab.get() {
         Tab::Chapters => {
@@ -1732,11 +1825,11 @@ pub fn open_search(search: Search) {
         CGPoint::new(0.0, 0.0),
         CGSize::new(width, root_view.bounds().size.height - SHEET_TOP),
     ));
-    controller.setOverrideUserInterfaceStyle(interface_style(search.dark));
+    set_sheet_appearance(&controller, search.dark);
     view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
 
     let title = label(
-        "Search Book",
+        &tr("Search Book"),
         17.0,
         unsafe { UIFontWeightSemibold },
         &UIColor::labelColor(),
@@ -1878,7 +1971,11 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
         CGSize::new(100.0 - SEARCH_TEXT_X - 44.0, SEARCH_BAR),
     ));
     field.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
-    field.setPlaceholder(Some(&NSString::from_str("In this book")));
+    field.setAttributedPlaceholder(Some(&styled(
+        &tr("In this book"),
+        &UIFont::systemFontOfSize(17.0),
+        &UIColor::secondaryLabelColor(),
+    )));
     field.setText(Some(&NSString::from_str(query)));
     field.setFont(Some(&UIFont::systemFontOfSize(17.0)));
     unsafe {
@@ -1930,6 +2027,7 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
         &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
         Some(&action(|| emit(Event::CloseSheet), mtm)),
     );
+    highlights::accessibility_label(&close, "Close");
     row.addSubview(&close);
 
     let relayout = |field: &UITextField, events: UIControlEvents| {
@@ -2082,7 +2180,7 @@ pub fn update_search(search: &Search) {
         std::mem::replace(&mut *shown, search.clone())
     };
     if previous.dark != search.dark {
-        controller.setOverrideUserInterfaceStyle(interface_style(search.dark));
+        set_sheet_appearance(&controller, search.dark);
     }
     let appended = previous.query == search.query
         && previous.searching == search.searching
@@ -2117,7 +2215,7 @@ fn reload_search(list: &SearchList, table: &UITableView, mtm: MainThreadMarker) 
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, RECENT_HEADER)),
         );
         let title = UILabel::new(mtm);
-        title.setText(Some(&NSString::from_str("Recent Searches")));
+        title.setText(Some(&NSString::from_str(&tr("Recent Searches"))));
         unsafe {
             title.setFont(Some(&serif_font(22.0, UIFontWeightBold)));
             title.setTextColor(Some(&UIColor::labelColor()));
@@ -2128,7 +2226,7 @@ fn reload_search(list: &SearchList, table: &UITableView, mtm: MainThreadMarker) 
         ));
         header.addSubview(&title);
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        configuration.setTitle(Some(&NSString::from_str("Clear")));
+        configuration.setTitle(Some(&NSString::from_str(&tr("Clear"))));
         configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
         let clear = UIButton::buttonWithConfiguration_primaryAction(
             &configuration,
@@ -2260,11 +2358,11 @@ fn status_cell(
     });
     let content = cell.contentView();
     let text = label(
-        if searching {
+        &tr(if searching {
             "Searching..."
         } else {
             "No Results"
-        },
+        }),
         17.0,
         unsafe { UIFontWeightRegular },
         &*if searching {
@@ -2402,13 +2500,14 @@ pub fn open_settings(settings: Settings) {
         &glass_configuration(symbol("xmark", BUTTON_SYMBOL).as_deref(), mtm),
         Some(&action(|| emit(Event::CloseSheet), mtm)),
     );
+    highlights::accessibility_label(&close, "Close");
     close.setFrame(CGRect::new(
         CGPoint::new(SETTINGS_CLOSE.0 - 22.0, SETTINGS_CLOSE.1 - 22.0),
         CGSize::new(44.0, 44.0),
     ));
     view.addSubview(&close);
     let title = label(
-        "Themes & Settings",
+        &tr("Themes & Settings"),
         17.0,
         unsafe { UIFontWeightSemibold },
         &UIColor::labelColor(),
@@ -2430,7 +2529,7 @@ pub fn open_settings(settings: Settings) {
     let font_button = |size: f64, x: f64, event: Event| {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
         configuration.setAttributedTitle(Some(&styled(
-            "A",
+            &tr("A"),
             &UIFont::systemFontOfSize_weight(size, unsafe { UIFontWeightSemibold }),
             &UIColor::labelColor(),
         )));
@@ -2443,6 +2542,14 @@ pub fn open_settings(settings: Settings) {
             CGPoint::new(x, 0.0),
             CGSize::new(FONT_PILL.1 / 2.0, PILL_HEIGHT),
         ));
+        highlights::accessibility_label(
+            &button,
+            if size < 20.0 {
+                "Decrease Text Size"
+            } else {
+                "Increase Text Size"
+            },
+        );
         font_pill.addSubview(&button);
         button
     };
@@ -2589,7 +2696,7 @@ pub fn open_settings(settings: Settings) {
     customize.setImage(symbol("gear", 14.0).as_deref());
     customize.setImagePadding(8.0);
     customize.setAttributedTitle(Some(&styled(
-        "Customize",
+        &tr("Customize"),
         &UIFont::systemFontOfSize_weight(17.0, unsafe { UIFontWeightSemibold }),
         &UIColor::labelColor(),
     )));
@@ -2720,12 +2827,7 @@ fn apply_settings(
         }
     }
     if previous.is_none_or(|previous| previous.dark != settings.dark) {
-        let style = interface_style(settings.dark);
-        controller.setOverrideUserInterfaceStyle(style);
-        // 面板的玻璃跟着弹出它的那一侧取深浅，只改控制器的话深色主题下是浅色玻璃配白字。
-        if let Some(presentation) = controller.presentationController() {
-            presentation.traitOverrides().setUserInterfaceStyle(style);
-        }
+        set_sheet_appearance(controller, settings.dark);
     }
 }
 
@@ -2757,7 +2859,7 @@ fn tile_configuration(
     } else {
         UIFont::systemFontOfSize_weight(15.0, name_weight)
     };
-    configuration.setAttributedSubtitle(Some(&styled(theme.name, &name_font, &text)));
+    configuration.setAttributedSubtitle(Some(&styled(&tr(theme.name), &name_font, &text)));
     configuration.setTitleAlignment(UIButtonConfigurationTitleAlignment::Center);
     configuration.setTitlePadding(0.0);
     configuration.setBaseForegroundColor(Some(&text));
@@ -2788,7 +2890,7 @@ fn turn_menu(current: PageTurn, mtm: MainThreadMarker) -> Retained<UIMenu> {
         let handler = RcBlock::new(move |_: NonNull<UIAction>| emit(Event::PageTurn(turn)));
         let item = unsafe {
             UIAction::actionWithTitle_image_identifier_handler(
-                &NSString::from_str(title),
+                &NSString::from_str(&tr(title)),
                 Some(&turn_icon(turn, 1.0)),
                 None,
                 RcBlock::as_ptr(&handler),
@@ -2941,7 +3043,7 @@ fn appearance_menu(current: Appearance, mtm: MainThreadMarker) -> Retained<UIMen
         let handler = RcBlock::new(move |_: NonNull<UIAction>| emit(Event::Appearance(appearance)));
         let item = unsafe {
             UIAction::actionWithTitle_image_identifier_handler(
-                &NSString::from_str(title),
+                &NSString::from_str(&tr(title)),
                 symbol(appearance_symbol(appearance), MENU_SYMBOL).as_deref(),
                 None,
                 RcBlock::as_ptr(&handler),
@@ -3044,10 +3146,7 @@ fn reload(list: &ContentsList, table: &UITableView, mtm: MainThreadMarker) {
             Tab::Highlights if contents.highlights.is_empty() => {
                 Some(Retained::into_super(empty_state(
                     "No Highlights or Notes",
-                    "Tap and hold on a word. You can extend the selection\n\
-                     to include an entire passage. Then tap “Highlight” or\n\
-                     “Note”. You can add notes to highlighted passages\n\
-                     later by tapping the highlight and then “Note”.",
+                    "Touch and hold a word to start a selection, drag to take in a whole passage, then choose Highlight or Note. You can add a note to any highlight later.",
                     mtm,
                 )))
             }
@@ -3329,11 +3428,11 @@ fn empty_state(
     mtm: MainThreadMarker,
 ) -> Retained<UIContentUnavailableView> {
     let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
-    configuration.setText(Some(&NSString::from_str(title)));
+    configuration.setText(Some(&NSString::from_str(&tr(title))));
     configuration
         .textProperties()
         .setFont(&serif_font(22.0, unsafe { UIFontWeightRegular }));
-    configuration.setSecondaryText(Some(&NSString::from_str(detail)));
+    configuration.setSecondaryText(Some(&NSString::from_str(&tr(detail))));
     configuration.setDirectionalLayoutMargins(NSDirectionalEdgeInsets {
         top: 0.0,
         leading: 32.0,
@@ -3357,17 +3456,22 @@ fn set_position(label: &UILabel, position: Option<(usize, usize)>) {
         label.setAttributedText(None);
         return;
     };
+    let key = "Page {0} of {1}";
+    let prefix = tr(key);
+    let prefix = prefix.split('{').next().unwrap_or("").trim_end();
     let text = NSMutableAttributedString::initWithString(
         NSMutableAttributedString::alloc(),
-        &NSString::from_str(&format!("Page {number} of {total}")),
+        &NSString::from_str(&tr_numbers(key, &[number, total])),
     );
     // SAFETY: 前景色属性的值就是 UIColor。
-    unsafe {
-        text.addAttribute_value_range(
-            NSForegroundColorAttributeName,
-            &UIColor::secondaryLabelColor(),
-            NSRange::new(0, 4),
-        );
+    if !prefix.is_empty() {
+        unsafe {
+            text.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                &UIColor::secondaryLabelColor(),
+                NSRange::new(0, prefix.encode_utf16().count()),
+            );
+        }
     }
     label.setAttributedText(Some(&text));
 }

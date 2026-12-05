@@ -19,9 +19,10 @@ use objc2_ui_kit::{
 
 use super::{
     BUTTON_SYMBOL, CARD_INSET, Event, HighlightCard, LIST_INSET, SHEET_TOP, SheetContent, VIEWS,
-    action, bookmark_cell, capsule, emit, glass_configuration, interface_style, label, present,
-    root_controller, symbol,
+    action, bookmark_cell, capsule, emit, glass_configuration, label, present, root_controller,
+    set_sheet_appearance, symbol,
 };
+use crate::localization::tr;
 use crate::reader::SelectionAction;
 
 thread_local! {
@@ -245,7 +246,7 @@ fn close_palette() {
 
 pub(super) fn accessibility_label(button: &UIButton, title: &str) {
     // UIButton implements UIKit's informal UIAccessibility protocol.
-    unsafe { objc2::msg_send![button, setAccessibilityLabel: &*NSString::from_str(title)] }
+    unsafe { objc2::msg_send![button, setAccessibilityLabel: &*NSString::from_str(&tr(title))] }
 }
 
 pub fn open_note(highlight: &Highlight, quote: &str, dark: bool) {
@@ -267,11 +268,11 @@ pub fn open_note(highlight: &Highlight, quote: &str, dark: bool) {
         CGPoint::new(0.0, 0.0),
         CGSize::new(width, root_view.bounds().size.height - SHEET_TOP),
     ));
-    controller.setOverrideUserInterfaceStyle(interface_style(dark));
+    set_sheet_appearance(&controller, dark);
     view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
 
     let title = label(
-        "Note",
+        &tr("Note"),
         17.0,
         unsafe { UIFontWeightSemibold },
         &UIColor::labelColor(),
@@ -351,7 +352,7 @@ pub fn open_note(highlight: &Highlight, quote: &str, dark: bool) {
     ));
     view.addSubview(&cancel);
 
-    present(&root, &controller, SheetContent::Note, mtm);
+    present(&root, &controller, SheetContent::Note { dark }, mtm);
     let _ = text.becomeFirstResponder();
 }
 
@@ -413,4 +414,23 @@ pub fn speak(text: &str, language: Option<&str>) {
             eprintln!("lectio: queued selected text speech");
         }
     });
+}
+
+pub fn update_note_appearance(dark: bool) {
+    use super::SHEET;
+    let controller = SHEET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let sheet = slot.as_mut()?;
+        let SheetContent::Note { dark: shown } = &mut sheet.content else {
+            return None;
+        };
+        if *shown == dark {
+            return None;
+        }
+        *shown = dark;
+        Some(sheet.controller.clone())
+    });
+    if let Some(controller) = controller {
+        set_sheet_appearance(&controller, dark);
+    }
 }

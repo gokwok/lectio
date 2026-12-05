@@ -160,6 +160,13 @@
 "Search Book" = "在图书中搜索";
 "Themes & Settings" = "主题与设置";
 "Delete Selected" = "删除所选项目"; /* unverified */
+"Share Selected" = "共享所选项目"; /* unverified */
+"Add Bookmark" = "添加书签"; /* unverified */
+"Remove Bookmark" = "移除书签"; /* unverified */
+"Menu" = "菜单";
+"Decrease Text Size" = "缩小文本"; /* unverified */
+"Increase Text Size" = "放大文本"; /* unverified */
+"A" = "A"; /* unverified */
 "Chapters" = "章节"; /* unverified */
 "Bookmarks" = "书签";
 "Highlights" = "高亮标记";
@@ -186,6 +193,12 @@
 "Page {0} of {1}" = "第 {0} 页，共 {1} 页"; /* unverified */
 
 /* app/src/native/customize.rs */
+"B" = "B"; /* unverified */
+"Abc\n↔" = "字词\n↔"; /* unverified */
+"Palatino" = "Palatino";
+"Georgia" = "Georgia"; /* unverified */
+"Tap to retry" = "轻点以重试"; /* unverified */
+"At dusk I took a book to the window and settled in to read. The wind had dropped outside, and the room was quiet enough to hear each page turn." = "At dusk I took a book to the window and settled in to read. The wind had dropped outside, and the room was quiet enough to hear each page turn."; /* unverified */
 "LINE SPACING" = "行间距";
 "CHARACTER SPACING" = "字符间距";
 "WORD SPACING" = "词间距";
