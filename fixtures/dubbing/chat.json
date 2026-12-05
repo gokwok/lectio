@@ -1,0 +1,15 @@
+{
+  "id": "chatcmpl-fixture",
+  "object": "chat.completion",
+  "model": "deepseek-chat",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```json\n{\"direction\": \"Night watch, calm but wary; intensity 2.\", \"lines\": [{\"n\": 1, \"text\": \"[low, steady] the tide.\"}, {\"n\": 2, \"text\": \"[softly] Until dawn.\"}, {\"n\": 3, \"text\": \"[tense] Pack the lantern!\"}, {\"n\": 4, \"text\": \"[whispering] Carry a\"}]}\n```"
+      },
+      "finish_reason": "stop"
+    }
+  ]
+}

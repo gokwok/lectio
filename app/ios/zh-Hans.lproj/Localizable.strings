@@ -239,6 +239,7 @@
 "Highlight" = "高亮标记";
 "Share…" = "共享…";
 "Speak" = "朗读";
+"Dub" = "配音"; /* lectio-only */
 
 /* app/src/theme.rs */
 "Original" = "原始";
@@ -430,3 +431,15 @@
 "The service is busy. Try again in a moment." = "服务正忙，请稍后再试。"; /* lectio-only */
 "Couldn’t connect. Check your connection and try again." = "无法连接。请检查网络后重试。"; /* lectio-only */
 "The service sent an unexpected reply." = "服务返回的内容无法识别。"; /* lectio-only */
+"Writing script…" = "编写台本…"; /* lectio-only */
+"Generating…" = "生成中…"; /* lectio-only */
+"Play" = "播放"; /* lectio-only */
+"Pause" = "暂停"; /* lectio-only */
+"Regenerate" = "重新生成"; /* lectio-only */
+"Delete Dub" = "删除配音"; /* lectio-only */
+"Couldn’t Dub" = "无法配音"; /* lectio-only */
+"The dub couldn’t be saved on this iPhone." = "无法将配音保存到这台 iPhone。"; /* lectio-only */
+"The audio for this dub couldn’t be played." = "这段配音的音频无法播放。"; /* lectio-only */
+"Set Up Dubbing" = "设置配音"; /* lectio-only */
+"Set Up" = "去设置"; /* lectio-only */
+"Add your ElevenLabs API key and choose a voice. You can also find this in Account › Dubbing." = "先添加 ElevenLabs 的 API Key 并选一个音色。也可以在“账户 › 配音”里设置。"; /* lectio-only */

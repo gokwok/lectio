@@ -14,10 +14,10 @@ use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{
     UIEditMenuArrowDirection, UIEditMenuConfiguration, UIEditMenuInteraction,
     UIEditMenuInteractionDelegate, UIInteraction, UIMenu, UIMenuElement, UIMenuOptions,
-    UITextLoupeSession, UIView,
+    UITextLoupeSession,
 };
 
-use super::{Event, VIEWS, menu_item};
+use super::{Event, menu_item};
 use crate::reader::SelectionAction;
 
 pub struct MenuState {
@@ -107,7 +107,10 @@ fn selection_menu(selection: Selection, short: bool, mtm: MainThreadMarker) -> R
             "square.and.arrow.up",
             SelectionAction::Share,
         )]),
-        group(vec![item("Speak", "play", SelectionAction::Speak)]),
+        group(vec![
+            item("Dub", "waveform", SelectionAction::Dub),
+            item("Speak", "play", SelectionAction::Speak),
+        ]),
     ];
     UIMenu::menuWithChildren(&NSArray::from_retained_slice(&groups), mtm)
 }
@@ -118,20 +121,12 @@ thread_local! {
     static LOUPE: RefCell<Option<Retained<UITextLoupeSession>>> = const { RefCell::new(None) };
 }
 
-fn overlay() -> Option<Retained<UIView>> {
-    VIEWS.with(|views| {
-        Some(Retained::into_super(
-            views.borrow().as_ref()?.overlay.clone(),
-        ))
-    })
-}
-
 /// 在选区旁边弹出编辑菜单。`rect` 是选区在窗口里的外框（逻辑点）；`short` 时第三项是 Look Up。
 pub fn show_menu(selection: Selection, rect: Rect, short: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some(overlay) = overlay() else {
+    let Some(overlay) = super::overlay_view() else {
         return;
     };
     let (interaction, delegate) = MENU.with(|menu| {
@@ -182,7 +177,7 @@ pub fn hide_menu() {
 
 /// 放大镜跟着手指；`caret` 是手指下那个插入点的竖条，窗口逻辑点。
 pub fn move_loupe(x: f32, y: f32, caret: Rect) {
-    let Some(overlay) = overlay() else {
+    let Some(overlay) = super::overlay_view() else {
         return;
     };
     let point = CGPoint::new(f64::from(x), f64::from(y));
@@ -210,7 +205,9 @@ pub fn warm_up() {
         return;
     };
     // 正长按着时放大镜已经建好了，不再打扰它。
-    let Some(overlay) = overlay().filter(|_| LOUPE.with(|loupe| loupe.borrow().is_none())) else {
+    let Some(overlay) =
+        super::overlay_view().filter(|_| LOUPE.with(|loupe| loupe.borrow().is_none()))
+    else {
         return;
     };
     let session = UITextLoupeSession::beginLoupeSessionAtPoint_fromSelectionWidgetView_inView(

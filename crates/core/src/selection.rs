@@ -54,13 +54,24 @@ impl Selection {
     }
 
     pub fn text(self, blocks: &[Block]) -> String {
+        let pieces: Vec<&str> = self
+            .pieces(blocks)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        pieces.join("\n")
+    }
+
+    /// 选区落在各段文字里的几截，每截带着它第一个字的章内偏移。`text` 用换行把它们接起来，
+    /// 换行不占偏移，所以要把选中文字里的位置换回章内偏移时用这个。
+    pub fn pieces(self, blocks: &[Block]) -> Vec<(usize, &str)> {
+        let mut pieces = Vec::new();
         if self.start == self.end {
-            return String::new();
+            return pieces;
         }
         let first = blocks
             .partition_point(|block| block.offset <= self.start)
             .saturating_sub(1);
-        let mut selected = String::new();
         for block in &blocks[first..] {
             if block.offset >= self.end {
                 break;
@@ -78,13 +89,10 @@ impl Selection {
                 let end_byte = indices
                     .nth(end - start - 1)
                     .map_or(text.len(), |(byte, _)| byte);
-                if !selected.is_empty() {
-                    selected.push('\n');
-                }
-                selected.push_str(&text[start_byte..end_byte]);
+                pieces.push((offset + start, &text[start_byte..end_byte]));
             }
         }
-        selected
+        pieces
     }
 }
 

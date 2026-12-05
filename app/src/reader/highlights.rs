@@ -192,9 +192,13 @@ fn annotation_color(style: HighlightStyle, dark: bool) -> Rgba {
 
 #[cfg(target_os = "ios")]
 mod actions {
+    use std::time::Duration;
+
     use anyhow::{Context as _, Result, anyhow, ensure};
-    use gpui::Context;
+    use gpui::{Context, Task};
+    use lectio_core::dubbing::{self, Clip};
     use lectio_core::flow::load_chapter;
+    use lectio_core::library::Library;
     use lectio_core::selection::Selection;
 
     use crate::native;
@@ -212,6 +216,13 @@ mod actions {
         Copy,
         Share,
         Speak,
+        Dub,
+    }
+
+    /// 播放条上的那段配音。换一段、关掉播放条时整个换掉：`task` 跟着丢掉，没做完的生成结果不再用。
+    pub struct Dubbing {
+        selection: Selection,
+        _task: Task<()>,
     }
 
     impl Reader {
@@ -365,9 +376,193 @@ mod actions {
                     }
                 }
                 SelectionAction::Speak => native::highlights::speak(&text, language.as_deref()),
+                SelectionAction::Dub => self.dub(selection, false, cx)?,
             }
             cx.notify();
             Ok(())
+        }
+
+        /// 配过音的选区直接放；没配过的在后台生成：（Eleven v3 且配了文本模型时）先写台本，再交给 ElevenLabs。
+        fn dub(&mut self, selection: Selection, fresh: bool, cx: &mut Context<Self>) -> Result<()> {
+            if !fresh && let Some(clip) = self.library.clip_covering(&self.book_id, selection)? {
+                self.play_clip(clip, cx);
+                return Ok(());
+            }
+            let settings = self.library.dubbing_settings()?;
+            let (Some(key), Some(voice_id)) = (crate::dubbing::voice_key(), settings.voice_id)
+            else {
+                crate::dubbing::needs_setup(crate::dubbing::Pages {
+                    library: self.library_path.clone(),
+                    background: cx.background_executor().clone(),
+                    foreground: cx.foreground_executor().clone(),
+                    changed: std::rc::Rc::new(|| {}),
+                });
+                return Ok(());
+            };
+            let voice_name = settings.voice_name.unwrap_or_else(|| voice_id.clone());
+            let model = settings.voice_model;
+            let writer = match (settings.text_base, settings.text_model) {
+                (Some(base), Some(text_model)) if dubbing::performs_tags(&model) => {
+                    crate::dubbing::text_key(&base).map(|text_key| (base, text_key, text_model))
+                }
+                _ => None,
+            };
+            let (passage, before, after) = {
+                let mut epub = self.epub.lock().map_err(|_| anyhow!("打不开电子书"))?;
+                let blocks = load_chapter(&mut epub, selection.spine_index())?;
+                let (before, after) = dubbing::surroundings(selection, &blocks);
+                (dubbing::passage(selection, &blocks), before, after)
+            };
+            ensure!(!passage.sentences.is_empty(), "选区里没有可以念的字");
+            crate::dubbing::show_progress(
+                &voice_name,
+                if writer.is_some() {
+                    crate::dubbing::Stage::Script
+                } else {
+                    crate::dubbing::Stage::Voice
+                },
+            );
+            let id = Library::new_clip_id();
+            let audio = self.library.clip_audio(&id);
+            let title = self.title.to_string();
+            let task = cx.spawn(async move |this, cx| {
+                let background = cx.background_executor().clone();
+                let script = match writer {
+                    Some((base, text_key, text_model)) => {
+                        let user =
+                            dubbing::script_request(&passage, &title, &voice_name, &before, &after);
+                        let lines_for = passage.clone();
+                        let written = background
+                            .spawn(async move {
+                                dubbing::write_script(&base, &text_key, &text_model, &user)
+                                    .and_then(|reply| dubbing::script_lines(&reply, &lines_for))
+                            })
+                            .await;
+                        // 台本写不出来就照原文念：配音照样有，只是少了语气标签。
+                        #[cfg(debug_assertions)]
+                        if let Err(failure) = &written {
+                            eprintln!("lectio: 台本没写成，照原文念：{failure}");
+                        }
+                        written.ok()
+                    }
+                    None => None,
+                };
+                let script = script.unwrap_or_else(|| {
+                    passage
+                        .sentences
+                        .iter()
+                        .map(|range| passage.text[range.clone()].to_owned())
+                        .collect()
+                });
+                let spoken = dubbing::join(&passage, &script);
+                let progress_name = voice_name.clone();
+                let _ = this.update(cx, |_, _| {
+                    crate::dubbing::show_progress(&progress_name, crate::dubbing::Stage::Voice);
+                });
+                let request = (spoken.clone(), model.clone());
+                let speech = background
+                    .spawn(async move {
+                        let (spoken, model) = request;
+                        dubbing::speak(&key, &voice_id, &model, &spoken)
+                            .map(|speech| (speech, voice_id, model))
+                    })
+                    .await;
+                let _ = this.update(cx, |reader, cx| {
+                    // 音频在这里才写：播放条上点了 ✕ 的生成走不到这一步，不会留下没人指着的 mp3。
+                    let saved = speech.map_err(Some).and_then(|speech| {
+                        dubbing::save_audio(&audio, &speech.0.audio)
+                            .map(|()| speech)
+                            .map_err(|_| None)
+                    });
+                    let (speech, voice_id, model) = match saved {
+                        Ok(done) => done,
+                        Err(failure) => {
+                            reader.dubbing = None;
+                            crate::dubbing::fail(failure.as_ref());
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let clip = Clip {
+                        id,
+                        selection,
+                        voice_id,
+                        voice_name,
+                        model,
+                        text: passage.text,
+                        script,
+                        spoken,
+                        starts: speech.starts,
+                        length: speech.length,
+                        anchors: passage.anchors,
+                        created_at: unix_now(),
+                    };
+                    if let Err(error) = reader.library.save_clip(&reader.book_id, &clip) {
+                        eprintln!("lectio: 保存配音失败：{error:#}");
+                    }
+                    reader.play_clip(clip, cx);
+                });
+            });
+            self.dubbing = Some(Dubbing {
+                selection,
+                _task: task,
+            });
+            Ok(())
+        }
+
+        fn play_clip(&mut self, clip: Clip, cx: &mut Context<Self>) {
+            let selection = clip.selection;
+            if !crate::dubbing::play(&clip.voice_name, &self.library.clip_audio(&clip.id)) {
+                self.dubbing = None;
+                return;
+            }
+            // 每 0.1 秒看一眼放到哪了；播放条关掉就停。
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let open = this
+                        .update(cx, |reader, cx| {
+                            let open = crate::dubbing::tick();
+                            if !open {
+                                reader.dubbing = None;
+                                cx.notify();
+                            }
+                            open
+                        })
+                        .unwrap_or(false);
+                    if !open {
+                        return;
+                    }
+                }
+            });
+            self.dubbing = Some(Dubbing {
+                selection,
+                _task: task,
+            });
+        }
+
+        pub(in crate::reader) fn dubbing_command(
+            &mut self,
+            command: crate::dubbing::Command,
+            cx: &mut Context<Self>,
+        ) {
+            let Some(selection) = self.dubbing.take().map(|dubbing| dubbing.selection) else {
+                crate::dubbing::close();
+                return;
+            };
+            crate::dubbing::close();
+            let result = match command {
+                crate::dubbing::Command::Close => Ok(()),
+                crate::dubbing::Command::Regenerate => self.dub(selection, true, cx),
+                crate::dubbing::Command::Delete => {
+                    self.library.remove_clip(&self.book_id, selection)
+                }
+            };
+            if let Err(error) = result {
+                eprintln!("lectio: 配音操作失败：{error:#}");
+            }
         }
 
         pub(in crate::reader) fn reload_highlights(&mut self) -> Result<()> {
@@ -380,4 +575,4 @@ mod actions {
 }
 
 #[cfg(target_os = "ios")]
-pub use actions::SelectionAction;
+pub use actions::{Dubbing, SelectionAction};

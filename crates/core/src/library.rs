@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
-use crate::dubbing::{DEFAULT_VOICE_MODEL, DubbingSettings};
+use crate::dubbing::{Clip, DEFAULT_VOICE_MODEL, DubbingSettings};
 use crate::epub::Epub;
 use crate::flow::Locator;
 use crate::mobi;
@@ -668,6 +668,27 @@ impl Library {
                  voice_name TEXT
              );",
         )?;
+        // 配音的锚点和高亮一样是选区；音频文件在 `Dubbing/<id>.mp3`，删书时一起删。
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clips (
+                 book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                 spine_index INTEGER NOT NULL,
+                 start_offset INTEGER NOT NULL,
+                 end_offset INTEGER NOT NULL CHECK (end_offset > start_offset),
+                 id TEXT NOT NULL UNIQUE,
+                 voice_id TEXT NOT NULL,
+                 voice_name TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 script TEXT NOT NULL,
+                 spoken TEXT NOT NULL,
+                 starts TEXT NOT NULL,
+                 length REAL NOT NULL,
+                 anchors TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (book_id, spine_index, start_offset, end_offset)
+             );",
+        )?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS kindle_imports (
                  source_id TEXT PRIMARY KEY,
@@ -1229,8 +1250,16 @@ impl Library {
                 .optional()?;
             transaction.execute("DELETE FROM bookmarks WHERE book_id = ?1", params![book])?;
             transaction.execute("DELETE FROM highlights WHERE book_id = ?1", params![book])?;
+            let clips: Vec<String> = transaction
+                .prepare("SELECT id FROM clips WHERE book_id = ?1")?
+                .query_map(params![book], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            transaction.execute("DELETE FROM clips WHERE book_id = ?1", params![book])?;
             transaction.execute("DELETE FROM books WHERE id = ?1", params![book])?;
             transaction.commit()?;
+            for clip in clips {
+                let _ = std::fs::remove_file(self.clip_audio(&clip));
+            }
             let Some((file, cover)) = files else {
                 continue;
             };
@@ -1805,6 +1834,140 @@ impl Library {
             params![id, selection.spine_index(), range.start, range.end, note],
         )?;
         Ok(())
+    }
+
+    pub fn new_clip_id() -> String {
+        format!("{:016x}", rand_suffix())
+    }
+
+    pub fn clip_audio(&self, clip_id: &str) -> PathBuf {
+        self.root.join("Dubbing").join(format!("{clip_id}.mp3"))
+    }
+
+    /// 音频要先用 `dubbing::save_audio` 写到 `clip_audio`。同一个选区再配一次时换掉旧的，旧音频删掉。
+    pub fn save_clip(&self, book_id: &str, clip: &Clip) -> Result<()> {
+        let selection = clip.selection;
+        let range = selection.range();
+        let replaced = self.clip_id(book_id, selection)?;
+        let anchors: Vec<(usize, usize)> = clip
+            .anchors
+            .iter()
+            .map(|anchor| (anchor.start, anchor.end))
+            .collect();
+        self.db.execute(
+            "INSERT OR REPLACE INTO clips (book_id, spine_index, start_offset, end_offset, id,
+                 voice_id, voice_name, model, text, script, spoken, starts, length, anchors, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                book_id,
+                selection.spine_index(),
+                range.start,
+                range.end,
+                clip.id,
+                clip.voice_id,
+                clip.voice_name,
+                clip.model,
+                clip.text,
+                serde_json::to_string(&clip.script)?,
+                clip.spoken,
+                serde_json::to_string(&clip.starts)?,
+                clip.length,
+                serde_json::to_string(&anchors)?,
+                clip.created_at,
+            ],
+        )?;
+        if let Some(old) = replaced.filter(|old| *old != clip.id) {
+            let _ = std::fs::remove_file(self.clip_audio(&old));
+        }
+        Ok(())
+    }
+
+    /// 盖住整个选区的配音里最短的那段：选中配过音的一部分，放的是那一整段。
+    pub fn clip_covering(&self, book_id: &str, selection: Selection) -> Result<Option<Clip>> {
+        let range = selection.range();
+        let stored = self
+            .db
+            .query_row(
+                "SELECT spine_index, start_offset, end_offset, id, voice_id, voice_name, model,
+                     text, script, spoken, starts, length, anchors, created_at
+                 FROM clips
+                 WHERE book_id = ?1 AND spine_index = ?2 AND start_offset <= ?3 AND end_offset >= ?4
+                 ORDER BY end_offset - start_offset LIMIT 1",
+                params![book_id, selection.spine_index(), range.start, range.end],
+                |row| {
+                    Ok((
+                        (
+                            row.get::<_, usize>(0)?,
+                            row.get::<_, usize>(1)?,
+                            row.get::<_, usize>(2)?,
+                        ),
+                        (
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, String>(7)?,
+                        ),
+                        (
+                            row.get::<_, String>(8)?,
+                            row.get::<_, String>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, f32>(11)?,
+                            row.get::<_, String>(12)?,
+                            row.get::<_, i64>(13)?,
+                        ),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            (spine, start, end),
+            (id, voice_id, voice_name, model, text),
+            (script, spoken, starts, length, anchors, created_at),
+        )) = stored
+        else {
+            return Ok(None);
+        };
+        let anchors: Vec<(usize, usize)> = serde_json::from_str(&anchors)?;
+        Ok(Some(Clip {
+            id,
+            selection: Selection::new(spine, start..end).context("配音区间无效")?,
+            voice_id,
+            voice_name,
+            model,
+            text,
+            script: serde_json::from_str(&script)?,
+            spoken,
+            starts: serde_json::from_str(&starts)?,
+            length,
+            anchors: anchors.into_iter().map(|(start, end)| start..end).collect(),
+            created_at,
+        }))
+    }
+
+    pub fn remove_clip(&self, book_id: &str, selection: Selection) -> Result<()> {
+        let Some(id) = self.clip_id(book_id, selection)? else {
+            return Ok(());
+        };
+        self.db
+            .execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        match std::fs::remove_file(self.clip_audio(&id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn clip_id(&self, book_id: &str, selection: Selection) -> Result<Option<String>> {
+        let range = selection.range();
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM clips
+                 WHERE book_id = ?1 AND spine_index = ?2 AND start_offset = ?3 AND end_offset = ?4",
+                params![book_id, selection.spine_index(), range.start, range.end],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn remove_highlights(&mut self, id: &str, selections: &[Selection]) -> Result<()> {

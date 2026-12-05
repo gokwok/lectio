@@ -123,6 +123,8 @@ pub enum Event {
     PageTap(f32, f32),
     /// 卷页接管触摸时页面上的长按和按住后的拖动，逻辑点。
     PagePress(Press, f32, f32),
+    /// 配音播放条上的关闭、重新生成、删除。
+    Dubbing(crate::dubbing::Command),
 }
 
 /// 卷页要的三张整页图：当前页和前后各一页。书的两头没有的那一页是 None。
@@ -267,7 +269,7 @@ pub fn listen(cx: &mut Context<Reader>) {
 }
 
 /// UIKit 的回调可能正好落在 GPUI 更新 Reader 的中途，所以排进前台队列，下一轮再交给 Reader。
-fn emit(event: Event) {
+pub(crate) fn emit(event: Event) {
     let Some((reader, mut cx)) = SINK.with(|sink| {
         let sink = sink.borrow();
         let sink = sink.as_ref()?;
@@ -281,6 +283,15 @@ fn emit(event: Event) {
             let _ = reader.update(&mut cx, |reader, cx| reader.on_native(event, cx));
         })
         .detach();
+}
+
+/// 盖在页面上的透明浮层，点到空白处的触摸会落回页面。
+pub(crate) fn overlay_view() -> Option<Retained<UIView>> {
+    VIEWS.with(|views| {
+        Some(Retained::into_super(
+            views.borrow().as_ref()?.overlay.clone(),
+        ))
+    })
 }
 
 /// 每帧调用。第一次调用时建好浮层和按钮，之后只在值变了时改 UIKit。
@@ -3547,7 +3558,7 @@ pub(crate) fn label(
 }
 
 /// GPUI 窗口的根控制器，原生面板都从它弹出。只短暂借用 `VIEWS`：弹出面板时 UIKit 可能回调进来。
-fn root_controller() -> Option<Retained<UIViewController>> {
+pub(crate) fn root_controller() -> Option<Retained<UIViewController>> {
     let metal = VIEWS.with(|views| Some(views.borrow().as_ref()?.metal.clone()))?;
     metal.window()?.rootViewController()
 }

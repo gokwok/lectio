@@ -382,6 +382,8 @@ impl Reader {
                 self.set_overlay(Overlay::Chrome);
             }
             Event::CloseBook => {
+                self.dubbing = None;
+                crate::dubbing::close();
                 crate::native::hold_page_until_next_book();
                 crate::native::restore_shell_appearance();
                 cx.emit(super::CloseBook);
@@ -390,6 +392,7 @@ impl Reader {
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
             Event::PageTap(x, y) => self.tap(x, y, cx),
             Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
+            Event::Dubbing(command) => self.dubbing_command(command, cx),
         }
         cx.notify();
     }

@@ -612,7 +612,7 @@ pub(crate) fn subpage(
     (controller, content)
 }
 
-fn page_color() -> Retained<UIColor> {
+pub(crate) fn page_color() -> Retained<UIColor> {
     appearance_color(rgb(0xF9F8F7), UIColor::blackColor())
 }
 

@@ -15,21 +15,24 @@ use objc2_avf_audio::{AVAudioPlayer, AVAudioSession, AVAudioSessionCategoryPlayb
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSData, NSString};
 use objc2_ui_kit::{
-    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment, UIAlertAction, UIAlertActionStyle,
-    UIAlertController, UIAlertControllerStyle, UIButton, UIColor, UIControlEvents,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImageView, UIKeyboardType,
-    UILayoutConstraintAxis, UIMenu, UIMenuElement, UIMenuElementAttributes, UIReturnKeyType,
-    UIScrollView, UIStackView, UIStackViewAlignment, UITextAutocapitalizationType,
-    UITextAutocorrectionType, UITextField, UIView, UIViewContentMode, UIViewController,
+    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment, UIActivityIndicatorView,
+    UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIButton, UIButtonConfiguration, UIColor, UIControlEvents,
+    UICornerConfiguration, UIFont, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
+    UIGlassEffect, UIGlassEffectStyle, UIImageView, UIKeyboardType, UILabel,
+    UILayoutConstraintAxis, UIMenu, UIMenuElement, UIMenuElementAttributes,
+    UIModalPresentationStyle, UIReturnKeyType, UIScrollView, UIStackView, UIStackViewAlignment,
+    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField, UIView,
+    UIViewAutoresizing, UIViewContentMode, UIViewController, UIVisualEffectView,
 };
 
 use crate::localization::tr;
-use crate::native::{action, field_text, label, set_text_input_trait, symbol};
+use crate::native::{action, field_text, glass_configuration, label, set_text_input_trait, symbol};
 use crate::shell::appearance_color;
 use crate::store::{
-    Tone, action_row, activate, alert, caption, horizontal, ink, insets, menu_item, nav_row,
-    padded, read_secret, remove_content, remove_secret, section, subpage, value_row, vertical,
-    write_secret,
+    Tone, action_row, activate, alert, caption, close_item, horizontal, ink, insets, menu_item,
+    nav_row, navigation, padded, page, page_color, read_secret, remove_content, remove_secret,
+    section, subpage, value_row, vertical, write_secret,
 };
 
 const TEXT_SERVICE: &str = "com.gokwok.lectio.dubbing.text";
@@ -1116,4 +1119,376 @@ fn key_prompt(
     dialog.addAction(&save);
     dialog.setPreferredAction(Some(&save));
     crate::store::modal(owner, &dialog, None);
+}
+
+/// 播放条上要阅读界面来做的事：它们要动书库或正在跑的生成。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Command {
+    Close,
+    Regenerate,
+    Delete,
+}
+
+pub(crate) enum Stage {
+    Script,
+    Voice,
+}
+
+/// 阅读界面底部浮着的播放条：一颗玻璃胶囊（音色名、进度、播放/暂停、「…」）和旁边一个玻璃 ✕。
+struct Player {
+    bar: Retained<UIView>,
+    title: Retained<UILabel>,
+    status: Retained<UILabel>,
+    toggle: Retained<UIButton>,
+    more: Retained<UIButton>,
+    spinner: Retained<UIActivityIndicatorView>,
+    audio: Option<Retained<AVAudioPlayer>>,
+}
+
+thread_local! {
+    static PLAYER: RefCell<Option<Player>> = const { RefCell::new(None) };
+}
+
+fn with_player<T>(then: impl FnOnce(&mut Player) -> T) -> Option<T> {
+    PLAYER.with(|slot| slot.borrow_mut().as_mut().map(then))
+}
+
+fn ensure_player(mtm: MainThreadMarker) -> bool {
+    if PLAYER.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
+    let Some(overlay) = crate::native::overlay_view() else {
+        return false;
+    };
+    const HEIGHT: f64 = 52.0;
+    const GAP: f64 = 8.0;
+    let bounds = overlay.bounds();
+    let safe = overlay.safeAreaInsets();
+    let width = (bounds.size.width - 32.0).min(400.0);
+    let capsule_width = width - HEIGHT - GAP;
+    let bar = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(
+            CGPoint::new(
+                (bounds.size.width - width) / 2.0,
+                bounds.size.height - safe.bottom - HEIGHT - 20.0,
+            ),
+            CGSize::new(width, HEIGHT),
+        ),
+    );
+    bar.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleLeftMargin
+            | UIViewAutoresizing::FlexibleRightMargin
+            | UIViewAutoresizing::FlexibleTopMargin,
+    );
+    let glass = UIVisualEffectView::initWithEffect(
+        UIVisualEffectView::alloc(mtm),
+        Some(&UIGlassEffect::effectWithStyle(
+            UIGlassEffectStyle::Regular,
+            mtm,
+        )),
+    );
+    glass.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+    glass.setFrame(CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(capsule_width, HEIGHT),
+    ));
+    let content = glass.contentView();
+    let text_width = capsule_width - 20.0 - 96.0;
+    let title = label(
+        "",
+        15.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(
+        CGPoint::new(20.0, 8.0),
+        CGSize::new(text_width, 20.0),
+    ));
+    content.addSubview(&title);
+    let status = UILabel::new(mtm);
+    unsafe {
+        status.setFont(Some(&UIFont::monospacedDigitSystemFontOfSize_weight(
+            12.0,
+            UIFontWeightRegular,
+        )));
+        status.setTextColor(Some(&UIColor::secondaryLabelColor()));
+    }
+    status.setFrame(CGRect::new(
+        CGPoint::new(20.0, 28.0),
+        CGSize::new(text_width, 16.0),
+    ));
+    content.addSubview(&status);
+
+    let button = |name: &str, x: f64| {
+        let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+        config.setImage(symbol(name, 17.0).as_deref());
+        config.setBaseForegroundColor(Some(&UIColor::labelColor()));
+        let button = UIButton::buttonWithConfiguration_primaryAction(&config, None);
+        button.setFrame(CGRect::new(
+            CGPoint::new(x, (HEIGHT - 44.0) / 2.0),
+            CGSize::new(44.0, 44.0),
+        ));
+        content.addSubview(&button);
+        button
+    };
+    let toggle = button("pause.fill", capsule_width - 96.0);
+    toggle.addAction_forControlEvents(
+        &action(toggle_playback, mtm),
+        UIControlEvents::TouchUpInside,
+    );
+    let more = button("ellipsis", capsule_width - 52.0);
+    more.setAccessibilityLabel(Some(&NSString::from_str(&tr("More"))), mtm);
+    let regenerate = menu_item(&tr("Regenerate"), "arrow.clockwise", mtm, || {
+        crate::native::emit(crate::native::Event::Dubbing(Command::Regenerate));
+    });
+    let delete = menu_item(&tr("Delete Dub"), "trash", mtm, || {
+        crate::native::emit(crate::native::Event::Dubbing(Command::Delete));
+    });
+    delete.setAttributes(UIMenuElementAttributes::Destructive);
+    more.setMenu(Some(&UIMenu::menuWithChildren(
+        &NSArray::from_retained_slice(&[regenerate.into_super(), delete.into_super()]),
+        mtm,
+    )));
+    more.setShowsMenuAsPrimaryAction(true);
+    let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
+        UIActivityIndicatorView::alloc(mtm),
+        UIActivityIndicatorViewStyle::Medium,
+    );
+    spinner.setCenter(toggle.center());
+    spinner.setHidesWhenStopped(true);
+    content.addSubview(&spinner);
+    bar.addSubview(&glass);
+
+    let close = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(symbol("xmark", 15.0).as_deref(), mtm),
+        Some(&action(
+            || crate::native::emit(crate::native::Event::Dubbing(Command::Close)),
+            mtm,
+        )),
+    );
+    close.setAccessibilityLabel(Some(&NSString::from_str(&tr("Close"))), mtm);
+    close.setFrame(CGRect::new(
+        CGPoint::new(capsule_width + GAP, 0.0),
+        CGSize::new(HEIGHT, HEIGHT),
+    ));
+    bar.addSubview(&close);
+    overlay.addSubview(&bar);
+    PLAYER.with(|slot| {
+        *slot.borrow_mut() = Some(Player {
+            bar,
+            title,
+            status,
+            toggle,
+            more,
+            spinner,
+            audio: None,
+        })
+    });
+    true
+}
+
+/// 生成中：转圈，写着是在编写台本还是在生成语音；✕ 可以取消。
+pub(crate) fn show_progress(voice_name: &str, stage: Stage) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    stop_preview();
+    if !ensure_player(mtm) {
+        return;
+    }
+    with_player(|player| {
+        if let Some(audio) = player.audio.take() {
+            unsafe { audio.stop() };
+        }
+        player.title.setText(Some(&NSString::from_str(voice_name)));
+        let status = match stage {
+            Stage::Script => tr("Writing script…"),
+            Stage::Voice => tr("Generating…"),
+        };
+        player.status.setText(Some(&NSString::from_str(&status)));
+        player.toggle.setHidden(true);
+        player.more.setHidden(true);
+        player.spinner.startAnimating();
+    });
+}
+
+/// 放存好的配音。放不了时关掉播放条、说一声，返回假。
+pub(crate) fn play(voice_name: &str, audio: &Path) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    stop_preview();
+    let Some(player) = std::fs::read(audio)
+        .ok()
+        .and_then(|bytes| play_audio(&bytes))
+    else {
+        close();
+        if let Some(root) = crate::native::root_controller() {
+            alert(
+                &root,
+                &tr("Couldn’t Play"),
+                &tr("The audio for this dub couldn’t be played."),
+            );
+        }
+        return false;
+    };
+    if !ensure_player(mtm) {
+        unsafe { player.stop() };
+        return false;
+    }
+    with_player(|bar| {
+        if let Some(previous) = bar.audio.replace(player) {
+            unsafe { previous.stop() };
+        }
+        bar.title.setText(Some(&NSString::from_str(voice_name)));
+        bar.spinner.stopAnimating();
+        bar.toggle.setHidden(false);
+        bar.more.setHidden(false);
+        show_time(bar);
+    });
+    true
+}
+
+fn toggle_playback() {
+    with_player(|player| {
+        let Some(audio) = &player.audio else {
+            return;
+        };
+        unsafe {
+            if audio.isPlaying() {
+                audio.pause();
+            } else {
+                stop_preview();
+                audio.play();
+            }
+        }
+        show_time(player);
+    });
+}
+
+fn show_time(player: &Player) {
+    let Some(audio) = &player.audio else {
+        return;
+    };
+    let (playing, now, length) =
+        unsafe { (audio.isPlaying(), audio.currentTime(), audio.duration()) };
+    let clock = |seconds: f64| {
+        let seconds = seconds.max(0.0).round() as u64;
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    };
+    player.status.setText(Some(&NSString::from_str(&format!(
+        "{} / {}",
+        clock(now),
+        clock(length)
+    ))));
+    if let Some(config) = player.toggle.configuration() {
+        config.setImage(symbol(if playing { "pause.fill" } else { "play.fill" }, 17.0).as_deref());
+        player.toggle.setConfiguration(Some(&config));
+    }
+    player.toggle.setAccessibilityLabel(
+        Some(&NSString::from_str(&tr(if playing {
+            "Pause"
+        } else {
+            "Play"
+        }))),
+        player.toggle.mtm(),
+    );
+}
+
+/// 阅读界面每 0.1 秒问一次：更新进度。播放条关掉了是假。
+pub(crate) fn tick() -> bool {
+    with_player(|player| show_time(player)).is_some()
+}
+
+pub(crate) fn close() {
+    let Some(player) = PLAYER.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    if let Some(audio) = &player.audio {
+        unsafe { audio.stop() };
+    }
+    player.bar.removeFromSuperview();
+}
+
+/// 生成失败：关掉播放条，说明原因。`None` 是音频没能存到本机。
+pub(crate) fn fail(failure: Option<&Failure>) {
+    close();
+    let Some(root) = crate::native::root_controller() else {
+        return;
+    };
+    let message = match failure {
+        Some(failure) => failure_text(failure),
+        None => tr("The dub couldn’t be saved on this iPhone."),
+    };
+    alert(&root, &tr("Couldn’t Dub"), &message);
+}
+
+/// 还没填 ElevenLabs 的 Key 或没选音色：说清楚在哪设置，可以直接打开语音模型那一页。
+pub(crate) fn needs_setup(pages: Pages) {
+    let Some(root) = crate::native::root_controller() else {
+        return;
+    };
+    let mtm = root.mtm();
+    let dialog = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str(&tr("Set Up Dubbing"))),
+        Some(&NSString::from_str(&tr(
+            "Add your ElevenLabs API key and choose a voice. You can also find this in Account › Dubbing.",
+        ))),
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    dialog.addAction(&UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str(&tr("Cancel"))),
+        UIAlertActionStyle::Cancel,
+        None,
+        mtm,
+    ));
+    let pages = Rc::new(pages);
+    let presenter = Weak::from(&*root);
+    let set_up = RcBlock::new(move |_: NonNull<UIAlertAction>| {
+        if let Some(presenter) = presenter.load() {
+            present_voice_settings(&presenter, pages.clone());
+        }
+    });
+    let set_up = UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str(&tr("Set Up"))),
+        UIAlertActionStyle::Default,
+        Some(&set_up),
+        mtm,
+    );
+    dialog.addAction(&set_up);
+    dialog.setPreferredAction(Some(&set_up));
+    crate::store::modal(&root, &dialog, None);
+}
+
+/// 从阅读界面直接打开语音模型那一页：一张自己带 ✕ 的面板。
+fn present_voice_settings(presenter: &UIViewController, pages: Rc<Pages>) {
+    let mtm = presenter.mtm();
+    let controller = UIViewController::new(mtm);
+    let (_, content) = page(
+        &controller,
+        &tr("Voice Model"),
+        30.0,
+        insets(14.0, 0.0, 40.0, 0.0),
+    );
+    if let Some(view) = controller.view() {
+        view.setBackgroundColor(Some(&page_color()));
+    }
+    controller
+        .navigationItem()
+        .setRightBarButtonItem(Some(&close_item(&controller)));
+    let nav = navigation(&controller, false);
+    nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
+    let settings = Rc::new(Page {
+        pages,
+        controller: Weak::from(&*controller),
+        content: Weak::from(&*content),
+        parent: None,
+        draw: draw_voice,
+        listed: RefCell::new(Listed::Loading),
+    });
+    redraw(&settings);
+    crate::store::modal(presenter, &nav, None);
 }

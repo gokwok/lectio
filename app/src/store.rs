@@ -41,8 +41,8 @@ mod product;
 mod search;
 
 pub(crate) use account::{
-    Tone, action_row, caption, ink, menu_item, nav_row, read_secret, remove_secret, rgb, section,
-    subpage, value_row, write_secret,
+    Tone, action_row, caption, ink, menu_item, nav_row, page_color, read_secret, remove_secret,
+    rgb, section, subpage, value_row, write_secret,
 };
 pub(crate) use catalog::{HERO_BAND_HEIGHT, HomeShelf, band_backdrop};
 use product::Siblings;

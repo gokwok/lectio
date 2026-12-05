@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# ElevenLabs 带时间戳的接口把音频放在 JSON 里，base64 编码。
+base64 = "0.23"
 icu_locale.workspace = true
 imagesize.workspace = true
 objc2-core-foundation.workspace = true

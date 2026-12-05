@@ -325,6 +325,12 @@ pub struct Reader {
     warmed: Rc<Cell<Option<Warm>>>,
     #[cfg(target_os = "ios")]
     curl: curl::Curl,
+    /// 配音设置页要打开书库文件。
+    #[cfg(target_os = "ios")]
+    library_path: std::path::PathBuf,
+    /// 播放条上那段配音：生成中或已经在放。
+    #[cfg(target_os = "ios")]
+    dubbing: Option<highlights::Dubbing>,
 }
 
 impl Reader {
@@ -478,6 +484,10 @@ impl Reader {
             warmed: Rc::new(Cell::new(None)),
             #[cfg(target_os = "ios")]
             curl: curl::Curl::new(text_system, now),
+            #[cfg(target_os = "ios")]
+            library_path: library_path.to_owned(),
+            #[cfg(target_os = "ios")]
+            dubbing: None,
         })
     }
 
