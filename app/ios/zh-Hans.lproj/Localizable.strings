@@ -1,2 +1,345 @@
+/* app/src/tabs.rs */
+"Home" = "主页";
 "Library" = "书库";
-"{0} of {1}" = "第 {0} 页，共 {1} 页";
+"Book Store" = "书店";
+"Audiobooks" = "有声书";
+"Search" = "搜索";
+"Audiobooks are coming in a later version of Lectio." = "Lectio 将在后续版本中支持有声书。"; /* unverified */
+"OK" = "好";
+
+/* app/src/collections.rs */
+"Collections" = "藏书";
+"Edit" = "编辑";
+"Want to Read" = "欲读清单";
+"Finished" = "已读完";
+"Books" = "图书";
+"Downloaded" = "已下载";
+"New Collection…" = "新建藏书…";
+"Hide" = "隐藏";
+"Delete" = "删除";
+
+/* app/src/shelf.rs */
+"Select All" = "全选";
+"Add to…" = "添加到…"; /* unverified */
+"No Books" = "没有图书"; /* unverified */
+"Books you add to this collection appear here." = "添加到此藏书的图书将显示在这里。"; /* unverified */
+"EPUB books you import or open in Lectio appear here." = "在 Lectio 中导入或打开的 EPUB 图书将显示在这里。"; /* unverified */
+"Import Books" = "导入图书"; /* unverified */
+"Deselect All" = "取消全选";
+"Grid" = "网格"; /* unverified */
+"List" = "列表"; /* unverified */
+"Recent" = "最近"; /* unverified */
+"Title" = "标题"; /* unverified */
+"Author" = "作者"; /* unverified */
+"Manual" = "手动"; /* unverified */
+"Select" = "选择";
+"Import Books…" = "导入图书…"; /* unverified */
+"Automatically When Finished" = "读完时自动移除"; /* unverified */
+"Manually" = "手动"; /* unverified */
+"Remove Downloads" = "移除下载项";
+"Sort by…" = "排序方式…"; /* unverified */
+"Share" = "共享";
+"Remove from Want to Read" = "从欲读清单中移除"; /* unverified */
+"Mark as Still Reading" = "标记为仍在阅读"; /* unverified */
+"Mark as Finished" = "标记为已读完";
+"Remove from “{0}”" = "从“{0}”中移除"; /* unverified */
+"Rename…" = "重新命名…"; /* unverified */
+"Rename" = "重新命名"; /* unverified */
+"Remove…" = "移除…"; /* unverified */
+"Remove from Continue" = "从继续阅读中移除"; /* unverified */
+"Remove Download" = "移除下载项";
+"Add to Collection" = "添加到藏书";
+"Remove “{0}”?" = "移除“{0}”？"; /* unverified */
+"Remove {0} Books?" = "移除 {0} 本图书？"; /* unverified */
+"The book file, its progress and bookmarks will be deleted from this iPhone." = "图书文件、阅读进度和书签将从此 iPhone 删除。"; /* unverified */
+"Cancel" = "取消";
+"Remove" = "移除";
+"New Collection" = "新建藏书";
+"Save" = "存储";
+"{0} — {1}" = "{0} — {1}"; /* unverified */
+"{0}%" = "{0}%"; /* unverified */
+"NEW" = "新书"; /* unverified */
+
+/* app/src/home.rs */
+"Reading Goals, {0} of {1} minutes" = "阅读目标，已读 {0} 分钟，目标 {1} 分钟"; /* unverified */
+"Account" = "账户";
+"Continue" = "继续阅读"; /* unverified */
+"Previous" = "以前读过"; /* unverified */
+"Reading Goals" = "阅读目标";
+"Read every day, see your stats soar, and finish more books." = "每天阅读，查看进度，读完更多图书。"; /* unverified */
+"Today’s Reading, {0} minutes {1} seconds, {2}-minute goal" = "今日阅读，{0} 分 {1} 秒，目标 {2} 分钟"; /* unverified */
+"Today’s Reading" = "今日阅读";
+"of your {0}-minute goal" = "目标为 {0} 分钟"; /* unverified */
+"Keep Reading" = "继续阅读"; /* unverified */
+"Keep Reading, {0}" = "继续阅读《{0}》"; /* unverified */
+"Sunday" = "星期日";
+"Monday" = "星期一";
+"Tuesday" = "星期二";
+"Wednesday" = "星期三";
+"Thursday" = "星期四";
+"Friday" = "星期五";
+"Saturday" = "星期六";
+"{0}, {1} minutes" = "{0}，{1} 分钟"; /* unverified */
+"{0}, {1} minutes, goal reached" = "{0}，{1} 分钟，已达成目标"; /* unverified */
+"Start a new streak" = "开始新的连续阅读"; /* unverified */
+"{0}-day streak" = "已连续阅读 {0} 天"; /* unverified */
+"Your record is {0} day." = "你的纪录是 {0} 天。"; /* unverified */
+"Your record is {0} days." = "你的纪录是 {0} 天。"; /* unverified */
+"Coaching" = "指导";
+"Get reminders about your daily progress and streaks." = "接收每日阅读进度和连续阅读提醒。"; /* unverified */
+"Dismiss Coaching" = "关闭指导卡片"; /* unverified */
+"Coaching Settings" = "指导设置"; /* unverified */
+"Turn On in Settings" = "在设置中打开"; /* unverified */
+"Books Read This Year" = "今年已读图书";
+"{0}, finished" = "《{0}》，已读完"; /* unverified */
+"Book {0}, adjust yearly goal" = "第 {0} 本图书，调整年度目标"; /* unverified */
+"You reached your goal!" = "你已达成目标！"; /* unverified */
+"{0} more book to reach your goal" = "再读完 {0} 本图书即可达成目标"; /* unverified */
+"{0} more books to reach your goal" = "再读完 {0} 本图书即可达成目标"; /* unverified */
+"Keep reading!" = "继续阅读吧！"; /* unverified */
+"Book · Finished" = "图书 · 已读完"; /* unverified */
+"Book · {0}%" = "图书 · {0}%"; /* unverified */
+"{0}, {1}, {2}" = "{0}，{1}，{2}"; /* unverified */
+"{0}, {1}" = "{0}，{1}"; /* unverified */
+"More for {0}" = "《{0}》的更多选项"; /* unverified */
+"Reading Streak" = "连续阅读"; /* unverified */
+"Current streak: {0} day" = "当前已连续阅读 {0} 天"; /* unverified */
+"Current streak: {0} days" = "当前已连续阅读 {0} 天"; /* unverified */
+"Daily Reading Goal" = "每日阅读目标";
+"{0} minute per day" = "每天 {0} 分钟"; /* unverified */
+"{0} minutes per day" = "每天 {0} 分钟"; /* unverified */
+"{0} book per year" = "每年 {0} 本图书"; /* unverified */
+"{0} books per year" = "每年 {0} 本图书"; /* unverified */
+"Off" = "关闭";
+"Done" = "完成";
+"Adjust Goal" = "调整目标";
+"Allow notifications in Settings to receive reading reminders." = "请在设置中允许通知，以接收阅读提醒。"; /* unverified */
+"Open Settings" = "打开设置"; /* unverified */
+"Make time for your daily reading goal." = "抽出一点时间，完成今天的阅读目标。"; /* unverified */
+"Keep your {0}-day reading streak going." = "继续保持已连续阅读 {0} 天的纪录。"; /* unverified */
+
+/* app/src/shell.rs */
+"Can't Open “{0}”" = "无法打开“{0}”"; /* unverified */
+"This book couldn’t be opened." = "无法打开这本图书。"; /* unverified */
+"The library couldn’t be loaded." = "无法载入书库。"; /* unverified */
+"The library is empty. Use LECTIO_BOOK to open an EPUB." = "书库里没有书：用 LECTIO_BOOK 指定一本 EPUB"; /* unverified */
+
+/* app/src/reader.rs */
+"PingFang SC" = "苹方"; /* unverified */
+"Songti SC" = "宋体"; /* unverified */
+"Kaiti SC" = "楷体"; /* unverified */
+"Yuanti SC" = "圆体"; /* unverified */
+"Hiragino Sans GB" = "冬青黑体"; /* unverified */
+"Heiti SC" = "黑体"; /* unverified */
+"Bookmark: Added" = "已添加书签"; /* unverified */
+"Bookmark: Removed" = "已移除书签"; /* unverified */
+
+/* app/src/reader/chrome.rs */
+"{0} page left in chapter" = "本章还剩 {0} 页"; /* unverified */
+"{0} pages left in chapter" = "本章还剩 {0} 页"; /* unverified */
+"{0} of {1}" = "第 {0} 页，共 {1} 页"; /* unverified */
+"Line Guide: On" = "逐行导读已打开"; /* unverified */
+"Line Guide: Off" = "逐行导读已关闭"; /* unverified */
+"Today" = "今天";
+"Yesterday" = "昨天";
+
+/* app/src/reader/highlights.rs */
+"“{0}”\n\nExcerpt From\n{1}\n{2}\nThis material may be protected by copyright." = "“{0}”\n\n摘自\n{1}\n{2}\n此材料可能受版权保护。"; /* unverified */
+"“{0}”\n\nExcerpt From\n{1}\nThis material may be protected by copyright." = "“{0}”\n\n摘自\n{1}\n此材料可能受版权保护。"; /* unverified */
+
+/* app/src/native.rs */
+"Back to page {0}" = "返回第 {0} 页"; /* unverified */
+"Line Guide" = "逐行导读";
+"High" = "高"; /* unverified */
+"Medium" = "中"; /* unverified */
+"Low" = "低"; /* unverified */
+"None" = "无"; /* unverified */
+"Turn Off Line Guide" = "关闭逐行导读"; /* unverified */
+"Background Dimming" = "背景调暗"; /* unverified */
+"Contents" = "目录";
+"Search Book" = "在图书中搜索";
+"Themes & Settings" = "主题与设置";
+"Delete Selected" = "删除所选项目"; /* unverified */
+"Chapters" = "章节"; /* unverified */
+"Bookmarks" = "书签";
+"Highlights" = "高亮标记";
+"In this book" = "在本书中"; /* unverified */
+"Recent Searches" = "最近搜索"; /* unverified */
+"Clear" = "清除";
+"Searching..." = "正在搜索…"; /* unverified */
+"No Results" = "无结果"; /* unverified */
+"Customize" = "自定义";
+"Aa" = "大小"; /* unverified */
+"Slide" = "滑动"; /* unverified */
+"Curl" = "卷页";
+"Fast Fade" = "快速淡入淡出";
+"Scroll" = "滚动";
+"Light" = "浅色";
+"Dark" = "深色";
+"Match Device" = "跟随设备"; /* unverified */
+"Match Surroundings" = "跟随环境"; /* unverified */
+"No Bookmarks" = "没有书签"; /* unverified */
+"Tap the bookmark button while reading to mark a page." = "阅读时轻点书签按钮，即可标记页面。"; /* unverified */
+"No Highlights or Notes" = "没有高亮标记或笔记"; /* unverified */
+"Touch and hold a word to start a selection, drag to take in a whole passage, then choose Highlight or Note. You can add a note to any highlight later." = "按住一个字词开始选择，拖移抓取点以选中段落，然后选取“高亮标记”或“笔记”。之后也可以给任何高亮标记添加笔记。"; /* unverified */
+"Select Multiple" = "选择多项"; /* unverified */
+"Page {0} of {1}" = "第 {0} 页，共 {1} 页"; /* unverified */
+
+/* app/src/native/customize.rs */
+"LINE SPACING" = "行间距";
+"CHARACTER SPACING" = "字符间距";
+"WORD SPACING" = "词间距";
+"MARGINS" = "页边空白";
+"As night fell, I sat by the window and opened the book I had left half-read. I hoped to finish it in the quiet. Outside, the wind had stopped, and under the lamp I could hear only the turning of pages." = "夜色渐深，我在窗边坐下，翻开那本读了一半的书，想趁着安静把它读完。窗外的风停了，灯下只剩书页翻动的声音。"; /* unverified */
+"Customize Theme" = "自定义主题"; /* unverified */
+"Text" = "文本"; /* unverified */
+"Font" = "字体";
+"Bold Text" = "粗体文本";
+"Accessibility & Layout Options" = "无障碍与布局选项";
+"Columns" = "分栏"; /* unverified */
+"Justify Text" = "使文本两端对齐";
+"Reset Theme" = "还原主题";
+"Auto Set" = "自动设置"; /* unverified */
+"One" = "一栏"; /* unverified */
+"Two" = "两栏"; /* unverified */
+
+/* app/src/native/highlights.rs */
+"Yellow" = "黄色"; /* unverified */
+"Green" = "绿色"; /* unverified */
+"Blue" = "蓝色"; /* unverified */
+"Pink" = "粉色"; /* unverified */
+"Purple" = "紫色"; /* unverified */
+"Underline" = "下划线";
+"Edit Note" = "编辑笔记"; /* unverified */
+"Add Note" = "添加笔记";
+"Remove Highlight" = "移除高亮标记"; /* unverified */
+"Note" = "笔记";
+
+/* app/src/native/selection.rs */
+"Look Up" = "查询"; /* unverified */
+"Translate" = "翻译";
+"Copy" = "拷贝";
+"Highlight" = "高亮标记";
+"Share…" = "共享…"; /* unverified */
+"Speak" = "朗读"; /* unverified */
+
+/* app/src/theme.rs */
+"Original" = "原始"; /* unverified */
+"Quiet" = "安静";
+"Paper" = "纸张"; /* unverified */
+"Bold" = "粗体";
+"Calm" = "平静"; /* unverified */
+"Focus" = "专注"; /* unverified */
+
+/* app/src/store.rs */
+"Read" = "阅读"; /* unverified */
+"GET" = "获取";
+"Get" = "获取";
+"Downloading" = "正在下载"; /* unverified */
+"Account Unavailable" = "账户不可用"; /* unverified */
+"Open Account to retry loading your session from Keychain." = "请打开“账户”，重试从钥匙串载入登录会话。"; /* unverified */
+"Close" = "关闭";
+"Loading…" = "正在载入…"; /* unverified */
+"{0} by {1}" = "{0}，作者：{1}"; /* unverified */
+"{0} · ★ {1}" = "{0} · ★ {1}"; /* unverified */
+"★ {0}" = "★ {0}"; /* unverified */
+"Book" = "图书";
+"Check your connection and daily download quota, then try again." = "请检查网络连接和每日下载额度，然后重试。"; /* unverified */
+"The book couldn’t be saved on this iPhone. Check your available storage." = "无法将图书存储到此 iPhone。请检查可用储存空间。"; /* unverified */
+"The downloaded file couldn’t be added to your EPUB library." = "无法将已下载的文件添加到 EPUB 书库。"; /* unverified */
+"Couldn’t Download" = "无法下载"; /* unverified */
+
+/* app/src/store/account.rs */
+"Sign In" = "登录";
+"Sign in to Z-Library" = "登录 Z-Library"; /* unverified */
+"Use your Z-Library account to get books and see your daily download quota." = "使用 Z-Library 账户获取图书并查看每日下载额度。"; /* unverified */
+"Email" = "电子邮件";
+"Password" = "密码";
+"Enter your email and password." = "请输入电子邮件地址和密码。"; /* unverified */
+"Signing in…" = "正在登录…"; /* unverified */
+"Couldn’t sign in. Check your credentials and connection, then try again." = "无法登录。请检查登录信息和网络连接，然后重试。"; /* unverified */
+"Couldn’t save the session in Keychain. Please try again." = "无法将登录会话存储到钥匙串。请重试。"; /* unverified */
+"Account unavailable" = "账户不可用"; /* unverified */
+"Signed in" = "已登录"; /* unverified */
+"Signed out" = "已退出登录"; /* unverified */
+"Checking download quota…" = "正在查询下载额度…"; /* unverified */
+"{0} of {1} downloads left today" = "今日还可下载 {0} 次，每日限额 {1} 次"; /* unverified */
+"Daily download quota unavailable." = "无法获取每日下载额度。"; /* unverified */
+"Couldn’t check the download quota." = "无法查询下载额度。"; /* unverified */
+"Sign Out" = "退出登录";
+"Couldn’t Sign Out" = "无法退出登录"; /* unverified */
+"The session couldn’t be removed from Keychain." = "无法从钥匙串移除登录会话。"; /* unverified */
+"Try Again" = "重试";
+"READING PREFERENCES" = "阅读偏好设置"; /* unverified */
+"Couldn’t read the local preferences." = "无法读取本地偏好设置。"; /* unverified */
+"Theme" = "主题";
+"Text Size" = "文本大小";
+"{0} pt" = "{0} 磅"; /* unverified */
+"Page Turn" = "翻页";
+"Couldn’t Save" = "无法存储"; /* unverified */
+"Your reading preferences couldn’t be saved." = "无法存储阅读偏好设置。"; /* unverified */
+
+/* app/src/store/catalog.rs */
+"Current Bestsellers" = "当前畅销书"; /* unverified */
+"See what’s popular right now." = "查看时下热门图书。"; /* unverified */
+"Recommended" = "推荐"; /* unverified */
+"Start Reading for Free" = "开始免费阅读"; /* unverified */
+"Customer Favorites" = "读者最爱"; /* unverified */
+"Horror Manga" = "恐怖漫画"; /* unverified */
+"Explore best-selling books in this genre." = "探索此类型的畅销图书。"; /* unverified */
+"Read Fiction Bestsellers" = "阅读畅销小说"; /* unverified */
+"Read Popular Mysteries & Thrillers" = "阅读热门悬疑与惊悚小说"; /* unverified */
+"Most Popular" = "最热门"; /* unverified */
+"Recently Added" = "最近添加"; /* unverified */
+"Popular in Chinese" = "热门中文图书"; /* unverified */
+"History" = "历史"; /* unverified */
+"Science Fiction" = "科幻"; /* unverified */
+"Popular books on Z-Library" = "Z-Library 热门图书"; /* unverified */
+"Newly added EPUBs on Z-Library" = "Z-Library 新增 EPUB 图书"; /* unverified */
+"Popular Chinese-language books" = "热门中文图书"; /* unverified */
+"Popular results for “history”" = "“history”的热门搜索结果"; /* unverified */
+"Popular results for “science fiction”" = "“science fiction”的热门搜索结果"; /* unverified */
+"Suggestions from your Z-Library account" = "根据你的 Z-Library 账户提供的推荐"; /* unverified */
+"Popular EPUBs on Z-Library" = "Z-Library 热门 EPUB 图书"; /* unverified */
+"Explore popular books in this genre." = "探索此类型的热门图书。"; /* unverified */
+"Popular fiction EPUBs on Z-Library" = "Z-Library 热门 EPUB 小说"; /* unverified */
+"Popular mysteries and thrillers on Z-Library" = "Z-Library 热门悬疑与惊悚小说"; /* unverified */
+"This section couldn’t load." = "无法载入此分区。"; /* unverified */
+"Sections" = "分区";
+"SEE THE LIST" = "查看榜单"; /* unverified */
+"LANGUAGE COLLECTION" = "语言专题"; /* unverified */
+"See all books" = "查看所有图书"; /* unverified */
+"No books available." = "暂无可用的图书。"; /* unverified */
+"Sign in to see recommendations." = "登录后查看推荐。"; /* unverified */
+"Ranks {0}–{1}" = "第 {0}–{1} 名"; /* unverified */
+"Show More" = "显示更多"; /* unverified */
+
+/* app/src/store/product.rs */
+"{0} MB" = "{0} MB"; /* unverified */
+"{0} KB" = "{0} KB"; /* unverified */
+"Book Information" = "图书信息"; /* unverified */
+"From the Publisher" = "出版商简介"; /* unverified */
+"More" = "更多"; /* unverified */
+"Less" = "收起"; /* unverified */
+"Book details couldn’t load." = "无法载入图书详情。"; /* unverified */
+"Other Books in This Series" = "此丛书中的其他图书"; /* unverified */
+"Similar Books" = "类似图书"; /* unverified */
+"Similar books couldn’t load." = "无法载入类似图书。"; /* unverified */
+"Retry Similar Books" = "重试载入类似图书"; /* unverified */
+
+/* app/src/store/search.rs */
+"Search Z-Library" = "搜索 Z-Library"; /* unverified */
+"Try a different title or author." = "请尝试其他书名或作者。"; /* unverified */
+"Search couldn’t connect to the Book Store." = "搜索无法连接到书店。"; /* unverified */
+"Recently Searched" = "最近搜索"; /* unverified */
+"Recently Viewed" = "最近浏览"; /* unverified */
+"No books viewed yet." = "还没有浏览过图书。"; /* unverified */
+"No searches yet." = "还没有搜索记录。"; /* unverified */
+"Couldn’t Clear History" = "无法清除历史记录"; /* unverified */
+"Please try again." = "请重试。"; /* unverified */
+"Discovery couldn’t load. You can still search for a book." = "无法载入发现内容。你仍可搜索图书。"; /* unverified */
+"Discover" = "发现"; /* unverified */
+"Authors in Most Popular" = "热门图书作者"; /* unverified */
+
+/* app/src/store/debug.rs */
+"Book Details" = "图书详情"; /* unverified */
