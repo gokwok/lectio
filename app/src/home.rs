@@ -2,8 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::{PI, TAU};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use lectio_core::library::{Book, ReadingGoalSettings, ReadingGoals};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
@@ -1369,72 +1371,88 @@ fn authorize_coaching(settings: ReadingGoalSettings) {
 }
 
 pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    let daily = NSString::from_str("reading-goal");
-    let streak = NSString::from_str("reading-streak");
-    let Some((hour, minute)) = goals.settings.coaching_time else {
-        center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
-            daily, streak,
-        ]));
-        return;
-    };
-    let schedule = |id: &NSString, body: &str, date: &NSDateComponents, repeats| {
-        let trigger =
-            UNCalendarNotificationTrigger::triggerWithDateMatchingComponents_repeats(date, repeats);
-        let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str(&tr("Reading Goals")));
-        content.setBody(&NSString::from_str(body));
-        content.setSound(Some(&UNNotificationSound::defaultSound()));
-        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            id,
-            &content,
-            Some(&trigger),
+    let title = tr("Reading Goals");
+    let daily = goals.settings.coaching_time.map(|(hour, minute)| {
+        let body = tr("Make time for your daily reading goal.");
+        (hour, minute, body)
+    });
+    let streak = goals.settings.coaching_time.and_then(|(hour, minute)| {
+        let now = unix_now();
+        let target = i64::from(goals.settings.daily_minutes) * 60;
+        let mut date = local_calendar(now);
+        let completed_today = goals.week_seconds[goals.weekday] >= target;
+        date.tm_mday += i32::from(completed_today);
+        date.tm_hour = i32::from((hour + 23) % 24);
+        date.tm_min = i32::from(minute);
+        date.tm_sec = 0;
+        date.tm_isdst = -1;
+        let reminder = unsafe { libc::mktime(&mut date) };
+        if goals.streak == 0 || reminder <= now {
+            return None;
+        }
+        let body = tr_numbers("Keep your {0}-day reading streak going.", &[goals.streak]);
+        let day = (
+            date.tm_year as isize + 1900,
+            date.tm_mon as isize + 1,
+            date.tm_mday as isize,
+            date.tm_hour as isize,
+            date.tm_min as isize,
         );
-        let completion = RcBlock::new(move |error: *mut NSError| {
-            if let Some(error) = unsafe { error.as_ref() } {
-                eprintln!("lectio: {error:?}");
-            }
-        });
-        center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
-    };
-    let daily_time = NSDateComponents::new();
-    daily_time.setHour(hour.into());
-    daily_time.setMinute(minute.into());
-    daily_time.setSecond(0);
-    schedule(
-        &daily,
-        &tr("Make time for your daily reading goal."),
-        &daily_time,
-        true,
-    );
+        Some((day, body))
+    });
+    // 移除待发通知是同步 XPC。模拟器刚开机时通知服务还没起来，放在主线程上会卡住第一帧几十秒，
+    // 画面一直是黑的。通知中心可以在任何线程调用；串行队列保证先后两次安排不会乱序。
+    static QUEUE: OnceLock<DispatchRetained<DispatchQueue>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| DispatchQueue::new("com.gokwok.lectio.coaching", None));
+    queue.exec_async(move || {
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let daily_id = NSString::from_str("reading-goal");
+        let streak_id = NSString::from_str("reading-streak");
+        let schedule = |id: &NSString, body: &str, date: &NSDateComponents, repeats| {
+            let trigger = UNCalendarNotificationTrigger::triggerWithDateMatchingComponents_repeats(
+                date, repeats,
+            );
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&NSString::from_str(&title));
+            content.setBody(&NSString::from_str(body));
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                id,
+                &content,
+                Some(&trigger),
+            );
+            let completion = RcBlock::new(move |error: *mut NSError| {
+                if let Some(error) = unsafe { error.as_ref() } {
+                    eprintln!("lectio: {error:?}");
+                }
+            });
+            center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+        };
+        let Some((hour, minute, body)) = daily else {
+            center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(
+                &[daily_id, streak_id],
+            ));
+            return;
+        };
+        let daily_time = NSDateComponents::new();
+        daily_time.setHour(hour.into());
+        daily_time.setMinute(minute.into());
+        daily_time.setSecond(0);
+        schedule(&daily_id, &body, &daily_time, true);
 
-    let now = unix_now();
-    let target = i64::from(goals.settings.daily_minutes) * 60;
-    let mut date = local_calendar(now);
-    let completed_today = goals.week_seconds[goals.weekday] >= target;
-    date.tm_mday += i32::from(completed_today);
-    date.tm_hour = i32::from((hour + 23) % 24);
-    date.tm_min = i32::from(minute);
-    date.tm_sec = 0;
-    date.tm_isdst = -1;
-    let reminder = unsafe { libc::mktime(&mut date) };
-    if goals.streak == 0 || reminder <= now {
-        center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
-            streak,
-        ]));
-        return;
-    }
-    let date_time = NSDateComponents::new();
-    date_time.setYear(date.tm_year as isize + 1900);
-    date_time.setMonth(date.tm_mon as isize + 1);
-    date_time.setDay(date.tm_mday as isize);
-    date_time.setHour(date.tm_hour as isize);
-    date_time.setMinute(date.tm_min as isize);
-    date_time.setSecond(0);
-    schedule(
-        &streak,
-        &tr_numbers("Keep your {0}-day reading streak going.", &[goals.streak]),
-        &date_time,
-        false,
-    );
+        let Some(((year, month, day, hour, minute), body)) = streak else {
+            center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(
+                &[streak_id],
+            ));
+            return;
+        };
+        let date_time = NSDateComponents::new();
+        date_time.setYear(year);
+        date_time.setMonth(month);
+        date_time.setDay(day);
+        date_time.setHour(hour);
+        date_time.setMinute(minute);
+        date_time.setSecond(0);
+        schedule(&streak_id, &body, &date_time, false);
+    });
 }
