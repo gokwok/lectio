@@ -12,8 +12,8 @@ use std::time::Instant;
 use gpui_ios::StatusBarContentStyle;
 use objc2::encode::{Encode, Encoding};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{msg_send, sel};
-use objc2_ui_kit::UIViewController;
+use objc2::{MainThreadMarker, msg_send, sel};
+use objc2_ui_kit::{UIApplication, UIViewController, UIWindowScene};
 
 static STATUS_BAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 static STATUS_BAR_LIGHT: AtomicBool = AtomicBool::new(false);
@@ -66,12 +66,24 @@ pub fn install() {
                 imp,
                 c"B@:".as_ptr(),
             );
-            // 第一帧在建窗口时就画了，那时还没有这个方法，补上后让 UIKit 重新问一次。
+            // 第一帧在建窗口时就画了，那时还没有这两个方法，补上后让 UIKit 重新问一次。
+            // 上次关 App 时开着书的话，第一帧就是阅读页，底部横条已经该藏了。
             gpui_ios::ios::set_status_bar_style(if STATUS_BAR_LIGHT.load(Ordering::Relaxed) {
                 StatusBarContentStyle::Light
             } else {
                 StatusBarContentStyle::Dark
             });
+            let mtm = MainThreadMarker::new().expect("install 在主线程调用");
+            for scene in UIApplication::sharedApplication(mtm).connectedScenes() {
+                let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
+                    continue;
+                };
+                for window in scene.windows() {
+                    if let Some(root) = window.rootViewController() {
+                        root.setNeedsUpdateOfHomeIndicatorAutoHidden();
+                    }
+                }
+            }
         },
         None => eprintln!("lectio: 找不到 GPUIViewController，状态栏和底部横条无法隐藏"),
     }
