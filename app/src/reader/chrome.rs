@@ -270,6 +270,7 @@ impl Reader {
                     self.guide = Some(start);
                     self.guide_toggled = (Instant::now(), start);
                     self.notice = Some(("Line Guide: On".into(), Instant::now()));
+                    crate::native::light_impact();
                     self.save_settings();
                 }
             }
@@ -281,6 +282,7 @@ impl Reader {
                 if let Some(guide) = self.guide.take() {
                     self.guide_toggled = (Instant::now(), guide);
                     self.notice = Some(("Line Guide: Off".into(), Instant::now()));
+                    crate::native::light_impact();
                     self.save_settings();
                 }
             }
