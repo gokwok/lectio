@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use lectio_core::flow::Locator;
 use lectio_core::library::{
-    Appearance, Bookmark, CollectionKind, Dimming, Library, LibraryView, PageTurn, ReaderSettings,
-    ReadingDay, ShellState, Sort, StoreEdition, Tab, book_id,
+    Appearance, Bookmark, CollectionKind, Dimming, Library, LibraryView, PageTurn, Profile,
+    ReaderSettings, ReadingDay, ShellState, Sort, StoreEdition, Tab, book_id,
 };
 use rusqlite::Connection;
 
@@ -611,4 +611,31 @@ fn continue_reading_and_finish_a_book_this_year() {
     );
     drop(library);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rename_and_replace_the_avatar_then_reopen() {
+    let dir = temp_dir("profile");
+    let path = dir.join("library.sqlite");
+    let library = Library::open(&path).unwrap();
+    assert_eq!(library.profile().unwrap(), Profile::default());
+
+    library.set_profile_name(Some("  林间读者 ")).unwrap();
+    library.set_profile_avatar(Some(b"first")).unwrap();
+    let first = library.profile().unwrap().avatar.unwrap();
+    library.set_profile_avatar(Some(b"second")).unwrap();
+    drop(library);
+
+    let library = Library::open(&path).unwrap();
+    let profile = library.profile().unwrap();
+    assert_eq!(profile.name.as_deref(), Some("林间读者"));
+    let second = profile.avatar.unwrap();
+    assert_ne!(first, second);
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"second");
+
+    library.set_profile_name(Some("   ")).unwrap();
+    library.set_profile_avatar(None).unwrap();
+    assert_eq!(library.profile().unwrap(), Profile::default());
+    assert!(!second.exists());
 }

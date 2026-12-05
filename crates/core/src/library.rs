@@ -178,6 +178,13 @@ pub struct Highlight {
     pub created_at: i64,
 }
 
+/// 本机资料：书架和账户页上显示的名字和头像，和书店账号无关。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub avatar: Option<PathBuf>,
+}
+
 /// 翻页方式，设置面板里翻页按钮的菜单（录屏第 77.5 秒）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageTurn {
@@ -632,6 +639,13 @@ impl Library {
                  note TEXT,
                  created_at INTEGER NOT NULL,
                  PRIMARY KEY (book_id, spine_index, start_offset, end_offset)
+             );",
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profile (
+                 id INTEGER PRIMARY KEY CHECK (id = 0),
+                 name TEXT,
+                 avatar TEXT
              );",
         )?;
         db.execute_batch(
@@ -1338,6 +1352,57 @@ impl Library {
         Ok(())
     }
 
+    pub fn profile(&self) -> Result<Profile> {
+        let stored = self
+            .db
+            .query_row("SELECT name, avatar FROM profile WHERE id = 0", [], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()?;
+        let (name, avatar) = stored.unwrap_or_default();
+        Ok(Profile {
+            name,
+            avatar: avatar.map(|file| self.root.join(file)),
+        })
+    }
+
+    pub fn set_profile_name(&self, name: Option<&str>) -> Result<()> {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        self.db.execute(
+            "INSERT INTO profile (id, name, avatar) VALUES (0, ?1, NULL)
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// 头像每次换一个文件名：UIImage 按路径缓存，同名覆盖会显示旧图。
+    pub fn set_profile_avatar(&self, png: Option<&[u8]>) -> Result<()> {
+        let old = self.profile()?.avatar;
+        let file = match png {
+            Some(png) => {
+                let file = format!("avatar-{:016x}.png", rand_suffix());
+                let temp = self.root.join(format!("{file}.part"));
+                std::fs::write(&temp, png)?;
+                std::fs::rename(&temp, self.root.join(&file))?;
+                Some(file)
+            }
+            None => None,
+        };
+        self.db.execute(
+            "INSERT INTO profile (id, name, avatar) VALUES (0, NULL, ?1)
+             ON CONFLICT (id) DO UPDATE SET avatar = excluded.avatar",
+            params![file],
+        )?;
+        if let Some(old) = old {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
+    }
+
     /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式、外观、压暗档位认不出来（比如来自更新的版本）时用 `defaults` 的。
     pub fn reader_settings(&self, defaults: ReaderSettings) -> Result<ReaderSettings> {
         let appearance = self
@@ -1661,4 +1726,12 @@ pub fn bookmark_date(created_at: i64, now: i64, utc_offset: i64) -> String {
             format!("{} {day}, {year}", MONTHS[(month - 1) as usize])
         }
     }
+}
+
+fn rand_suffix() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let digest = Sha256::digest(nanos.to_le_bytes());
+    u64::from_le_bytes(digest[..8].try_into().expect("eight bytes"))
 }

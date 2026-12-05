@@ -1,11 +1,15 @@
-use objc2::sel;
+use std::cell::RefCell;
+use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 
 use block2::RcBlock;
-use lectio_core::library::{Library, PageTurn, ReaderSettings};
+use lectio_core::library::Library;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType,
 };
+use objc2_foundation::{NSNumber, NSRange};
 use objc2_security::{
     SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecDuplicateItem,
     errSecItemNotFound, errSecSuccess, kSecAttrAccessible,
@@ -13,15 +17,19 @@ use objc2_security::{
     kSecClassGenericPassword, kSecReturnData, kSecValueData,
 };
 use objc2_ui_kit::{
-    UIAction, UIKeyboardType, UIMenu, UIMenuElement, UIMenuElementState, UIModalPresentationStyle,
+    NSKernAttributeName, UIAction, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIButtonType, UIControlState, UIFontWeightBlack,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIGraphicsImageRendererFormat,
+    UIImagePickerController, UIImagePickerControllerDelegate, UIImagePickerControllerEditedImage,
+    UIImagePickerControllerInfoKey, UIImagePickerControllerOriginalImage,
+    UIImagePickerControllerSourceType, UIKeyboardType, UIMenu, UIMenuElement,
+    UIMenuElementAttributes, UIModalPresentationStyle, UINavigationControllerDelegate,
     UIReturnKeyType, UITextAutocapitalizationType, UITextBorderStyle, UITextContentTypePassword,
-    UITextContentTypeUsername, UITextField,
+    UITextContentTypeUsername, UITextField, UITextFieldViewMode,
 };
 
 use super::*;
 use crate::native::{field_text, set_text_input_trait};
-use crate::reader::{FONT_SIZES, Reader};
-use crate::theme::THEMES;
 
 fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>> {
     let service = CFString::from_str("com.gokwok.lectio.store.session");
@@ -35,7 +43,8 @@ fn item_query(domain: &str) -> CFRetained<CFMutableDictionary<CFString, CFType>>
     query
 }
 
-pub(super) fn read_session(domain: &str) -> anyhow::Result<Option<Session>> {
+/// 钥匙串里存的是 `[user_id, user_key]`，后来登录的还多一个登录邮箱：接口不一定给邮箱。
+fn read_item(domain: &str) -> anyhow::Result<Option<Vec<String>>> {
     let query = item_query(domain);
     query.set(unsafe { kSecReturnData }, CFBoolean::new(true));
     let mut result = null();
@@ -49,12 +58,34 @@ pub(super) fn read_session(domain: &str) -> anyhow::Result<Option<Session>> {
     let data = data
         .downcast::<CFData>()
         .map_err(|_| anyhow::anyhow!("Invalid Keychain item"))?;
-    let (user_id, user_key) = serde_json::from_slice(unsafe { data.as_bytes_unchecked() })?;
-    Ok(Some(Session { user_id, user_key }))
+    Ok(Some(serde_json::from_slice(unsafe {
+        data.as_bytes_unchecked()
+    })?))
 }
 
-fn write_session(domain: &str, session: &Session) -> anyhow::Result<()> {
-    let data = CFData::from_bytes(&serde_json::to_vec(&(&session.user_id, &session.user_key))?);
+pub(super) fn read_session(domain: &str) -> anyhow::Result<Option<Session>> {
+    let Some(fields) = read_item(domain)? else {
+        return Ok(None);
+    };
+    let [user_id, user_key, ..] = fields.as_slice() else {
+        anyhow::bail!("Invalid Keychain item");
+    };
+    Ok(Some(Session {
+        user_id: user_id.clone(),
+        user_key: user_key.clone(),
+    }))
+}
+
+fn read_sign_in_email(domain: &str) -> Option<String> {
+    read_item(domain).ok()??.into_iter().nth(2)
+}
+
+fn write_session(domain: &str, session: &Session, email: &str) -> anyhow::Result<()> {
+    let data = CFData::from_bytes(&serde_json::to_vec(&(
+        &session.user_id,
+        &session.user_key,
+        email,
+    ))?);
     let query = item_query(domain);
     let add = item_query(domain);
     unsafe {
@@ -74,39 +105,93 @@ fn write_session(domain: &str, session: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 账户页。资料（名字、头像）存在本机书库里，和书店账号分开：不登录书店也有自己的名字。
+/// 书店资料每换一次会话才向接口要一次，改名、换头像只重画。
+struct AccountPage {
+    store: Rc<Store>,
+    content: RefCell<Option<Weak<UIStackView>>>,
+    fetched_for: RefCell<Option<Session>>,
+    account: RefCell<Option<Result<store::Account, ()>>>,
+}
+
+define_class!(
+    #[unsafe(super(UIViewController))]
+    #[name = "LectioAccountController"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AccountPage]
+    struct AccountController;
+
+    unsafe impl NSObjectProtocol for AccountController {}
+
+    unsafe impl UINavigationControllerDelegate for AccountController {}
+
+    unsafe impl UIImagePickerControllerDelegate for AccountController {
+        #[unsafe(method(imagePickerController:didFinishPickingMediaWithInfo:))]
+        unsafe fn picked(
+            &self,
+            picker: &UIImagePickerController,
+            info: &NSDictionary<UIImagePickerControllerInfoKey, AnyObject>,
+        ) {
+            let image = unsafe {
+                info.objectForKey(UIImagePickerControllerEditedImage)
+                    .or_else(|| info.objectForKey(UIImagePickerControllerOriginalImage))
+            }
+            .and_then(|image| image.downcast::<UIImage>().ok());
+            picker.dismissViewControllerAnimated_completion(true, None);
+            let Some(image) = image else {
+                return;
+            };
+            let png = avatar_png(&image);
+            let saved = Library::open(&self.ivars().store.library)
+                .and_then(|library| library.set_profile_avatar(Some(&png)));
+            if saved.is_err() {
+                alert(
+                    self,
+                    &tr("Couldn’t Save"),
+                    &tr("The photo couldn’t be saved on this iPhone."),
+                );
+            }
+            render(self);
+        }
+
+        #[unsafe(method(imagePickerControllerDidCancel:))]
+        fn cancelled(&self, picker: &UIImagePickerController) {
+            picker.dismissViewControllerAnimated_completion(true, None);
+        }
+    }
+);
+
 impl Store {
     pub(crate) fn present_account(self: &Rc<Self>, presenter: &UIViewController) {
         let mtm = presenter.mtm();
-        let account = UIViewController::new(mtm);
-        let (_, content) = page(
-            &account,
-            &tr("Account"),
-            23.0,
-            insets(12.0, 17.0, 24.0, 17.0),
-        );
+        let account = AccountController::alloc(mtm).set_ivars(AccountPage {
+            store: self.clone(),
+            content: RefCell::new(None),
+            fetched_for: RefCell::new(None),
+            account: RefCell::new(None),
+        });
+        let account: Retained<AccountController> = unsafe { msg_send![super(account), init] };
+        let (_, content) = page(&account, &tr("Account"), 30.0, insets(14.0, 0.0, 0.0, 0.0));
         account
             .view()
             .expect("Account view")
-            .setBackgroundColor(Some(&UIColor::systemGroupedBackgroundColor()));
+            .setBackgroundColor(Some(&appearance_color(
+                rgb(0xF9F8F7),
+                UIColor::blackColor(),
+            )));
         account
             .navigationItem()
             .setRightBarButtonItem(Some(&close_item(&account)));
+        *account.ivars().content.borrow_mut() = Some(Weak::from(&*content));
         let nav = navigation(&account, false);
         nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
-        let render = {
-            let account = Weak::from(&*account);
-            let content = Weak::from(&*content);
-            let store = Rc::downgrade(self);
-            move || {
-                if let (Some(store), Some(account), Some(content)) =
-                    (store.upgrade(), account.load(), content.load())
-                {
-                    account_content(&store, &account, &content);
-                }
+        render(&account);
+        let weak = Weak::from(&*account);
+        self.observe_account(&account, move || {
+            if let Some(account) = weak.load() {
+                render(&account);
             }
-        };
-        render();
-        self.observe_account(&account, render);
+        });
         modal(presenter, &nav, None);
     }
 
@@ -228,7 +313,7 @@ impl Store {
                 store.run(move || {
                     let session = store::login(&domain, &entered_email, &entered_password)
                         .map_err(|_| "Couldn’t sign in. Check your credentials and connection, then try again.")?;
-                    write_session(&domain, &session)
+                    write_session(&domain, &session, &entered_email)
                         .map_err(|_| "Couldn’t save the session in Keychain. Please try again.")?;
                     Ok(session)
                 }, move |result| {
@@ -281,280 +366,637 @@ impl Store {
     }
 }
 
-fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &UIStackView) {
-    let mtm = controller.mtm();
-    remove_content(content);
-    let identity = vertical(11.0, mtm);
-    identity.setDirectionalLayoutMargins(insets(12.0, 10.0, 12.0, 10.0));
-    identity.setLayoutMarginsRelativeArrangement(true);
-    identity.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
-    identity.layer().setCornerRadius(24.0);
-    let name = horizontal(13.0, mtm);
-    let avatar = UIImageView::initWithImage(
-        UIImageView::alloc(mtm),
-        symbol("person.crop.circle.fill", 54.0).as_deref(),
+fn render(page: &AccountController) {
+    let state = page.ivars();
+    let Some(content) = state.content.borrow().as_ref().and_then(Weak::load) else {
+        return;
+    };
+    let store = &state.store;
+    let mtm = page.mtm();
+    let session = store.session();
+    let keychain_error = store.session.borrow().is_err();
+    if *state.fetched_for.borrow() != session {
+        state.fetched_for.replace(session.clone());
+        state.account.replace(None);
+        if let Some(session) = session.clone() {
+            let domain = store.domain.clone();
+            let weak = Weak::from(page);
+            store.run(
+                move || store::profile(&domain, &session).map_err(|_| ()),
+                move |result| {
+                    let Some(page) = weak.load() else {
+                        return;
+                    };
+                    // 老会话的钥匙串里没有邮箱：接口给了就补存，下次一打开就有，不用等接口。
+                    let state = page.ivars();
+                    if let (Ok(account), Some(session)) = (&result, state.store.session())
+                        && let Some(email) = &account.email
+                        && read_sign_in_email(&state.store.domain).as_ref() != Some(email)
+                    {
+                        let _ = write_session(&state.store.domain, &session, email);
+                    }
+                    state.account.replace(Some(result));
+                    render(&page);
+                },
+            );
+        }
+    }
+    let profile = Library::open(&store.library)
+        .and_then(|library| library.profile())
+        .unwrap_or_default();
+    let fetched = state.account.borrow();
+    let account = fetched.as_ref().and_then(|result| result.as_ref().ok());
+    let email = account
+        .and_then(|account| account.email.clone())
+        .or_else(|| {
+            session
+                .as_ref()
+                .and_then(|_| read_sign_in_email(&store.domain))
+        });
+    let name = profile
+        .name
+        .clone()
+        .or_else(|| account.and_then(|account| account.name.clone()))
+        .or_else(|| {
+            let local = email.as_deref()?.split('@').next()?;
+            (!local.is_empty()).then(|| local.to_owned())
+        })
+        .unwrap_or_else(|| tr("Reader"));
+
+    remove_content(&content);
+    content.addArrangedSubview(&profile_header(
+        page,
+        &name,
+        profile.avatar.as_deref(),
+        email.as_deref(),
+        session.is_some(),
+    ));
+
+    let status = if keychain_error {
+        tr("Account unavailable")
+    } else if session.is_some() {
+        tr("Signed in")
+    } else {
+        tr("Not Signed In")
+    };
+    let mut rows = vec![value_row("Z-Library", &status, mtm)];
+    if session.is_some() {
+        let email = email.clone().unwrap_or_else(|| "—".to_owned());
+        rows.push(value_row(&tr("Email"), &email, mtm));
+    } else if keychain_error {
+        let store = store.clone();
+        rows.push(action_row(&tr("Try Again"), Tone::Plain, mtm, move || {
+            store.update_session(read_session(&store.domain));
+        }));
+    } else {
+        let store = store.clone();
+        let owner = Weak::from(page);
+        rows.push(action_row(
+            &tr("Sign In to Z-Library"),
+            Tone::Plain,
+            mtm,
+            move || {
+                if let Some(owner) = owner.load() {
+                    store.present_sign_in(&owner, None);
+                }
+            },
+        ));
+    }
+    content.addArrangedSubview(&section(&tr("Store Account"), &rows, mtm));
+
+    if session.is_some() {
+        let quota = match fetched.as_ref() {
+            None => value_row(&tr("Checking download quota…"), "", mtm),
+            Some(Err(())) => value_row(&tr("Couldn’t check the download quota."), "", mtm),
+            Some(Ok(account)) => quota_row(&account.quota, mtm),
+        };
+        content.addArrangedSubview(&section(&tr("Today’s Downloads"), &[quota], mtm));
+
+        let store = store.clone();
+        let owner = Weak::from(page);
+        let sign_out = action_row(&tr("Sign Out"), Tone::Danger, mtm, move || {
+            let query = item_query(&store.domain);
+            let status = unsafe { SecItemDelete(query.as_opaque()) };
+            if status == errSecSuccess || status == errSecItemNotFound {
+                store.update_session(Ok(None));
+            } else if let Some(owner) = owner.load() {
+                alert(
+                    &owner,
+                    &tr("Couldn’t Sign Out"),
+                    &tr("The session couldn’t be removed from Keychain."),
+                );
+            }
+        });
+        content.addArrangedSubview(&section("", &[sign_out], mtm));
+    }
+    content.addArrangedSubview(&footer(mtm));
+}
+
+/// 头像、名字、邮箱，居中。点头像换照片，点名字改名。
+fn profile_header(
+    page: &AccountController,
+    name: &str,
+    avatar: Option<&Path>,
+    email: Option<&str>,
+    signed_in: bool,
+) -> Retained<UIStackView> {
+    const SIZE: f64 = 96.0;
+    const BADGE: f64 = 32.0;
+    let mtm = page.mtm();
+    let header = vertical(0.0, mtm);
+    header.setAlignment(UIStackViewAlignment::Center);
+
+    let holder = UIView::new(mtm);
+    let image = UIImageView::new(mtm);
+    image.setContentMode(UIViewContentMode::ScaleAspectFill);
+    image.setClipsToBounds(true);
+    image.layer().setCornerRadius(SIZE * 0.24);
+    image
+        .layer()
+        .setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+    let photo = avatar.and_then(|path| {
+        UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))
+    });
+    if let Some(photo) = &photo {
+        image.setImage(Some(photo));
+    } else {
+        image.setBackgroundColor(Some(&placeholder_color(name)));
+        let initial = name.chars().next().map(String::from).unwrap_or_default();
+        let letter = label(
+            &initial.to_uppercase(),
+            40.0,
+            unsafe { UIFontWeightSemibold },
+            &UIColor::whiteColor(),
+            mtm,
+        );
+        letter.setTextAlignment(objc2_ui_kit::NSTextAlignment::Center);
+        letter.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIZE, SIZE)));
+        image.addSubview(&letter);
+    }
+    image.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIZE, SIZE)));
+    holder.addSubview(&image);
+
+    let badge = UIView::new(mtm);
+    badge.setFrame(CGRect::new(
+        CGPoint::new(SIZE - BADGE + 6.0, SIZE - BADGE + 6.0),
+        CGSize::new(BADGE, BADGE),
+    ));
+    badge.setBackgroundColor(Some(&appearance_color(
+        UIColor::whiteColor(),
+        rgb(0x2C2C2E),
+    )));
+    badge.layer().setCornerRadius(BADGE / 2.0);
+    badge.layer().setShadowOpacity(0.12);
+    badge.layer().setShadowRadius(3.0);
+    badge.layer().setShadowOffset(CGSize::new(0.0, 1.0));
+    badge.setUserInteractionEnabled(false);
+    let pen =
+        UIImageView::initWithImage(UIImageView::alloc(mtm), symbol("pencil", 13.0).as_deref());
+    unsafe { pen.setTintColor(Some(&ink())) };
+    pen.setContentMode(UIViewContentMode::Center);
+    pen.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(BADGE, BADGE)));
+    badge.addSubview(&pen);
+
+    let pick = UIButton::new(mtm);
+    pick.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(SIZE, SIZE)));
+    pick.setAccessibilityLabel(Some(&NSString::from_str(&tr("Change Photo"))), mtm);
+    let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
+    let owner = Weak::from(page);
+    items.push(
+        menu_item(&tr("Choose Photo"), "photo.on.rectangle", mtm, move || {
+            if let Some(owner) = owner.load() {
+                choose_photo(&owner);
+            }
+        })
+        .into_super(),
     );
-    unsafe { avatar.setTintColor(Some(&UIColor::labelColor())) };
-    avatar.setContentMode(UIViewContentMode::ScaleAspectFit);
+    if photo.is_some() {
+        let owner = Weak::from(page);
+        let remove = menu_item(&tr("Remove Photo"), "trash", mtm, move || {
+            let Some(owner) = owner.load() else {
+                return;
+            };
+            let _ = Library::open(&owner.ivars().store.library)
+                .and_then(|library| library.set_profile_avatar(None));
+            render(&owner);
+        });
+        remove.setAttributes(UIMenuElementAttributes::Destructive);
+        items.push(remove.into_super());
+    }
+    pick.setMenu(Some(&UIMenu::menuWithChildren(
+        &NSArray::from_retained_slice(&items),
+        mtm,
+    )));
+    pick.setShowsMenuAsPrimaryAction(true);
+    holder.addSubview(&pick);
+    holder.addSubview(&badge);
     activate(
         &[
-            avatar.widthAnchor().constraintEqualToConstant(56.0),
-            avatar.heightAnchor().constraintEqualToConstant(56.0),
+            holder.widthAnchor().constraintEqualToConstant(SIZE),
+            holder.heightAnchor().constraintEqualToConstant(SIZE),
         ],
         mtm,
     );
-    name.addArrangedSubview(&avatar);
-    let labels = vertical(3.0, mtm);
-    labels.addArrangedSubview(&text("Z-Library", 18.0, mtm));
-    let session = store.session();
-    let keychain_error = store.session.borrow().is_err();
-    labels.addArrangedSubview(&secondary(
-        &tr(if keychain_error {
-            "Account unavailable"
-        } else if session.is_some() {
-            "Signed in"
-        } else {
-            "Signed out"
-        }),
-        15.0,
-        mtm,
-    ));
-    name.addArrangedSubview(&labels);
-    identity.addArrangedSubview(&name);
-    content.addArrangedSubview(&identity);
-    let owner = Weak::from(controller);
-    let account_store = store.clone();
-    let account_actions = vertical(0.0, mtm);
-    account_actions.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
-    account_actions.layer().setCornerRadius(24.0);
-    if let Some(session) = session {
-        let quota = secondary(&tr("Checking download quota…"), 15.0, mtm);
-        identity.addArrangedSubview(&quota);
-        let target = Weak::from(&*quota);
-        let domain = store.domain.clone();
-        store.run(
-            move || store::profile(&domain, &session),
-            move |result| {
-                if let Some(label) = target.load() {
-                    let text = match result {
-                        Ok(quota) => match (quota.daily_remaining(), quota.daily_limit) {
-                            (Some(remaining), Some(limit)) => tr_numbers(
-                                if limit == 1 {
-                                    "{0} of {1} download left today"
-                                } else {
-                                    "{0} of {1} downloads left today"
-                                },
-                                &[remaining as usize, limit as usize],
-                            ),
-                            _ => tr("Daily download quota unavailable."),
-                        },
-                        Err(_) => tr("Couldn’t check the download quota."),
-                    };
-                    label.setText(Some(&NSString::from_str(&text)));
-                }
-            },
-        );
-        account_actions.addArrangedSubview(&button(
-            &tr("Sign Out"),
-            false,
-            move || {
-                let query = item_query(&account_store.domain);
-                let status = unsafe { SecItemDelete(query.as_opaque()) };
-                if status == errSecSuccess || status == errSecItemNotFound {
-                    account_store.update_session(Ok(None));
-                } else if let Some(owner) = owner.load() {
-                    alert(
-                        &owner,
-                        &tr("Couldn’t Sign Out"),
-                        &tr("The session couldn’t be removed from Keychain."),
-                    );
-                }
-            },
-            mtm,
-        ));
-    } else if keychain_error {
-        account_actions.addArrangedSubview(&button(
-            &tr("Try Again"),
-            false,
-            move || {
-                account_store.update_session(read_session(&account_store.domain));
-            },
-            mtm,
-        ));
-    } else {
-        account_actions.addArrangedSubview(&button(
-            &tr("Sign In"),
-            false,
+    header.addArrangedSubview(&holder);
+    header.setCustomSpacing_afterView(16.0, &holder);
+
+    let rename = UIButton::buttonWithType(UIButtonType::System, mtm);
+    rename.setAttributedTitle_forState(
+        Some(&styled(
+            name,
+            &UIFont::systemFontOfSize_weight(24.0, unsafe { UIFontWeightBold }),
+            &UIColor::labelColor(),
+        )),
+        UIControlState::Normal,
+    );
+    unsafe { rename.setTintColor(Some(&UIColor::labelColor())) };
+    rename.setAccessibilityHint(Some(&NSString::from_str(&tr("Rename"))), mtm);
+    let owner = Weak::from(page);
+    let current = name.to_owned();
+    rename.addAction_forControlEvents(
+        &action(
             move || {
                 if let Some(owner) = owner.load() {
-                    account_store.present_sign_in(&owner, None);
+                    rename_prompt(&owner, &current);
                 }
             },
             mtm,
-        ));
-    }
-    let preferences = vertical(7.0, mtm);
-    preferences.addArrangedSubview(&padded(
-        &secondary(&tr("READING PREFERENCES"), 13.0, mtm),
-        insets(0.0, 12.0, 0.0, 12.0),
-    ));
-    let rows = vertical(0.0, mtm);
-    rows.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
-    rows.layer().setCornerRadius(24.0);
-    reading_preferences(store, controller, &rows);
-    preferences.addArrangedSubview(&rows);
-    content.addArrangedSubview(&preferences);
-    content.addArrangedSubview(&account_actions);
-}
-
-fn page_turn_name(turn: PageTurn) -> &'static str {
-    match turn {
-        PageTurn::Slide => "Slide",
-        PageTurn::Curl => "Curl",
-        PageTurn::FastFade => "Fast Fade",
-        PageTurn::Scroll => "Scroll",
-    }
-}
-
-fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content: &UIStackView) {
-    let mtm = controller.mtm();
-    let Ok(settings) = Library::open(&store.library)
-        .and_then(|library| library.reader_settings(Reader::default_settings()))
-    else {
-        content.addArrangedSubview(&secondary(
-            &tr("Couldn’t read the local preferences."),
-            15.0,
-            mtm,
-        ));
-        return;
+        ),
+        UIControlEvents::TouchUpInside,
+    );
+    header.addArrangedSubview(&rename);
+    let subtitle = match (email, signed_in) {
+        (Some(email), _) => email.to_owned(),
+        (None, true) => String::new(),
+        (None, false) => tr("Not signed in to the store"),
     };
+    let subtitle = label(
+        &subtitle,
+        15.0,
+        unsafe { UIFontWeightRegular },
+        &caption(),
+        mtm,
+    );
+    header.addArrangedSubview(&subtitle);
+    header
+}
 
-    enum Preference {
-        Theme(String),
-        FontSize(f32),
-        PageTurn(PageTurn),
-    }
-    impl Preference {
-        fn apply(&self, settings: &mut ReaderSettings) {
-            match self {
-                Self::Theme(theme) => settings.theme.clone_from(theme),
-                Self::FontSize(size) => settings.font_size = *size,
-                Self::PageTurn(turn) => settings.page_turn = *turn,
-            }
-        }
-    }
-
-    let turns = [
-        PageTurn::Slide,
-        PageTurn::Curl,
-        PageTurn::FastFade,
-        PageTurn::Scroll,
-    ];
-    let size_label =
-        |size: f32| localized_fields("{0} pt", &[&localized_decimal(size.into(), 0, 3)]);
-    let groups = [
-        (
-            "Theme",
-            tr(&settings.theme),
-            THEMES
-                .iter()
-                .map(|theme| (tr(theme.name), Preference::Theme(theme.name.to_owned())))
-                .collect::<Vec<_>>(),
-        ),
-        (
-            "Text Size",
-            size_label(settings.font_size),
-            FONT_SIZES
-                .iter()
-                .map(|&size| (size_label(size), Preference::FontSize(size)))
-                .collect(),
-        ),
-        (
-            "Page Turn",
-            tr(page_turn_name(settings.page_turn)),
-            turns
-                .into_iter()
-                .map(|turn| (tr(page_turn_name(turn)), Preference::PageTurn(turn)))
-                .collect(),
-        ),
-    ];
-    for (index, (title, current, choices)) in groups.into_iter().enumerate() {
-        if index != 0 {
-            let separator = UIView::new(mtm);
-            separator.setBackgroundColor(Some(&UIColor::separatorColor()));
-            separator
-                .heightAnchor()
-                .constraintEqualToConstant(0.5)
-                .setActive(true);
-            content.addArrangedSubview(&padded(&separator, insets(0.0, 16.0, 0.0, 16.0)));
-        }
-        let row = horizontal(10.0, mtm);
-        row.setDirectionalLayoutMargins(insets(5.0, 16.0, 5.0, 12.0));
-        row.setLayoutMarginsRelativeArrangement(true);
-        let title = tr(title);
-        let name = text(&title, 17.0, mtm);
-        name.setIsAccessibilityElement(false, mtm);
-        row.addArrangedSubview(&name);
-        let select = UIButton::new(mtm);
-        let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
-        config.setTitle(Some(&NSString::from_str(&current)));
-        config.setImage(symbol("chevron.up.chevron.down", 10.0).as_deref());
-        config.setImagePlacement(objc2_ui_kit::NSDirectionalRectEdge::Trailing);
-        config.setImagePadding(8.0);
-        config.setContentInsets(insets(0.0, 0.0, 0.0, 0.0));
-        config.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
-        select.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Trailing);
-        select
-            .heightAnchor()
-            .constraintEqualToConstant(42.0)
-            .setActive(true);
-        select.setConfiguration(Some(&config));
-        select.setAccessibilityLabel(Some(&NSString::from_str(&title)), mtm);
-        select.setAccessibilityValue(Some(&NSString::from_str(&current)), mtm);
-        select
-            .widthAnchor()
-            .constraintGreaterThanOrEqualToConstant(115.0)
-            .setActive(true);
-        let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
-        for (name, preference) in choices {
-            let store = store.clone();
-            let owner = Weak::from(controller);
-            let handler = block2::RcBlock::new(move |_: NonNull<UIAction>| {
-                let save = Library::open(&store.library).and_then(|library| {
-                    let mut settings = library.reader_settings(Reader::default_settings())?;
-                    preference.apply(&mut settings);
-                    library.save_reader_settings(&settings)
-                });
-                if save.is_ok() {
-                    store.account_changed();
-                } else if let Some(owner) = owner.load() {
-                    alert(
-                        &owner,
-                        &tr("Couldn’t Save"),
-                        &tr("Your reading preferences couldn’t be saved."),
-                    );
-                }
-            });
-            let item = unsafe {
-                UIAction::actionWithTitle_image_identifier_handler(
-                    &NSString::from_str(&name),
-                    None,
-                    None,
-                    block2::RcBlock::as_ptr(&handler),
-                    mtm,
-                )
-            };
-            if name == current {
-                item.setState(UIMenuElementState::On);
-            }
-            items.push(item.into_super());
-        }
-        select.setMenu(Some(&UIMenu::menuWithChildren(
-            &NSArray::from_retained_slice(&items),
+fn menu_item(
+    title: &str,
+    icon: &str,
+    mtm: MainThreadMarker,
+    handler: impl Fn() + 'static,
+) -> Retained<UIAction> {
+    let handler = RcBlock::new(move |_: NonNull<UIAction>| handler());
+    unsafe {
+        UIAction::actionWithTitle_image_identifier_handler(
+            &NSString::from_str(title),
+            symbol(icon, 0.0).as_deref(),
+            None,
+            RcBlock::as_ptr(&handler),
             mtm,
-        )));
-        select.setShowsMenuAsPrimaryAction(true);
-        row.addArrangedSubview(&select);
-        content.addArrangedSubview(&row);
+        )
     }
+}
+
+/// 系统的相册选择器自带方形裁切（allowsEditing），不用相册权限。
+fn choose_photo(page: &AccountController) {
+    let mtm = page.mtm();
+    let picker = UIImagePickerController::new(mtm);
+    // PHPicker 没有裁切，这里要的正是旧选择器自带的方形裁切。
+    #[allow(deprecated)]
+    picker.setSourceType(UIImagePickerControllerSourceType::PhotoLibrary);
+    picker.setAllowsEditing(true);
+    // SAFETY: AccountController 实现了两个委托协议；委托是弱引用，账户页开着时一直在。
+    unsafe {
+        picker.setDelegate(Some(
+            ProtocolObject::<dyn UIImagePickerControllerDelegate>::from_ref(page).as_ref(),
+        ))
+    };
+    modal(page, &picker, None);
+}
+
+/// 不超过 512 像素见方的 PNG，居中裁成正方形。头像最大画到 96pt，512 够清楚。
+fn avatar_png(image: &UIImage) -> Vec<u8> {
+    // SAFETY: 只读图片的尺寸和倍率。
+    let (size, scale) = unsafe { (image.size(), image.scale()) };
+    let side = (size.width.min(size.height) * scale).clamp(1.0, 512.0);
+    let format = UIGraphicsImageRendererFormat::preferredFormat();
+    format.setScale(1.0);
+    let renderer = UIGraphicsImageRenderer::initWithSize_format(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(side, side),
+        &format,
+    );
+    let fill = side / size.width.min(size.height);
+    let drawn = CGSize::new(size.width * fill, size.height * fill);
+    let origin = CGPoint::new((side - drawn.width) / 2.0, (side - drawn.height) / 2.0);
+    let image = image.retain();
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        image.drawInRect(CGRect::new(origin, drawn));
+    });
+    // SAFETY: 绘制块只在这次调用里同步执行。
+    let png = unsafe { renderer.PNGDataWithActions(RcBlock::as_ptr(&draw)) };
+    png.to_vec()
+}
+
+fn rename_prompt(page: &AccountController, current: &str) {
+    let mtm = page.mtm();
+    let dialog = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+        Some(&NSString::from_str(&tr("Name"))),
+        Some(&NSString::from_str(&tr("Shown on your account."))),
+        UIAlertControllerStyle::Alert,
+        mtm,
+    );
+    let current = current.to_owned();
+    let configure = RcBlock::new(move |field: NonNull<UITextField>| {
+        let field = unsafe { field.as_ref() };
+        field.setText(Some(&NSString::from_str(&current)));
+        field.setClearButtonMode(UITextFieldViewMode::WhileEditing);
+        unsafe {
+            set_text_input_trait(
+                field,
+                sel!(setAutocapitalizationType:),
+                UITextAutocapitalizationType::Words.0,
+            );
+            set_text_input_trait(field, sel!(setReturnKeyType:), UIReturnKeyType::Done.0);
+        }
+    });
+    dialog.addTextFieldWithConfigurationHandler(Some(&configure));
+    dialog.addAction(&UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str(&tr("Cancel"))),
+        UIAlertActionStyle::Cancel,
+        None,
+        mtm,
+    ));
+    let owner = Weak::from(page);
+    let fields = Weak::from(&*dialog);
+    let save = RcBlock::new(move |_: NonNull<UIAlertAction>| {
+        let (Some(owner), Some(dialog)) = (owner.load(), fields.load()) else {
+            return;
+        };
+        let Some(field) = dialog.textFields().and_then(|fields| fields.firstObject()) else {
+            return;
+        };
+        let name = field_text(&field);
+        let _ = Library::open(&owner.ivars().store.library)
+            .and_then(|library| library.set_profile_name(Some(&name)));
+        render(&owner);
+    });
+    let save = UIAlertAction::actionWithTitle_style_handler(
+        Some(&NSString::from_str(&tr("Save"))),
+        UIAlertActionStyle::Default,
+        Some(&save),
+        mtm,
+    );
+    dialog.addAction(&save);
+    dialog.setPreferredAction(Some(&save));
+    modal(page, &dialog, None);
+}
+
+/// 分组：18pt 粗体标题，下面一张不描边的圆角卡片，行间 1 像素的线（照 quiet.md 的设置页）。
+fn section(title: &str, rows: &[Retained<UIView>], mtm: MainThreadMarker) -> Retained<UIStackView> {
+    let group = vertical(10.0, mtm);
+    if !title.is_empty() {
+        let title = label(title, 18.0, unsafe { UIFontWeightBold }, &ink(), mtm);
+        group.addArrangedSubview(&padded(&title, insets(0.0, 36.0, 0.0, 36.0)));
+    }
+    let card = vertical(0.0, mtm);
+    card.setBackgroundColor(Some(&appearance_color(
+        UIColor::colorWithWhite_alpha(0.0, 0.03),
+        rgb(0x1C1C1E),
+    )));
+    card.layer().setCornerRadius(20.0);
+    card.layer()
+        .setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+    card.setClipsToBounds(true);
+    for (index, row) in rows.iter().enumerate() {
+        if index != 0 {
+            let line = UIView::new(mtm);
+            line.setBackgroundColor(Some(&appearance_color(
+                UIColor::colorWithWhite_alpha(0.0, 0.045),
+                UIColor::colorWithWhite_alpha(1.0, 0.08),
+            )));
+            line.heightAnchor()
+                .constraintEqualToConstant(1.0 / 3.0)
+                .setActive(true);
+            card.addArrangedSubview(&padded(&line, insets(0.0, 18.0, 0.0, 0.0)));
+        }
+        card.addArrangedSubview(row);
+    }
+    group.addArrangedSubview(&padded(&card, insets(0.0, 18.0, 0.0, 18.0)));
+    group
+}
+
+fn value_row(title: &str, value: &str, mtm: MainThreadMarker) -> Retained<UIView> {
+    let row = horizontal(16.0, mtm);
+    row.setDirectionalLayoutMargins(insets(12.0, 18.0, 12.0, 18.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    row.heightAnchor()
+        .constraintGreaterThanOrEqualToConstant(56.0)
+        .setActive(true);
+    let title = label(title, 17.0, unsafe { UIFontWeightRegular }, &ink(), mtm);
+    title
+        .setContentCompressionResistancePriority_forAxis(751.0, UILayoutConstraintAxis::Horizontal);
+    row.addArrangedSubview(&title);
+    let value = label(value, 17.0, unsafe { UIFontWeightRegular }, &caption(), mtm);
+    value.setTextAlignment(objc2_ui_kit::NSTextAlignment::Right);
+    value.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingMiddle);
+    value.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
+    row.addArrangedSubview(&value);
+    row.into_super()
+}
+
+/// 剩几次是主角，限额和已用放旁边，下面一条进度：一眼看出今天还能下几本。
+fn quota_row(quota: &store::DownloadQuota, mtm: MainThreadMarker) -> Retained<UIView> {
+    let (Some(remaining), Some(limit)) = (quota.daily_remaining(), quota.daily_limit) else {
+        return value_row(&tr("Daily download quota unavailable."), "", mtm);
+    };
+    let row = vertical(12.0, mtm);
+    row.setDirectionalLayoutMargins(insets(16.0, 18.0, 18.0, 18.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    let line = horizontal(16.0, mtm);
+    line.setAlignment(UIStackViewAlignment::LastBaseline);
+    let count = UILabel::new(mtm);
+    let number = styled(
+        &remaining.to_string(),
+        &UIFont::monospacedDigitSystemFontOfSize_weight(34.0, unsafe { UIFontWeightBold }),
+        &UIColor::labelColor(),
+    );
+    number.appendAttributedString(&styled(
+        &format!(" {}", tr("left")),
+        &UIFont::systemFontOfSize_weight(17.0, unsafe { UIFontWeightRegular }),
+        &ink(),
+    ));
+    count.setAttributedText(Some(&number));
+    line.addArrangedSubview(&count);
+    let used = quota.daily_used.unwrap_or(0) as usize;
+    let detail = label(
+        &tr_numbers("{0} of {1} used", &[used, limit as usize]),
+        15.0,
+        unsafe { UIFontWeightRegular },
+        &caption(),
+        mtm,
+    );
+    detail.setTextAlignment(objc2_ui_kit::NSTextAlignment::Right);
+    detail.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
+    line.addArrangedSubview(&detail);
+    row.addArrangedSubview(&line);
+
+    let track = UIView::new(mtm);
+    track.setBackgroundColor(Some(&appearance_color(
+        UIColor::colorWithWhite_alpha(0.0, 0.07),
+        UIColor::colorWithWhite_alpha(1.0, 0.12),
+    )));
+    track.layer().setCornerRadius(3.0);
+    track.setClipsToBounds(true);
+    let fill = UIView::new(mtm);
+    fill.setBackgroundColor(Some(&UIColor::labelColor()));
+    fill.layer().setCornerRadius(3.0);
+    fill.setTranslatesAutoresizingMaskIntoConstraints(false);
+    track.addSubview(&fill);
+    let share = if limit == 0 {
+        0.0
+    } else {
+        f64::from(remaining) / f64::from(limit)
+    };
+    activate(
+        &[
+            track.heightAnchor().constraintEqualToConstant(6.0),
+            fill.leadingAnchor()
+                .constraintEqualToAnchor(&track.leadingAnchor()),
+            fill.topAnchor().constraintEqualToAnchor(&track.topAnchor()),
+            fill.bottomAnchor()
+                .constraintEqualToAnchor(&track.bottomAnchor()),
+            fill.widthAnchor()
+                .constraintEqualToAnchor_multiplier(&track.widthAnchor(), share),
+        ],
+        mtm,
+    );
+    row.addArrangedSubview(&track);
+    row.setAccessibilityElementsHidden(true, mtm);
+    let summary = UIView::new(mtm);
+    summary.setIsAccessibilityElement(true, mtm);
+    summary.setAccessibilityLabel(
+        Some(&NSString::from_str(&tr_numbers(
+            if limit == 1 {
+                "{0} of {1} download left today"
+            } else {
+                "{0} of {1} downloads left today"
+            },
+            &[remaining as usize, limit as usize],
+        ))),
+        mtm,
+    );
+    let wrapper = vertical(0.0, mtm);
+    wrapper.addArrangedSubview(&row);
+    wrapper.addSubview(&summary);
+    summary.setTranslatesAutoresizingMaskIntoConstraints(false);
+    activate(
+        &[
+            summary
+                .topAnchor()
+                .constraintEqualToAnchor(&wrapper.topAnchor()),
+            summary
+                .bottomAnchor()
+                .constraintEqualToAnchor(&wrapper.bottomAnchor()),
+            summary
+                .leadingAnchor()
+                .constraintEqualToAnchor(&wrapper.leadingAnchor()),
+            summary
+                .trailingAnchor()
+                .constraintEqualToAnchor(&wrapper.trailingAnchor()),
+        ],
+        mtm,
+    );
+    wrapper.into_super()
+}
+
+enum Tone {
+    Plain,
+    Danger,
+}
+
+fn action_row(
+    title: &str,
+    tone: Tone,
+    mtm: MainThreadMarker,
+    handler: impl Fn() + 'static,
+) -> Retained<UIView> {
+    let color = match tone {
+        Tone::Plain => UIColor::labelColor(),
+        Tone::Danger => UIColor::systemRedColor(),
+    };
+    let button = UIButton::buttonWithType(UIButtonType::System, mtm);
+    button.setAttributedTitle_forState(
+        Some(&styled(
+            title,
+            &UIFont::systemFontOfSize_weight(17.0, unsafe { UIFontWeightSemibold }),
+            &color,
+        )),
+        UIControlState::Normal,
+    );
+    unsafe { button.setTintColor(Some(&color)) };
+    button
+        .heightAnchor()
+        .constraintEqualToConstant(54.0)
+        .setActive(true);
+    button.addAction_forControlEvents(&action(handler, mtm), UIControlEvents::TouchUpInside);
+    button.into_super().into_super()
+}
+
+fn footer(mtm: MainThreadMarker) -> Retained<UIView> {
+    let footer = vertical(6.0, mtm);
+    footer.setAlignment(UIStackViewAlignment::Center);
+    footer.setDirectionalLayoutMargins(insets(36.0, 0.0, 48.0, 0.0));
+    footer.setLayoutMarginsRelativeArrangement(true);
+    let mark = UILabel::new(mtm);
+    let wordmark = styled(
+        "LECTIO",
+        &UIFont::systemFontOfSize_weight(22.0, unsafe { UIFontWeightBlack }),
+        &appearance_color(rgb(0xD6D6D6), rgb(0x3A3A3C)),
+    );
+    // SAFETY: 字距属性的值是 NSNumber。
+    unsafe {
+        wordmark.addAttribute_value_range(
+            NSKernAttributeName,
+            &NSNumber::new_f64(3.0),
+            NSRange::new(0, wordmark.length()),
+        );
+    }
+    mark.setAttributedText(Some(&wordmark));
+    footer.addArrangedSubview(&mark);
+    let version = objc2_foundation::NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))
+        .and_then(|value| value.downcast::<NSString>().ok());
+    if let Some(version) = version {
+        footer.addArrangedSubview(&label(
+            &localized_fields("Version {0}", &[&version.to_string()]),
+            14.0,
+            unsafe { UIFontWeightRegular },
+            &appearance_color(rgb(0xB6B6B5), rgb(0x636366)),
+            mtm,
+        ));
+    }
+    footer.into_super()
+}
+
+fn rgb(hex: u32) -> Retained<UIColor> {
+    let channel = |shift: u32| f64::from((hex >> shift) & 0xFF) / 255.0;
+    UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+}
+
+fn ink() -> Retained<UIColor> {
+    appearance_color(rgb(0x4A4C4D), UIColor::colorWithWhite_alpha(1.0, 0.82))
+}
+
+fn caption() -> Retained<UIColor> {
+    appearance_color(rgb(0x737477), UIColor::colorWithWhite_alpha(1.0, 0.55))
+}
+
+/// 没有照片时按名字取一个柔和的颜色，同一个名字总是同一个颜色。
+fn placeholder_color(name: &str) -> Retained<UIColor> {
+    let hash = Sha256::digest(name.as_bytes());
+    let hue = f64::from(u16::from_le_bytes([hash[0], hash[1]])) / f64::from(u16::MAX);
+    UIColor::colorWithHue_saturation_brightness_alpha(hue, 0.32, 0.78, 1.0)
 }

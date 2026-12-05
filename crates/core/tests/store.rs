@@ -84,3 +84,21 @@ fn search_live_and_open_book_details() -> Result<()> {
     assert_eq!(detail.summary.title, book.title);
     Ok(())
 }
+
+#[test]
+fn parse_account_profile() -> Result<()> {
+    let account =
+        store::Account::from_json(include_bytes!("../../../fixtures/store/profile.json"))?;
+    assert_eq!(account.email.as_deref(), Some("reader@example.org"));
+    assert_eq!(account.name.as_deref(), Some("Mina & Hale"));
+    assert_eq!(account.quota.daily_remaining(), Some(7));
+    assert_eq!(account.quota.daily_limit, Some(10));
+
+    let older = store::Account::from_json(
+        br#"{"success":1,"user":{"email":" ","dailyDownloadsCount":1,"dailyDownloadLimit":"5"}}"#,
+    )?;
+    assert_eq!(older.email, None);
+    assert_eq!(older.name, None);
+    assert_eq!(older.quota.daily_remaining(), Some(4));
+    Ok(())
+}

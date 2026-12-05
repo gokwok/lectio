@@ -24,6 +24,7 @@ objc2-ui-kit = { workspace = true, features = [
     "UIBarButtonItem",
     "UIBarItem",
     "UIEditMenuInteraction",
+    "UIImagePickerController",
     "UIInteraction",
     "UIBarCommon",
     "UIAlertController",

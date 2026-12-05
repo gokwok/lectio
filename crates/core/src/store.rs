@@ -334,34 +334,62 @@ pub fn download(domain: &str, session: &Session, id: u64, hash: &str) -> Result<
     bail!("too many Z-Library download redirects")
 }
 
-pub fn profile(domain: &str, session: &Session) -> Result<DownloadQuota> {
-    #[derive(Deserialize)]
-    struct Profile {
-        user: UserQuota,
-    }
+pub fn profile(domain: &str, session: &Session) -> Result<Account> {
+    let account: Profile = eapi(domain, Some(session), "/eapi/user/profile", None)?;
+    Ok(account.into())
+}
 
-    #[derive(Deserialize)]
-    struct UserQuota {
-        downloads_today: Option<Number<u32>>,
-        downloads_limit: Option<Number<u32>>,
-        #[serde(rename = "dailyDownloadsCount")]
-        daily_downloads_count: Option<Number<u32>>,
-        #[serde(rename = "dailyDownloadLimit")]
-        daily_download_limit: Option<Number<u32>>,
-    }
+/// 书店账号的资料。邮箱和名字没在接口上实测过，公开客户端里有，所以都可能没有。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Account {
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub quota: DownloadQuota,
+}
 
-    let profile: Profile = eapi(domain, Some(session), "/eapi/user/profile", None)?;
-    let quota = profile.user;
-    Ok(DownloadQuota {
-        daily_used: quota
-            .downloads_today
-            .and_then(Number::value)
-            .or_else(|| quota.daily_downloads_count.and_then(Number::value)),
-        daily_limit: quota
-            .downloads_limit
-            .and_then(Number::value)
-            .or_else(|| quota.daily_download_limit.and_then(Number::value)),
-    })
+impl Account {
+    pub fn from_json(body: &[u8]) -> Result<Self> {
+        decode_response::<Profile>(body, StatusCode::OK).map(Into::into)
+    }
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    user: ProfileUser,
+}
+
+#[derive(Deserialize)]
+struct ProfileUser {
+    #[serde(default, deserialize_with = "optional_text")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "optional_display_text")]
+    name: Option<String>,
+    downloads_today: Option<Number<u32>>,
+    downloads_limit: Option<Number<u32>>,
+    #[serde(rename = "dailyDownloadsCount")]
+    daily_downloads_count: Option<Number<u32>>,
+    #[serde(rename = "dailyDownloadLimit")]
+    daily_download_limit: Option<Number<u32>>,
+}
+
+impl From<Profile> for Account {
+    fn from(profile: Profile) -> Self {
+        let user = profile.user;
+        Account {
+            email: user.email,
+            name: user.name,
+            quota: DownloadQuota {
+                daily_used: user
+                    .downloads_today
+                    .and_then(Number::value)
+                    .or_else(|| user.daily_downloads_count.and_then(Number::value)),
+                daily_limit: user
+                    .downloads_limit
+                    .and_then(Number::value)
+                    .or_else(|| user.daily_download_limit.and_then(Number::value)),
+            },
+        }
+    }
 }
 
 fn eapi_books(domain: &str, session: Option<&Session>, path: &str) -> Result<Vec<BookSummary>> {

@@ -1,0 +1,11 @@
+{
+  "success": 1,
+  "user": {
+    "id": 4128,
+    "email": "reader@example.org",
+    "name": "Mina &amp; Hale",
+    "downloads_today": "3",
+    "downloads_limit": 10,
+    "confirmed": 1
+  }
+}

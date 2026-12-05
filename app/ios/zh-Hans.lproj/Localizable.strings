@@ -278,7 +278,6 @@
 "Couldn’t save the session in Keychain. Please try again." = "无法将登录会话保存到钥匙串。请重试。"; /* lectio-only */
 "Account unavailable" = "账户不可用"; /* lectio-only */
 "Signed in" = "已登录"; /* lectio-only */
-"Signed out" = "已退出登录"; /* lectio-only */
 "Checking download quota…" = "正在查询下载额度…"; /* lectio-only */
 "{0} of {1} download left today" = "今日还可下载{0}次，每日限额{1}次"; /* lectio-only */
 "{0} of {1} downloads left today" = "今日还可下载{0}次，每日限额{1}次"; /* lectio-only */
@@ -288,14 +287,25 @@
 "Couldn’t Sign Out" = "无法退出登录"; /* lectio-only */
 "The session couldn’t be removed from Keychain." = "无法从钥匙串移除登录会话。"; /* lectio-only */
 "Try Again" = "重试";
-"READING PREFERENCES" = "阅读偏好设置"; /* lectio-only */
-"Couldn’t read the local preferences." = "无法读取本地偏好设置。"; /* lectio-only */
+"Not Signed In" = "未登录"; /* lectio-only */
+"Sign In to Z-Library" = "登录 Z-Library"; /* lectio-only */
+"Store Account" = "书店账号"; /* lectio-only */
+"Today’s Downloads" = "今日下载"; /* lectio-only */
+"left" = "次可下载"; /* lectio-only */
+"{0} of {1} used" = "已用 {0} 次，每日 {1} 次"; /* lectio-only */
+"Reader" = "读者"; /* lectio-only */
+"Not signed in to the store" = "未登录书店"; /* lectio-only */
+"Change Photo" = "更换头像"; /* lectio-only */
+"Choose Photo" = "从照片中选取"; /* lectio-only */
+"Remove Photo" = "移除头像"; /* lectio-only */
+"Name" = "名字";
+"Shown on your account." = "显示在你的账户上。"; /* lectio-only */
+"The photo couldn’t be saved on this iPhone." = "无法将照片保存到此iPhone。"; /* lectio-only */
+"Version {0}" = "版本 {0}";
 "Theme" = "主题";
 "Text Size" = "文字大小";
-"{0} pt" = "{0}磅"; /* lectio-only */
 "Page Turn" = "翻页";
 "Couldn’t Save" = "无法保存"; /* lectio-only */
-"Your reading preferences couldn’t be saved." = "无法保存阅读偏好设置。"; /* lectio-only */
 
 /* app/src/store/catalog.rs */
 "Current Bestsellers" = "当前畅销书"; /* unverified */
