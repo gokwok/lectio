@@ -309,6 +309,36 @@ impl CollectionKind {
     }
 }
 
+/// Line Guide 把其余各行压暗的档位（"…"菜单里的 Background Dimming）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dimming {
+    High,
+    Medium,
+    Low,
+    None,
+}
+
+impl Dimming {
+    fn stored(self) -> &'static str {
+        match self {
+            Dimming::High => "high",
+            Dimming::Medium => "medium",
+            Dimming::Low => "low",
+            Dimming::None => "none",
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Dimming> {
+        match text {
+            "high" => Some(Dimming::High),
+            "medium" => Some(Dimming::Medium),
+            "low" => Some(Dimming::Low),
+            "none" => Some(Dimming::None),
+            _ => None,
+        }
+    }
+}
+
 /// 阅读设置，所有书共用，和 Apple 图书一样换一本书不换主题。主题存名字、字号存点数：
 /// 主题表或字号档位以后变了，存着的值照样指得到。
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +347,8 @@ pub struct ReaderSettings {
     pub font_size: f32,
     pub page_turn: PageTurn,
     pub appearance: Appearance,
+    pub line_guide: bool,
+    pub dimming: Dimming,
 }
 
 /// Customize Theme 里的分栏。
@@ -541,11 +573,16 @@ impl Library {
             )?;
         }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
-        // 下面两张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
+        // 下面几张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS appearance (
                  id INTEGER PRIMARY KEY CHECK (id = 0),
                  appearance TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS line_guide (
+                 id INTEGER PRIMARY KEY CHECK (id = 0),
+                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                 dimming TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS theme_customizations (
                  theme TEXT PRIMARY KEY,
@@ -1170,7 +1207,7 @@ impl Library {
         Ok(())
     }
 
-    /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式、外观认不出来（比如来自更新的版本）时用 `defaults` 的。
+    /// 存着的阅读设置；从没存过时是 `defaults`。存的翻页方式、外观、压暗档位认不出来（比如来自更新的版本）时用 `defaults` 的。
     pub fn reader_settings(&self, defaults: ReaderSettings) -> Result<ReaderSettings> {
         let appearance = self
             .db
@@ -1182,6 +1219,23 @@ impl Library {
             .optional()?
             .and_then(|stored| Appearance::from_stored(&stored))
             .unwrap_or(defaults.appearance);
+        let (line_guide, dimming) = self
+            .db
+            .query_row(
+                "SELECT enabled, dimming FROM line_guide WHERE id = 0",
+                [],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map_or(
+                (defaults.line_guide, defaults.dimming),
+                |(enabled, dimming)| {
+                    (
+                        enabled,
+                        Dimming::from_stored(&dimming).unwrap_or(defaults.dimming),
+                    )
+                },
+            );
         let stored = self
             .db
             .query_row(
@@ -1199,6 +1253,8 @@ impl Library {
         let Some((theme, font_size, page_turn)) = stored else {
             return Ok(ReaderSettings {
                 appearance,
+                line_guide,
+                dimming,
                 ..defaults
             });
         };
@@ -1207,6 +1263,8 @@ impl Library {
             font_size,
             page_turn: PageTurn::from_stored(&page_turn).unwrap_or(defaults.page_turn),
             appearance,
+            line_guide,
+            dimming,
         })
     }
 
@@ -1227,6 +1285,13 @@ impl Library {
             "INSERT INTO appearance (id, appearance) VALUES (0, ?1)
              ON CONFLICT (id) DO UPDATE SET appearance = excluded.appearance",
             params![settings.appearance.stored()],
+        )?;
+        self.db.execute(
+            "INSERT INTO line_guide (id, enabled, dimming) VALUES (0, ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 dimming = excluded.dimming",
+            params![settings.line_guide, settings.dimming.stored()],
         )?;
         Ok(())
     }

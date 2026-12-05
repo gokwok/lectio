@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use lectio_core::flow::Locator;
 use lectio_core::library::{
-    Appearance, Bookmark, CollectionKind, Library, LibraryView, PageTurn, ReaderSettings,
+    Appearance, Bookmark, CollectionKind, Dimming, Library, LibraryView, PageTurn, ReaderSettings,
     ReadingDay, ShellState, Sort, StoreEdition, Tab, book_id,
 };
 use rusqlite::Connection;
@@ -296,7 +296,7 @@ fn upgrade_a_v2_library_and_keep_reading() {
         char_offset: 7,
     };
 
-    let library = Library::open(&path).unwrap();
+    let mut library = Library::open(&path).unwrap();
     assert!(
         library.books(Sort::Recent, None).unwrap().is_empty(),
         "没导入过文件的老记录不在书库里显示"
@@ -306,14 +306,55 @@ fn upgrade_a_v2_library_and_keep_reading() {
         font_size: 20.2,
         page_turn: PageTurn::Curl,
         appearance: Appearance::Light,
+        line_guide: false,
+        dimming: Dimming::High,
     };
+    let mut settings = ReaderSettings {
+        theme: "Quiet".to_string(),
+        font_size: 22.0,
+        page_turn: PageTurn::Scroll,
+        appearance: Appearance::Light,
+        line_guide: false,
+        dimming: Dimming::High,
+    };
+    assert_eq!(library.reader_settings(defaults.clone()).unwrap(), settings);
+    for (line_guide, dimming) in [
+        (true, Dimming::High),
+        (true, Dimming::Medium),
+        (true, Dimming::Low),
+        (true, Dimming::None),
+        (false, Dimming::Low),
+    ] {
+        settings.line_guide = line_guide;
+        settings.dimming = dimming;
+        library.save_reader_settings(&settings).unwrap();
+        drop(library);
+        library = Library::open(&path).unwrap();
+        let fallback = ReaderSettings {
+            line_guide: !line_guide,
+            dimming: match dimming {
+                Dimming::High => Dimming::None,
+                Dimming::Medium | Dimming::Low | Dimming::None => Dimming::High,
+            },
+            ..defaults.clone()
+        };
+        assert_eq!(library.reader_settings(fallback).unwrap(), settings);
+    }
+    drop(library);
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE line_guide SET enabled = 1, dimming = 'future' WHERE id = 0",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let library = Library::open(&path).unwrap();
     assert_eq!(
         library.reader_settings(defaults).unwrap(),
         ReaderSettings {
-            theme: "Quiet".to_string(),
-            font_size: 22.0,
-            page_turn: PageTurn::Scroll,
-            appearance: Appearance::Light,
+            line_guide: true,
+            dimming: Dimming::High,
+            ..settings
         }
     );
 

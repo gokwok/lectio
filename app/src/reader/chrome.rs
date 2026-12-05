@@ -193,13 +193,18 @@ impl Reader {
                     self.guide = Some(start);
                     self.guide_toggled = (Instant::now(), start);
                     self.notice = Some(("Line Guide: On".into(), Instant::now()));
+                    self.save_settings();
                 }
             }
-            Event::Dimming(dimming) => self.dimming = dimming,
+            Event::Dimming(dimming) => {
+                self.dimming = dimming;
+                self.save_settings();
+            }
             Event::LineGuideOff => {
                 if let Some(guide) = self.guide.take() {
                     self.guide_toggled = (Instant::now(), guide);
                     self.notice = Some(("Line Guide: Off".into(), Instant::now()));
+                    self.save_settings();
                 }
             }
             Event::Jump(target) => {

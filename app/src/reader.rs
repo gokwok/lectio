@@ -14,7 +14,8 @@ use gpui::{
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
 use lectio_core::library::{
-    Appearance, Bookmark, Columns, Library, PageTurn, ReaderSettings, ThemeCustomization, book_id,
+    Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
+    book_id,
 };
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
@@ -108,28 +109,6 @@ impl Overlay {
             #[cfg(target_os = "ios")]
             Self::Note => true,
             Self::None | Self::Chrome => false,
-        }
-    }
-}
-
-/// Line Guide 把其余各行压暗的档位（"…"菜单里的 Background Dimming）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dimming {
-    High,
-    Medium,
-    Low,
-    None,
-}
-
-impl Dimming {
-    /// 其余各行朝底色褪去多少。High 量自录屏第 18–22 秒：底色不变，字的墨色只剩一成；
-    /// 其余三档录屏里没出现，依次减弱。
-    fn fade(self) -> f32 {
-        match self {
-            Dimming::High => 0.9,
-            Dimming::Medium => 0.7,
-            Dimming::Low => 0.45,
-            Dimming::None => 0.0,
         }
     }
 }
@@ -302,6 +281,8 @@ impl Reader {
             font_size: FONT_SIZES[DEFAULT_FONT_STEP],
             page_turn: DEFAULT_PAGE_TURN,
             appearance: Appearance::Light,
+            line_guide: false,
+            dimming: Dimming::High,
         }
     }
 
@@ -423,9 +404,9 @@ impl Reader {
             selecting: None,
             notice: None,
             font_changed: None,
-            guide: None,
+            guide: settings.line_guide.then_some(usize::MAX),
             guide_toggled: (now - FADE, 0),
-            dimming: Dimming::High,
+            dimming: settings.dimming,
             held: None,
             waiting: VecDeque::new(),
             search: search::Search {
@@ -708,13 +689,15 @@ impl Reader {
         }
     }
 
-    /// 主题、字号、翻页方式一改就存，下次打开任何一本书都照这样。
+    /// 主题、字号、翻页方式、外观和 Line Guide 一改就存，下次打开任何一本书都照这样。
     fn save_settings(&self) {
         let settings = ReaderSettings {
             theme: self.theme().name.to_string(),
             font_size: FONT_SIZES[self.font_step],
             page_turn: self.page_turn,
             appearance: self.appearance,
+            line_guide: self.guide.is_some(),
+            dimming: self.dimming,
         };
         if let Err(error) = self.library.save_reader_settings(&settings) {
             eprintln!("lectio: 阅读设置没有存上：{error:#}");
@@ -873,6 +856,11 @@ impl Reader {
         });
         if spine == self.anchor.spine_index {
             self.place();
+        }
+        if self.guide == Some(usize::MAX)
+            && let Some(start) = self.guided_at(usize::MAX).map(|(_, _, line)| line.start)
+        {
+            self.guide = Some(start);
         }
         for forward in std::mem::take(&mut self.waiting) {
             self.turn(forward, false);
@@ -1264,12 +1252,20 @@ impl Reader {
     /// Line Guide 在一页上的样子：框住 `line`，其余正文按压暗档位朝底色褪去；`strength` 是开关过渡中的显现程度。
     fn band(&self, line: &PageLine, strength: f32) -> Band {
         let (top, bottom) = Self::guide_band(line);
+        // 其余各行朝底色褪去多少。High 量自录屏第 18–22 秒：底色不变，字的墨色只剩一成；
+        // 其余三档录屏里没出现，依次减弱。
+        let fade = match self.dimming {
+            Dimming::High => 0.9,
+            Dimming::Medium => 0.7,
+            Dimming::Low => 0.45,
+            Dimming::None => 0.0,
+        };
         Band {
             top,
             bottom,
             line: line.start..line.end,
             veil: Rgba {
-                a: strength * self.dimming.fade(),
+                a: strength * fade,
                 ..self.theme().background()
             },
             strength,
