@@ -130,6 +130,15 @@ enum Held {
     Text,
 }
 
+/// Line Guide 开着时引导条的位置。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Guide {
+    /// 从设置里恢复时当前页还没排好，等排好后停在版心第一行。
+    Pending,
+    /// 停在含这个章内偏移的那一行。
+    At(usize),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Position {
     spine: usize,
@@ -163,8 +172,8 @@ struct Turn {
     drag: Option<Drag>,
     settling: bool,
     last_frame: Instant,
-    /// Fast Fade 时正在淡出的那一页、它上面引导条那一行的首字偏移和开始淡变的时刻。
-    faded_from: Option<(Position, usize, Instant)>,
+    /// Fast Fade 时正在淡出的那一页、它上面引导条的位置和开始淡变的时刻。
+    faded_from: Option<(Position, Guide, Instant)>,
 }
 
 struct Drag {
@@ -263,10 +272,10 @@ pub struct Reader {
     notice: Option<(SharedString, Instant)>,
     /// 上次调字号的时间：设置面板在 A/A 下面短暂显示字号档位。
     font_changed: Option<Instant>,
-    /// Line Guide 开着时，引导条所在那一行的首字偏移；不在当前页上时引导条停在本页第一行。
-    guide: Option<usize>,
-    /// 上一次开或关 Line Guide 的时刻和那时引导条所在的行：压暗照着它淡入淡出。
-    guide_toggled: (Instant, usize),
+    /// Line Guide 开着时引导条的位置；不在当前页上时引导条停在本页第一行。
+    guide: Option<Guide>,
+    /// 上一次开或关 Line Guide 的时刻和那时引导条的位置：压暗照着它淡入淡出。
+    guide_toggled: (Instant, Guide),
     dimming: Dimming,
     /// 正在进行的长按，从 `Press::Began` 到 `Press::Ended`。
     held: Option<Held>,
@@ -412,8 +421,8 @@ impl Reader {
             selecting: None,
             notice: None,
             font_changed: None,
-            guide: settings.line_guide.then_some(usize::MAX),
-            guide_toggled: (now - FADE, 0),
+            guide: settings.line_guide.then_some(Guide::Pending),
+            guide_toggled: (now - FADE, Guide::Pending),
             dimming: settings.dimming,
             held: None,
             waiting: VecDeque::new(),
@@ -650,7 +659,7 @@ impl Reader {
         };
         // 翻到新的一页，引导条从第一行开始。
         if self.guide.is_some() {
-            self.guide = Some(start);
+            self.guide = Some(Guide::At(start));
         }
     }
 
@@ -890,10 +899,10 @@ impl Reader {
         if spine == self.anchor.spine_index {
             self.place();
         }
-        if self.guide == Some(usize::MAX)
-            && let Some(start) = self.guided_at(usize::MAX).map(|(_, _, line)| line.start)
+        if self.guide == Some(Guide::Pending)
+            && let Some(start) = self.first_visible_line()
         {
-            self.guide = Some(start);
+            self.guide = Some(Guide::At(start));
         }
         for forward in std::mem::take(&mut self.waiting) {
             self.turn(forward, false);
@@ -989,7 +998,7 @@ impl Reader {
                 .page(self.at)
                 .and_then(|page| page.lines.iter().rfind(|line| line.start < line.end))
         {
-            self.guide = Some(last.start);
+            self.guide = Some(Guide::At(last.start));
         }
         true
     }
@@ -1044,16 +1053,27 @@ impl Reader {
         self.guided_at(self.guide?)
     }
 
-    /// 版心里含章内偏移 `guide` 的那一行，没有就是版心里第一行。
-    fn guided_at(&self, guide: usize) -> Option<(f32, &Page, &PageLine)> {
+    /// 版心里第一行的首字偏移。
+    fn first_visible_line(&self) -> Option<usize> {
+        self.screen_lines()
+            .into_iter()
+            .find(|(dy, _, line)| self.in_view(*dy, line))
+            .map(|(_, _, line)| line.start)
+    }
+
+    /// 版心里含引导位置的那一行，没有（或还没落位）就是版心里第一行。
+    fn guided_at(&self, guide: Guide) -> Option<(f32, &Page, &PageLine)> {
         let lines = self.screen_lines();
         let mut shown = lines
             .into_iter()
             .filter(|(dy, _, line)| self.in_view(*dy, line));
         let first = shown.clone().next();
-        shown
-            .find(|(_, _, line)| (line.start..line.end).contains(&guide))
-            .or(first)
+        match guide {
+            Guide::Pending => first,
+            Guide::At(offset) => shown
+                .find(|(_, _, line)| (line.start..line.end).contains(&offset))
+                .or(first),
+        }
     }
 
     /// 引导条在屏幕上的上下边。
@@ -1085,7 +1105,7 @@ impl Reader {
             return;
         };
         let (start, top, bottom) = (line.start, dy + line.top, dy + line.bottom);
-        self.guide = Some(start);
+        self.guide = Some(Guide::At(start));
         let shift =
             (bottom - (self.page_height - CONTENT_BOTTOM)).max(0.0) + (top - CONTENT_TOP).min(0.0);
         if self.scrolling && shift != 0.0 {
@@ -1109,7 +1129,7 @@ impl Reader {
             .filter(|(dy, _, line)| self.in_view(*dy, line))
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
         {
-            self.guide = Some(line.start);
+            self.guide = Some(Guide::At(line.start));
         }
     }
 
@@ -1931,7 +1951,7 @@ impl Reader {
         &self,
         folio: f32,
         strength: f32,
-        guide: usize,
+        guide: Guide,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement + use<> {
@@ -2149,7 +2169,7 @@ impl Render for Reader {
             (now.duration_since(self.guide_toggled.0).as_secs_f32() / FADE.as_secs_f32()).min(1.0);
         let eased = 1.0 - (1.0 - toggled).powi(3);
         let (strength, guide) = match self.guide {
-            Some(offset) => (eased, offset),
+            Some(guide) => (eased, guide),
             None => (1.0 - eased, self.guide_toggled.1),
         };
         let band = |line: Option<&PageLine>| (strength > 0.0).then_some(self.band(line?, strength));
@@ -2496,13 +2516,16 @@ struct Band {
     strength: f32,
 }
 
-/// 引导条在这一页上停的那一行：含 `offset` 的那一行，`offset` 不在这一页上时是第一行。没有字的行不算。
-fn guided_line(page: &Page, offset: usize) -> Option<&PageLine> {
+/// 引导条在这一页上停的那一行：含引导偏移的那一行，不在这一页上（或还没落位）时是第一行。没有字的行不算。
+fn guided_line(page: &Page, guide: Guide) -> Option<&PageLine> {
     let mut lines = page.lines.iter().filter(|line| line.start < line.end);
     let first = lines.clone().next();
-    lines
-        .find(|line| (line.start..line.end).contains(&offset))
-        .or(first)
+    match guide {
+        Guide::Pending => first,
+        Guide::At(offset) => lines
+            .find(|line| (line.start..line.end).contains(&offset))
+            .or(first),
+    }
 }
 
 /// 在后台线程读出一章、排版。`folio_spec` 是数页码用的翻页排法，和 `spec` 一样时为 None。每章用一个新的 `WindowTextSystem`：它的行缓存只能靠帧结束时清理，后台用完即丢。
