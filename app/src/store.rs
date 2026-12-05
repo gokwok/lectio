@@ -54,6 +54,7 @@ pub(crate) enum Event {
     Downloaded {
         path: Rc<tempfile::TempPath>,
         edition: StoreEdition,
+        filename: Option<String>,
     },
 }
 
@@ -353,25 +354,31 @@ impl Store {
                     #[cfg(all(debug_assertions, target_abi = "sim"))]
                     std::thread::sleep(Duration::from_secs(2));
                     let bytes = std::fs::read(&fixture).map_err(|_| DownloadFailure::Staging)?;
-                    return stage_download(
+                    let path = stage_download(
                         &bytes,
                         fixture.extension().and_then(|ext| ext.to_str()),
                         &std::env::temp_dir(),
-                    );
+                    )?;
+                    let filename = fixture
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    return Ok((path, filename));
                 }
                 let session = session.ok_or(DownloadFailure::Request)?;
                 let download = store::download(&domain, &session, requested.id, &requested.hash)
                     .map_err(|_| DownloadFailure::Request)?;
-                stage_download(
+                let path = stage_download(
                     &download.bytes,
                     download.extension.as_deref(),
                     &std::env::temp_dir(),
-                )
+                )?;
+                Ok((path, download.filename))
             },
             move |result| match result {
-                Ok(path) => (store.emit)(Event::Downloaded {
+                Ok((path, filename)) => (store.emit)(Event::Downloaded {
                     path: Rc::new(path),
                     edition,
+                    filename,
                 }),
                 Err(failure) => store.download_finished(&edition, Err(failure)),
             },
@@ -1317,9 +1324,12 @@ fn stage_download(
     extension: Option<&str>,
     dir: &Path,
 ) -> Result<tempfile::TempPath, DownloadFailure> {
-    let suffix = extension
-        .and_then(lectio_core::mobi::import_extension)
-        .map_or_else(String::new, |ext| format!(".{ext}"));
+    let extension = if bytes.starts_with(b"%PDF-") {
+        Some("pdf")
+    } else {
+        extension.and_then(lectio_core::mobi::import_extension)
+    };
+    let suffix = extension.map_or_else(String::new, |ext| format!(".{ext}"));
     let mut temp = tempfile::Builder::new()
         .prefix("lectio-store-")
         .suffix(&suffix)

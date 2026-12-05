@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use crate::pdf::{self, PdfReader};
 use anyhow::Result;
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, PlatformTextSystem, Render, SharedString,
@@ -16,6 +18,8 @@ use lectio_core::library::{
     Book, Collection, CollectionKind, Library, LibraryView, ReadingDay, ReadingGoalSettings,
     ReadingGoals, ShellState, Sort, Tab,
 };
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use lectio_core::library::{BookFormat, PdfImport, StoreEdition};
 
 #[cfg(target_os = "ios")]
 use lectio_core::mobi::{DRM_MESSAGE, DrmProtected};
@@ -60,13 +64,14 @@ impl Shelf {
 pub enum ShellEvent {
     SelectTab(Tab),
     OpenBook(String),
-    /// 从文件选择器或"用 Lectio 打开"来的 EPUB。
+    /// 从文件选择器或"用 Lectio 打开"来的图书。
     Import(Vec<PathBuf>),
     /// 书店下载到临时文件的书：导入后删掉临时文件。
     #[cfg(target_os = "ios")]
     Downloaded {
         path: Rc<tempfile::TempPath>,
-        edition: lectio_core::library::StoreEdition,
+        edition: StoreEdition,
+        filename: Option<String>,
     },
     SetView(LibraryView),
     SetSort(Sort),
@@ -107,6 +112,25 @@ struct ReadingSession {
     _checkpoint: Task<()>,
 }
 
+enum OpenReader {
+    Epub {
+        view: Entity<Reader>,
+        _closed: Subscription,
+    },
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    Pdf {
+        view: Entity<PdfReader>,
+        _closed: Subscription,
+    },
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+struct StagedPdf {
+    edition: StoreEdition,
+    filename: Option<String>,
+    _file: Rc<tempfile::TempPath>,
+}
+
 pub struct Shell {
     library: Library,
     library_path: PathBuf,
@@ -114,7 +138,7 @@ pub struct Shell {
     state: ShellState,
     shelf: Rc<Shelf>,
     collection: Option<i64>,
-    reader: Option<(Entity<Reader>, Subscription)>,
+    reader: Option<OpenReader>,
     foreground: bool,
     reading: Option<ReadingSession>,
     /// LECTIO_PROBE 打开时给第一次打开的书用的探针日志。
@@ -166,7 +190,7 @@ impl Shell {
             #[cfg(target_os = "ios")]
             protected_import: None,
         };
-        shell.import(imports);
+        shell.import(imports, cx);
         shell.refresh();
         // 关 App 时正在读书，重开直接回到那本书（G2）。在 Mac 上调试时没有书库界面，直接开最近读的那本。
         let reopen = shell.state.open_book.clone();
@@ -200,11 +224,27 @@ impl Shell {
                 Ok(())
             }
             ShellEvent::Import(paths) => {
-                self.import(paths);
+                self.import(paths, cx);
                 Ok(())
             }
             #[cfg(target_os = "ios")]
-            ShellEvent::Downloaded { path, edition } => {
+            ShellEvent::Downloaded {
+                path,
+                edition,
+                filename,
+            } => {
+                if pdf::is_pdf_path(path.as_ref()) {
+                    self.import_pdf(
+                        path.to_path_buf(),
+                        Some(StagedPdf {
+                            edition,
+                            filename,
+                            _file: path,
+                        }),
+                        cx,
+                    );
+                    return;
+                }
                 let result = self
                     .library
                     .import_store(path.as_ref(), unix_now(), &edition);
@@ -300,9 +340,22 @@ impl Shell {
 
     /// 导入失败的文件跳过，其余照常导入。系统交来的副本导入后删掉：文件选择器拷到 tmp/<包名>-Inbox，
     /// "用 Lectio 打开"拷到 Documents/Inbox。
-    fn import(&mut self, paths: Vec<PathBuf>) {
+    fn import(
+        &mut self,
+        paths: Vec<PathBuf>,
+        #[cfg_attr(
+            not(any(target_os = "ios", target_os = "macos")),
+            expect(unused_variables)
+        )]
+        cx: &mut Context<Self>,
+    ) {
         let now = unix_now();
         for path in paths {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if pdf::is_pdf_path(&path) {
+                self.import_pdf(path, None, cx);
+                continue;
+            }
             if let Err(error) = self.library.import(&path, now) {
                 eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
                 #[cfg(target_os = "ios")]
@@ -315,14 +368,56 @@ impl Shell {
                     );
                 }
             }
-            let in_inbox = path
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .is_some_and(|name| name.to_string_lossy().ends_with("Inbox"));
-            if in_inbox {
-                let _ = std::fs::remove_file(&path);
-            }
+            remove_inbox_copy(&path);
         }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    fn import_pdf(&self, path: PathBuf, staged: Option<StagedPdf>, cx: &mut Context<Self>) {
+        let source = path.clone();
+        let library_path = self.library_path.clone();
+        let store_edition = staged.as_ref().map(|staged| staged.edition.clone());
+        let filename = staged.as_ref().and_then(|staged| staged.filename.clone());
+        let task = cx.background_spawn(async move {
+            let imported = pdf::Import::open(&source)?;
+            let filename_title = filename
+                .as_deref()
+                .and_then(|filename| std::path::Path::new(filename).file_stem()?.to_str());
+            Library::open(&library_path)?.import_pdf(
+                &source,
+                unix_now(),
+                PdfImport {
+                    title: imported.title.as_deref().or(filename_title),
+                    author: imported.author.as_deref(),
+                    pages: imported.pages,
+                    cover_png: &imported.cover_png,
+                },
+                store_edition.as_ref(),
+            )
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = task.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if let Err(error) = &result {
+                    eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
+                }
+                #[cfg(target_os = "ios")]
+                if let Some(staged) = &staged {
+                    crate::tabs::store_download_finished(&staged.edition, &result);
+                }
+                remove_inbox_copy(&path);
+                shell.refresh();
+                #[cfg(target_os = "macos")]
+                if shell.reader.is_none()
+                    && let Ok(id) = result
+                {
+                    shell.open_book(&id, cx);
+                }
+                cx.notify();
+            });
+            drop(staged);
+        })
+        .detach();
     }
 
     fn open_book(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -343,13 +438,7 @@ impl Shell {
             }
             return;
         };
-        let reader = match Reader::open(
-            file,
-            &book.title,
-            &self.library_path,
-            self.text_system.clone(),
-            cx,
-        ) {
+        let reader = match self.make_reader(&book, file, cx) {
             Ok(reader) => reader,
             Err(error) => {
                 eprintln!("lectio: 打不开 {}：{error:#}", book.title);
@@ -361,9 +450,61 @@ impl Shell {
                 return;
             }
         };
+        self.checkpoint_reading(Instant::now(), true);
+        // 开着一本书时又打开另一本，旧的阅读界面不经过关书就换掉了：它的配音也要停。
+        #[cfg(target_os = "ios")]
+        crate::dubbing::close();
+        self.reader = Some(reader);
+        self.state.open_book = Some(book.id);
+        self.reading_activity(cx);
+        if let Err(error) = self.save_state() {
+            eprintln!("lectio: {error:#}");
+        }
+        self.refresh();
+        cx.notify();
+    }
+
+    fn make_reader(
+        &mut self,
+        book: &Book,
+        file: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<OpenReader> {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        match book.format {
+            BookFormat::Pdf { pages } => {
+                let reader = PdfReader::open(book, file, &self.library_path, pages)?;
+                let view = cx.new(
+                    #[cfg_attr(not(target_os = "ios"), expect(unused_variables))]
+                    |cx| {
+                        #[cfg(target_os = "ios")]
+                        {
+                            crate::native::hide_curl();
+                            crate::native::listen_pdf(cx);
+                            reader.start(cx);
+                        }
+                        reader
+                    },
+                );
+                let closed =
+                    cx.subscribe(&view, |shell, _, _: &CloseBook, cx| shell.close_book(cx));
+                return Ok(OpenReader::Pdf {
+                    view,
+                    _closed: closed,
+                });
+            }
+            BookFormat::Epub => {}
+        }
+        let reader = Reader::open(
+            file,
+            &book.title,
+            &self.library_path,
+            self.text_system.clone(),
+            cx,
+        )?;
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))]
         let probe_log = self.probe_log.take();
-        let reader = cx.new(
+        let view = cx.new(
             #[cfg_attr(not(target_os = "ios"), expect(unused_variables))]
             |cx| {
                 #[cfg(target_os = "ios")]
@@ -377,30 +518,23 @@ impl Shell {
                 reader
             },
         );
-        let closed = cx.subscribe(&reader, |shell, _, _: &CloseBook, cx| {
-            shell.checkpoint_reading(Instant::now(), true);
-            shell.reader = None;
-            shell.state.open_book = None;
-            if let Err(error) = shell.save_state() {
-                eprintln!("lectio: {error:#}");
-            }
-            // 读过之后进度和最近顺序都变了。
-            shell.refresh();
-            #[cfg(target_os = "ios")]
-            shell.schedule_coaching();
-            cx.notify();
-        });
+        let closed = cx.subscribe(&view, |shell, _, _: &CloseBook, cx| shell.close_book(cx));
+        Ok(OpenReader::Epub {
+            view,
+            _closed: closed,
+        })
+    }
+
+    fn close_book(&mut self, cx: &mut Context<Self>) {
         self.checkpoint_reading(Instant::now(), true);
-        // 开着一本书时又打开另一本，旧的阅读界面不经过关书就换掉了：它的配音也要停。
-        #[cfg(target_os = "ios")]
-        crate::dubbing::close();
-        self.reader = Some((reader, closed));
-        self.state.open_book = Some(book.id);
-        self.reading_activity(cx);
+        self.reader = None;
+        self.state.open_book = None;
         if let Err(error) = self.save_state() {
             eprintln!("lectio: {error:#}");
         }
         self.refresh();
+        #[cfg(target_os = "ios")]
+        self.schedule_coaching();
         cx.notify();
     }
 
@@ -649,6 +783,16 @@ fn local_reading_day(time: i64) -> ReadingDay {
     }
 }
 
+fn remove_inbox_copy(path: &std::path::Path) {
+    let in_inbox = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|name| name.to_string_lossy().ends_with("Inbox"));
+    if in_inbox {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
@@ -658,11 +802,13 @@ impl Render for Shell {
                 .open_book
                 .as_deref()
                 .filter(|_| self.reader.is_some()),
-            self.reader
-                .as_ref()
-                .map_or(crate::tabs::CoverLanding::Elsewhere, |(reader, _)| {
-                    reader.read(_cx).cover_landing()
-                }),
+            self.reader.as_ref().map_or(
+                crate::tabs::CoverLanding::Elsewhere,
+                |reader| match reader {
+                    OpenReader::Epub { view, .. } => view.read(_cx).cover_landing(),
+                    OpenReader::Pdf { view, .. } => view.read(_cx).cover_landing(),
+                },
+            ),
             &self.shelf,
         );
         #[cfg(target_os = "ios")]
@@ -679,8 +825,13 @@ impl Render for Shell {
                 }
             });
         }
-        if let Some((reader, _)) = &self.reader {
-            return div().size_full().child(reader.clone());
+        if let Some(reader) = &self.reader {
+            let root = div().size_full();
+            return match reader {
+                OpenReader::Epub { view, .. } => root.child(view.clone()),
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
+                OpenReader::Pdf { view, .. } => root.child(view.clone()),
+            };
         }
         // 书库界面是 UIKit 的，盖在这上面；这里只在 Mac 调试窗口里、或者书库出错时看得到。
         let message = self.error.clone().unwrap_or_else(|| {

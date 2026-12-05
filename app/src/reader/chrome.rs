@@ -408,6 +408,7 @@ impl Reader {
             .iter()
             .map(|(title, spine)| Chapter {
                 title: title.clone(),
+                depth: 0,
                 page: self.page_number(Locator {
                     spine_index: *spine,
                     char_offset: 0,
@@ -455,6 +456,7 @@ impl Reader {
             current_chapter: self.current_toc(),
             bookmarks,
             highlights,
+            chapters_only: false,
             dark: self.theme().dark,
         }
     }
@@ -546,7 +548,9 @@ impl Reader {
             bookmark_opacity: bookmark,
             bookmarked: self.is_bookmarked(),
             dark: self.theme().dark,
-            line_guide: self.guide.map(|_| self.dimming),
+            menu: crate::native::ReaderMenu::Epub {
+                line_guide: self.guide.map(|_| self.dimming),
+            },
             home_indicator_hidden: self.overlay == Overlay::None,
         }
     }

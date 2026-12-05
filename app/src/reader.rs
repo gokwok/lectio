@@ -78,7 +78,7 @@ const RESTYLE_OUT: Duration = Duration::from_millis(100);
 const RESTYLE_GAP: Duration = Duration::from_millis(150);
 const RESTYLE_IN: Duration = Duration::from_millis(150);
 /// 与 GPUI 手势识别的 touch_slop 一致：移动不超过它算点按。
-const TOUCH_SLOP: f32 = 8.0;
+pub(crate) const TOUCH_SLOP: f32 = 8.0;
 /// Scroll 时一章排成一页，页高取这么大：放得下一整章，章太长时多出来的接成下一页。
 const SCROLL_PAGE: f32 = 1.0e6;
 /// Scroll 时上一章末尾和下一章开头之间多留的空白。录屏没有演示 Scroll，取两行左右。
@@ -1886,7 +1886,6 @@ impl Reader {
             }
             return;
         }
-        let third = self.page_width / 3.0;
         if self.scrolling {
             let next = if self.overlay == Overlay::None {
                 Overlay::Chrome
@@ -1894,10 +1893,8 @@ impl Reader {
                 Overlay::None
             };
             self.set_overlay(next);
-        } else if x < third {
-            self.turn(false, true);
-        } else if x > 2.0 * third {
-            self.turn(true, true);
+        } else if let Some(forward) = page_tap(x, self.page_width) {
+            self.turn(forward, true);
         } else if self.overlay == Overlay::None {
             self.set_overlay(Overlay::Chrome);
         } else {
@@ -2833,8 +2830,19 @@ fn plain_customization() -> ThemeCustomization {
     }
 }
 
+pub(crate) fn page_tap(x: f32, width: f32) -> Option<bool> {
+    let third = width / 3.0;
+    if x < third {
+        Some(false)
+    } else if x > 2.0 * third {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// 以 `center_y` 为垂直中心、横向居中的一行字。
-fn centered_line(center_y: f32, size: f32) -> gpui::Div {
+pub(crate) fn centered_line(center_y: f32, size: f32) -> gpui::Div {
     div()
         .absolute()
         .left_0()

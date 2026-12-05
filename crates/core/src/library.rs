@@ -12,7 +12,7 @@ use crate::flow::Locator;
 use crate::mobi;
 use crate::selection::Selection;
 
-/// 本机书库：一个目录，里面是 SQLite 文件 `library.sqlite`、导入的书 `Books/<id>.epub` 和抽出来的封面
+/// 本机书库：一个目录，里面是 SQLite 文件 `library.sqlite`、导入的书 `Books/<id>.<格式>` 和抽出来的封面
 /// `Covers/<id>.<扩展名>`。SQLite 记着书的元数据、读到哪里、书签、分类和设置。
 /// `Locator` 的 (spine_index, char_offset) 原样存盘，所以 `flow` 的字符偏移算法从此是存盘格式。
 /// 文件路径存成相对书库目录的：iOS 每次装新版本，App 容器的绝对路径都会变。
@@ -28,6 +28,7 @@ pub struct Book {
     pub title: String,
     pub author: Option<String>,
     pub file: Option<PathBuf>,
+    pub format: BookFormat,
     pub cover: Option<PathBuf>,
     pub added_at: i64,
     /// 从没打开过时是 None，书库里显示 NEW。
@@ -38,6 +39,24 @@ pub struct Book {
     pub hidden_from_continue: bool,
     pub store_edition: Option<StoreEdition>,
     pub managed_download: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookFormat {
+    Epub,
+    Pdf { pages: usize },
+}
+
+pub struct PdfImport<'a> {
+    pub title: Option<&'a str>,
+    pub author: Option<&'a str>,
+    pub pages: usize,
+    pub cover_png: &'a [u8],
+}
+
+enum ImportSource<'a> {
+    Reflowable,
+    Pdf(PdfImport<'a>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -693,15 +712,15 @@ impl Library {
         )?;
         // 最早一版配音表没有 `scene`（没发布过，只在开发机和自己的手机上）。补上这一列时，
         // 当时默认的 Eleven v3 换成现在默认的 v4：那时还不能选 v4。
-        let has_scene = |table: &str| -> Result<bool> {
+        let has_column = |table: &str, column: &str| -> Result<bool> {
             let mut columns = db.prepare(&format!("PRAGMA table_info({table})"))?;
             let names = columns.query_map([], |row| row.get::<_, String>(1))?;
             Ok(names
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .iter()
-                .any(|name| name == "scene"))
+                .any(|name| name == column))
         };
-        if !has_scene("dubbing_settings")? {
+        if !has_column("dubbing_settings", "scene")? {
             db.execute_batch(
                 "BEGIN;
                  ALTER TABLE dubbing_settings ADD COLUMN scene INTEGER NOT NULL DEFAULT 1
@@ -711,7 +730,7 @@ impl Library {
                  COMMIT;",
             )?;
         }
-        if !has_scene("clips")? {
+        if !has_column("clips", "scene")? {
             db.execute_batch(
                 "ALTER TABLE clips ADD COLUMN scene INTEGER NOT NULL DEFAULT 0
                      CHECK (scene IN (0, 1));",
@@ -723,6 +742,15 @@ impl Library {
                  book_id TEXT NOT NULL UNIQUE REFERENCES books(id) ON DELETE CASCADE
              ) WITHOUT ROWID;",
         )?;
+        if !has_column("books", "format")? {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'epub'
+                     CHECK (format IN ('epub', 'pdf'));
+                 ALTER TABLE books ADD COLUMN pdf_pages INTEGER CHECK (pdf_pages > 0);
+                 COMMIT;",
+            )?;
+        }
         Ok(Library { db, root })
     }
 
@@ -730,29 +758,22 @@ impl Library {
     /// 同一本书导入几次、上次导到一半中断，结果都一样：文件先写临时名再改名，已有的不重写；
     /// 已在书库里的书只更新元数据，进度、加入时间、分类都不动。
     pub fn import(&self, source: &Path, now: i64) -> Result<String> {
-        self.import_book(source, now, None)
+        self.import_book(source, now, None, ImportSource::Reflowable)
     }
 
     pub fn import_store(&self, source: &Path, now: i64, edition: &StoreEdition) -> Result<String> {
-        let existing: Option<(String, Option<String>, String)> = self
-            .db
-            .query_row(
-                "SELECT books.id, file, COALESCE(kindle_imports.source_id, books.id)
-                 FROM books LEFT JOIN kindle_imports ON kindle_imports.book_id = books.id
-                 WHERE store_id = ?1 AND store_hash = ?2",
-                params![edition.id as i64, edition.hash],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        if let Some((id, file, source_id)) = existing {
-            if file.is_some() {
-                return Ok(id);
-            }
-            if book_id(source)? != source_id {
-                bail!("The downloaded edition differs from the saved copy.");
-            }
-        }
-        self.import_book(source, now, Some(edition))
+        self.import_book(source, now, Some(edition), ImportSource::Reflowable)
+    }
+
+    pub fn import_pdf(
+        &self,
+        source: &Path,
+        now: i64,
+        pdf: PdfImport<'_>,
+        edition: Option<&StoreEdition>,
+    ) -> Result<String> {
+        anyhow::ensure!(pdf.pages > 0, "The PDF has no pages.");
+        self.import_book(source, now, edition, ImportSource::Pdf(pdf))
     }
 
     fn import_book(
@@ -760,15 +781,127 @@ impl Library {
         source: &Path,
         now: i64,
         edition: Option<&StoreEdition>,
+        format: ImportSource<'_>,
     ) -> Result<String> {
-        let kindle = mobi::is_kindle(source)?;
+        let previous_source = if let Some(edition) = edition {
+            let existing: Option<(String, Option<String>, String)> = self
+                .db
+                .query_row(
+                    "SELECT books.id, file, COALESCE(kindle_imports.source_id, books.id)
+                     FROM books LEFT JOIN kindle_imports ON kindle_imports.book_id = books.id
+                     WHERE store_id = ?1 AND store_hash = ?2",
+                    params![edition.id as i64, edition.hash],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((id, Some(_), _)) => return Ok(id),
+                Some((_, None, source)) => Some(source),
+                None => None,
+            }
+        } else {
+            None
+        };
         let source_id = book_id(source)?;
+        if previous_source.is_some_and(|previous| previous != source_id) {
+            bail!("The downloaded edition differs from the saved copy.");
+        }
+
+        let (id, extension, title, author, cover, pdf_pages, kindle) = match format {
+            ImportSource::Reflowable => {
+                let (id, epub, cover, kindle) = self.import_epub_files(source, &source_id)?;
+                (
+                    id,
+                    "epub",
+                    Some(epub.title),
+                    epub.author,
+                    cover,
+                    None,
+                    kindle,
+                )
+            }
+            ImportSource::Pdf(pdf) => {
+                let file = self.root.join(format!("Books/{source_id}.pdf"));
+                if !file.exists() {
+                    write_atomically(&file, |part| {
+                        std::fs::copy(source, part)?;
+                        Ok(())
+                    })?;
+                }
+                let cover = format!("Covers/{source_id}.png");
+                let path = self.root.join(&cover);
+                if !path.exists() {
+                    write_atomically(&path, |part| Ok(std::fs::write(part, pdf.cover_png)?))?;
+                }
+                (
+                    source_id.clone(),
+                    "pdf",
+                    pdf.title.map(str::trim).map(str::to_owned),
+                    pdf.author.map(str::to_owned),
+                    Some(cover),
+                    Some(pdf.pages),
+                    false,
+                )
+            }
+        };
+        let title = title.filter(|title| !title.is_empty()).unwrap_or_else(|| {
+            source
+                .file_stem()
+                .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
+        });
+        let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
+                                spine_index, char_offset, progress, finished_at, manual_order,
+                                store_id, store_hash, managed_download, format, pdf_pages)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, 0, NULL,
+                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books),
+                     ?7, ?8, ?7 IS NOT NULL, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET
+                 file = excluded.file,
+                 title = excluded.title,
+                 author = excluded.author,
+                 cover = excluded.cover,
+                 store_id = COALESCE(excluded.store_id, books.store_id),
+                 store_hash = COALESCE(excluded.store_hash, books.store_hash),
+                 managed_download = excluded.managed_download AND books.managed_download,
+                 format = excluded.format,
+                 pdf_pages = excluded.pdf_pages",
+            params![
+                id,
+                format!("Books/{id}.{extension}"),
+                title,
+                author,
+                cover,
+                now,
+                edition.map(|edition| edition.id as i64),
+                edition.map(|edition| edition.hash.as_str()),
+                extension,
+                pdf_pages,
+            ],
+        )?;
+        if kindle {
+            transaction.execute(
+                "INSERT OR IGNORE INTO kindle_imports (source_id, book_id) VALUES (?1, ?2)",
+                params![source_id, id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    fn import_epub_files(
+        &self,
+        source: &Path,
+        source_id: &str,
+    ) -> Result<(String, Epub, Option<String>, bool)> {
+        let kindle = mobi::is_kindle(source)?;
         let (id, mut epub) = if kindle {
             let previous: Option<String> = self
                 .db
                 .query_row(
                     "SELECT book_id FROM kindle_imports WHERE source_id = ?1",
-                    [&source_id],
+                    [source_id],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -785,7 +918,7 @@ impl Library {
                 let directory = self.root.join("Books");
                 std::fs::create_dir_all(&directory)?;
                 let part = tempfile::NamedTempFile::new_in(&directory)?.into_temp_path();
-                mobi::convert(source, &part, &source_id)?;
+                mobi::convert(source, &part, source_id)?;
                 let epub = Epub::open(&part)?;
                 // The reader identifies a book by the bytes of the EPUB it opens.
                 let id = book_id(&part)?;
@@ -804,9 +937,8 @@ impl Library {
                     Ok(())
                 })?;
             }
-            (source_id.clone(), epub)
+            (source_id.to_owned(), epub)
         };
-        let file = format!("Books/{id}.epub");
         let cover = match epub.cover_image.clone() {
             Some(href) => {
                 let extension = Path::new(&href)
@@ -824,47 +956,7 @@ impl Library {
             }
             None => None,
         };
-        let title = if epub.title.is_empty() {
-            source
-                .file_stem()
-                .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned())
-        } else {
-            epub.title.clone()
-        };
-        let transaction = self.db.unchecked_transaction()?;
-        transaction.execute(
-            "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
-                                spine_index, char_offset, progress, finished_at, manual_order,
-                                store_id, store_hash, managed_download)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, 0, NULL,
-                     (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books), ?7, ?8, ?7 IS NOT NULL)
-             ON CONFLICT (id) DO UPDATE SET
-                 file = excluded.file,
-                 title = excluded.title,
-                 author = excluded.author,
-                 cover = excluded.cover,
-                 store_id = COALESCE(excluded.store_id, books.store_id),
-                 store_hash = COALESCE(excluded.store_hash, books.store_hash),
-                 managed_download = excluded.managed_download AND books.managed_download",
-            params![
-                id,
-                file,
-                title,
-                epub.author,
-                cover,
-                now,
-                edition.map(|edition| edition.id as i64),
-                edition.map(|edition| edition.hash.as_str()),
-            ],
-        )?;
-        if kindle {
-            transaction.execute(
-                "INSERT OR IGNORE INTO kindle_imports (source_id, book_id) VALUES (?1, ?2)",
-                params![source_id, id],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(id)
+        Ok((id, epub, cover, kindle))
     }
 
     /// 书库里的书（含已移除下载的商店书），按 `sort` 排；`collection` 给了时只列这个分类里的。
@@ -892,7 +984,7 @@ impl Library {
         let sql = format!(
             "SELECT id, file, COALESCE(display_title, books.title) AS title, author, cover,
                     added_at, last_opened_at, progress, finished_at, hidden_from_continue,
-                    store_id, store_hash, managed_download
+                    store_id, store_hash, managed_download, format, pdf_pages
              FROM books WHERE (file IS NOT NULL OR store_id IS NOT NULL)
              {filter} ORDER BY {order}, books.id"
         );
@@ -918,6 +1010,13 @@ impl Library {
                     hash,
                 }),
                 managed_download: row.get(12)?,
+                format: if row.get::<_, String>(13)? == "pdf" {
+                    BookFormat::Pdf {
+                        pages: row.get(14)?,
+                    }
+                } else {
+                    BookFormat::Epub
+                },
             })
         };
         let rows = if filter.contains("?1") {
@@ -1425,6 +1524,16 @@ impl Library {
             "UPDATE books SET spine_index = ?2, char_offset = ?3, progress = COALESCE(?4, progress)
              WHERE id = ?1",
             params![id, locator.spine_index, locator.char_offset, progress],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_pdf_page(&self, id: &str, page: usize) -> Result<()> {
+        self.db.execute(
+            "UPDATE books SET spine_index = ?2, char_offset = 0,
+                              progress = (?2 + 1.0) / pdf_pages
+             WHERE id = ?1 AND format = 'pdf' AND ?2 < pdf_pages",
+            params![id, page],
         )?;
         Ok(())
     }

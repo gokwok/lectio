@@ -26,7 +26,10 @@ impl fmt::Display for DrmProtected {
 impl std::error::Error for DrmProtected {}
 
 pub fn import_extension(extension: &str) -> Option<&'static str> {
-    ["epub", "mobi", "azw", "azw3", "kfx", "kfx-zip"]
+    if extension.eq_ignore_ascii_case("com.adobe.pdf") {
+        return Some("pdf");
+    }
+    ["epub", "pdf", "mobi", "azw", "azw3", "kfx", "kfx-zip"]
         .into_iter()
         .find(|format| extension.eq_ignore_ascii_case(format))
 }

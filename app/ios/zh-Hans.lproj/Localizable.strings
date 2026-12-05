@@ -191,6 +191,8 @@
 "Touch and hold a word to start a selection, drag to take in a whole passage, then choose Highlight or Note. You can add a note to any highlight later." = "按住一个字词开始选择，拖移抓取点以选中段落，然后选取“高亮标记”或“笔记”。之后也可以给任何高亮标记添加笔记。"; /* unverified */
 "Select Multiple" = "选择多项"; /* unverified */
 "Page {0} of {1}" = "第{0}页（共{1}页）";
+"Page {0} / {1}" = "第 {0} / 共 {1} 页";
+"This page couldn’t be displayed." = "无法显示此页。";
 
 /* app/src/native/customize.rs */
 "B" = "B"; /* unverified */

@@ -149,10 +149,20 @@ pub struct Chrome {
     pub bookmark_opacity: f32,
     pub bookmarked: bool,
     pub dark: bool,
-    /// Line Guide 开着时的压暗档位，决定“…”菜单里 Line Guide 那一项的样子。
-    pub line_guide: Option<Dimming>,
+    pub menu: ReaderMenu,
     /// 只剩书页时（界面栏和面板都收着）让系统自动藏起底部的横条，和 Apple 图书一样。
     pub home_indicator_hidden: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ReaderMenu {
+    Epub {
+        line_guide: Option<Dimming>,
+    },
+    Pdf {
+        contents: bool,
+        appearance: Appearance,
+    },
 }
 
 /// 目录面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新视图。
@@ -165,6 +175,7 @@ pub struct Contents {
     pub current_chapter: Option<usize>,
     pub bookmarks: Vec<BookmarkCard>,
     pub highlights: Vec<HighlightCard>,
+    pub chapters_only: bool,
     pub dark: bool,
 }
 
@@ -210,6 +221,7 @@ pub struct SearchResult {
 #[derive(Clone, PartialEq)]
 pub struct Chapter {
     pub title: SharedString,
+    pub depth: usize,
     pub page: Option<usize>,
     pub target: Locator,
 }
@@ -247,8 +259,14 @@ struct Views {
 }
 
 /// 原生事件送往哪里。
+#[derive(Clone)]
+enum ReaderSink {
+    Epub(WeakEntity<Reader>),
+    Pdf(WeakEntity<crate::pdf::PdfReader>),
+}
+
 struct Sink {
-    reader: WeakEntity<Reader>,
+    reader: ReaderSink,
     cx: AsyncApp,
 }
 
@@ -261,10 +279,15 @@ thread_local! {
 }
 
 pub fn listen(cx: &mut Context<Reader>) {
-    let sink = Sink {
-        reader: cx.entity().downgrade(),
-        cx: cx.to_async(),
-    };
+    listen_to(ReaderSink::Epub(cx.weak_entity()), cx.to_async());
+}
+
+pub fn listen_pdf(cx: &mut Context<crate::pdf::PdfReader>) {
+    listen_to(ReaderSink::Pdf(cx.weak_entity()), cx.to_async());
+}
+
+fn listen_to(reader: ReaderSink, cx: AsyncApp) {
+    let sink = Sink { reader, cx };
     SINK.with(|slot| *slot.borrow_mut() = Some(sink));
 }
 
@@ -280,7 +303,14 @@ pub(crate) fn emit(event: Event) {
     cx.foreground_executor()
         .clone()
         .spawn(async move {
-            let _ = reader.update(&mut cx, |reader, cx| reader.on_native(event, cx));
+            match reader {
+                ReaderSink::Epub(reader) => {
+                    let _ = reader.update(&mut cx, |reader, cx| reader.on_native(event, cx));
+                }
+                ReaderSink::Pdf(reader) => {
+                    let _ = reader.update(&mut cx, |reader, cx| reader.on_native(event, cx));
+                }
+            }
         })
         .detach();
 }
@@ -386,8 +416,15 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             }
             views.overlay.setOverrideUserInterfaceStyle(style);
         }
-        if previous.is_none_or(|previous| previous.line_guide != chrome.line_guide) {
-            views.more.setMenu(Some(&more_menu(chrome.line_guide, mtm)));
+        if previous.is_none_or(|previous| previous.menu != chrome.menu) {
+            let menu = match chrome.menu {
+                ReaderMenu::Epub { line_guide } => more_menu(line_guide, mtm),
+                ReaderMenu::Pdf {
+                    contents,
+                    appearance,
+                } => pdf_menu(contents, appearance, mtm),
+            };
+            views.more.setMenu(Some(&menu));
         }
         if let Some(root) = views
             .metal
@@ -1154,6 +1191,35 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
     )
 }
 
+fn pdf_menu(contents: bool, current: Appearance, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
+    if contents {
+        items.push(Retained::into_super(menu_item(
+            "Contents",
+            "list.bullet.rectangle.portrait",
+            Event::OpenContents,
+            mtm,
+        )));
+    }
+    for (appearance, label) in [
+        (Appearance::Light, "Light"),
+        (Appearance::Dark, "Dark"),
+        (Appearance::MatchDevice, "Match Device"),
+    ] {
+        let item = menu_item(
+            label,
+            appearance_symbol(appearance),
+            Event::Appearance(appearance),
+            mtm,
+        );
+        if appearance == current {
+            item.setState(UIMenuElementState::On);
+        }
+        items.push(Retained::into_super(item));
+    }
+    UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
+}
+
 const LINE_GUIDE_SYMBOL: &str = "text.line.magnify";
 
 /// `symbol` 为空时不带图标。
@@ -1437,11 +1503,13 @@ pub fn open_contents(contents: Contents) {
     // 面板自带的底色跟着弹出它的那一侧（浅色），深色主题下得自己铺一层，不然白底白字。
     view.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
 
+    let chapters_only = contents.chapters_only;
+    let list_top = if chapters_only { 94.0 } else { LIST_TOP };
     let table = UITableView::initWithFrame_style(
         UITableView::alloc(mtm),
         CGRect::new(
-            CGPoint::new(0.0, LIST_TOP),
-            CGSize::new(width, view.bounds().size.height - LIST_TOP),
+            CGPoint::new(0.0, list_top),
+            CGSize::new(width, view.bounds().size.height - list_top),
         ),
         UITableViewStyle::Plain,
     );
@@ -1487,7 +1555,7 @@ pub fn open_contents(contents: Contents) {
 
     let header = UIView::initWithFrame(
         UIView::alloc(mtm),
-        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, LIST_TOP)),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, list_top)),
     );
     header.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
 
@@ -1621,7 +1689,9 @@ pub fn open_contents(contents: Contents) {
     );
     segments.setSelectedSegmentIndex(0);
     segments.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
-    header.addSubview(&segments);
+    if !chapters_only {
+        header.addSubview(&segments);
+    }
     view.addSubview(&header);
     view.addSubview(&delete);
     view.addSubview(&share_selected);
@@ -3416,9 +3486,10 @@ fn chapter_cell(
         &UIColor::labelColor(),
         mtm,
     );
+    let leading = LIST_INSET + 16.0 * chapter.depth.min(5) as f64;
     title.setFrame(CGRect::new(
-        CGPoint::new(LIST_INSET, ROW / 2.0 - 10.0),
-        CGSize::new(page_x - 8.0 - LIST_INSET, 20.0),
+        CGPoint::new(leading, ROW / 2.0 - 10.0),
+        CGSize::new((page_x - 8.0 - leading).max(0.0), 20.0),
     ));
     title.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
     content.addSubview(&title);

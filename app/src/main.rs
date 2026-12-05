@@ -18,6 +18,8 @@ mod ios;
 mod localization;
 #[cfg(target_os = "ios")]
 mod native;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod pdf;
 #[cfg(target_os = "ios")]
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod store;
@@ -57,8 +59,16 @@ fn open_main_window(
         library.clone(),
         cx,
         |event| {
-            let store::Event::Downloaded { path, edition } = event;
-            tabs::emit(shell::ShellEvent::Downloaded { path, edition });
+            let store::Event::Downloaded {
+                path,
+                edition,
+                filename,
+            } = event;
+            tabs::emit(shell::ShellEvent::Downloaded {
+                path,
+                edition,
+                filename,
+            });
         },
     );
     #[cfg(not(target_os = "ios"))]
@@ -94,7 +104,7 @@ fn simulator_guest() -> bool {
 
 fn main() {
     // 真机上拿不到 Mac 的路径，也不能每次从主屏幕启动都带环境变量，所以 run-device.sh 把书拷进包里，叫 book.epub。
-    // 它和 LECTIO_BOOK 指定的 EPUB 或 Kindle 图书都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
+    // 它和 LECTIO_BOOK 指定的图书都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
     let bundled_book = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("book.epub")))

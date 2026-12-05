@@ -828,6 +828,7 @@ pub(crate) fn pick_books() {
     };
     let types: Vec<_> = [
         "org.idpf.epub-container",
+        "com.adobe.pdf",
         "com.amazon.mobi",
         "com.amazon.azw",
         "com.amazon.azw3",
