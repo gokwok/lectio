@@ -14,23 +14,28 @@ use objc2::{
     msg_send,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGInterpolationQuality};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+    CGInterpolationQuality,
+};
 use objc2_foundation::{
-    NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
+    NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSRange, NSString,
+    NSURL,
 };
 use objc2_quartz_core::{
     CABasicAnimation, CAMediaTiming, CAShapeLayer, CATransition, kCALineCapRound,
 };
 use objc2_ui_kit::{
-    NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSObjectUIAccessibility,
-    NSTextAlignment, UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle,
-    UIAlertController, UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString,
-    UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration,
-    UIButtonType, UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIControlState,
-    UIFont, UIFontWeightBold, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
-    UIImageView, UILabel, UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired,
-    UIModalPresentationStyle, UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate,
-    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
+    NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSMutableParagraphStyle,
+    NSObjectUIAccessibility, NSParagraphStyleAttributeName, NSTextAlignment,
+    UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIBarButtonItem,
+    UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration, UIButtonType, UIColor,
+    UIControlContentHorizontalAlignment, UIControlEvents, UIControlState, UIFont, UIFontWeightBold,
+    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageView, UILabel,
+    UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired, UIModalPresentationStyle,
+    UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate, UIScrollView,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
     UISheetPresentationControllerDetent, UIStackView, UITraitCollection, UITraitEnvironment,
     UITraitUserInterfaceStyle, UIView, UIViewAnimationOptions, UIViewAutoresizing,
     UIViewController,
@@ -48,8 +53,10 @@ use crate::shell::{Shelf, ShellEvent, appearance_color, local_calendar, localize
 use crate::store::Store;
 use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
 
-const INSET: f64 = 28.0;
-const RAIL_HEIGHT: f64 = 92.0;
+// 量自 Apple 图书主页：卡片左缘 32pt，分区标题 22pt，卡片之间隔 16pt。
+const INSET: f64 = 32.0;
+const CARD_GAP: f64 = 16.0;
+const RAIL_HEIGHT: f64 = 80.0;
 const RAIL_GAP: f64 = 14.0;
 const CLOCK_DURATION: f64 = 0.4;
 
@@ -388,7 +395,7 @@ impl HomeController {
             .filter(|(_, books)| !books.is_empty())
             .map(|(heading, _)| heading)
             .collect();
-        // 一整排出现或清空时，下面的内容要整体挪 169pt，卡片级的弹簧接不上，整页交叉淡入淡出。
+        // 一整排出现或清空时，下面的内容要整体挪 152pt，卡片级的弹簧接不上，整页交叉淡入淡出。
         if animate && old_rails.iter().map(|rail| rail.heading).ne(headings) {
             let fade = CATransition::animation();
             fade.setDuration(0.3);
@@ -407,7 +414,7 @@ impl HomeController {
                 let books = books.clone();
                 let previous = disclosure(
                     &tr("Previous"),
-                    &serif_font(24.0, bold),
+                    &serif_font(22.0, bold),
                     &ink,
                     UIControlContentHorizontalAlignment::Leading,
                     move || show_previous(&books, mtm),
@@ -415,14 +422,14 @@ impl HomeController {
                 );
                 place(scroll, &previous, rect(INSET, y, inner, 36.0));
             } else {
-                let title = serif(&tr(heading), 24.0, bold, mtm);
+                let title = serif(&tr(heading), 22.0, bold, mtm);
                 place(scroll, &title, rect(INSET, y, inner, 36.0));
             }
-            let rail = horizontal(rect(0.0, y + 43.0, width, RAIL_HEIGHT), mtm);
-            let card_width = (width * 0.67).clamp(220.0, 310.0);
+            let rail = horizontal(rect(0.0, y + 45.5, width, RAIL_HEIGHT), mtm);
+            let card_width = (width * 0.632).clamp(220.0, 300.0);
             let mut cards = Vec::new();
             for (index, book) in books.iter().enumerate() {
-                let x = INSET + index as f64 * (card_width + RAIL_GAP);
+                let x = INSET + index as f64 * (card_width + CARD_GAP);
                 let (card, cover) = book_card(
                     book,
                     Some((&shelf, heading == "Continue")),
@@ -436,7 +443,7 @@ impl HomeController {
                 rail.addSubview(&card);
                 cards.push((book.id.clone(), card));
             }
-            let rail_width = 2.0 * INSET + books.len() as f64 * (card_width + RAIL_GAP) - RAIL_GAP;
+            let rail_width = 2.0 * INSET + books.len() as f64 * (card_width + CARD_GAP) - CARD_GAP;
             rail.setContentSize(CGSize::new(rail_width, RAIL_HEIGHT));
             let old = old_rails.iter().find(|old| old.heading == heading);
             if let Some(old) = old {
@@ -457,7 +464,7 @@ impl HomeController {
                 view: rail,
                 cards,
             });
-            y += 169.0;
+            y += 152.0;
         }
 
         let goals_y = y;
@@ -1111,37 +1118,75 @@ fn book_card(
     frame: CGRect,
     mtm: MainThreadMarker,
 ) -> (Retained<UIView>, Retained<UIView>) {
-    let card = rounded(frame, 15.0, &UIColor::secondarySystemBackgroundColor(), mtm);
+    // 量自 Apple 图书主页：278×80pt，圆角约 10.5pt。底色是封面本身，色相不变、亮度压到封面的约 0.62 倍
+    // （封面平均亮度 0.58 的卡片是 0.36，0.66 的是 0.43），所以卡片上的字一律用白色。
+    let card = rounded(
+        frame,
+        10.5,
+        &UIColor::colorWithRed_green_blue_alpha(0.36, 0.37, 0.40, 1.0),
+        mtm,
+    );
+    card.setClipsToBounds(true);
     if let Some(image) = book.cover.as_ref().and_then(cover_image)
         && let Some(cg) = unsafe { image.CGImage() }
     {
-        let mut rgba = [0_u8; 4];
-        // The context is dropped before reading the one-pixel buffer it borrows.
+        // 封面缩成 4×2 个色块，拉伸铺满卡片：双线性插值把色块抹成平滑的渐变，代替模糊。
+        let mut rgba = [0_u8; 4 * 2 * 4];
         let context = unsafe {
             CGBitmapContextCreate(
                 rgba.as_mut_ptr().cast(),
-                1,
-                1,
-                8,
                 4,
+                2,
+                8,
+                4 * 4,
                 CGColorSpace::new_device_rgb().as_deref(),
                 1,
             )
         };
         if let Some(context) = context {
             CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-            CGContext::draw_image(Some(&context), rect(0.0, 0.0, 1.0, 1.0), Some(&cg));
-            drop(context);
-            let [red, green, blue, _] = rgba.map(|value| f64::from(value) / 255.0);
-            let tint = UIColor::colorWithRed_green_blue_alpha(red, green, blue, 0.20);
-            card.setBackgroundColor(Some(&tint));
+            CGContext::draw_image(Some(&context), rect(0.0, 0.0, 4.0, 2.0), Some(&cg));
+            // 每块往封面平均色拉一半：只留轻微的明暗起伏，不出现一条条色带。
+            let mean = [0, 1, 2].map(|channel| {
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| f64::from(pixel[channel]))
+                    .sum::<f64>()
+                    / (8.0 * 255.0)
+            });
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let [red, green, blue] = [0, 1, 2]
+                    .map(|channel| (f64::from(pixel[channel]) / 255.0 + mean[channel]) / 2.0);
+                let high = red.max(green).max(blue);
+                let low = red.min(green).min(blue);
+                let lightness = (high + low) / 2.0;
+                let target = (lightness * 0.62).clamp(0.22, 0.46);
+                // 鲜艳的封面也只留一点颜色，白字才压得住。
+                let keep = (0.22 / (high - low).max(1e-6)).min(1.0);
+                for (slot, value) in pixel[..3].iter_mut().zip([red, green, blue]) {
+                    let value = target + (value - lightness) * keep;
+                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            if let Some(wash) = CGBitmapContextCreateImage(Some(&context)) {
+                let wash = UIImage::imageWithCGImage(&wash);
+                let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&wash));
+                view.setFrame(card.bounds());
+                card.addSubview(&view);
+            }
         }
     }
     let width = frame.size.width;
     let reserved = if menu_source.is_some() { 43.0 } else { 0.0 };
-    let cover = cover_view(book, rect(11.0, 11.0, 47.0, 70.0), mtm);
-    center_cover(&cover, 47.0);
+    let cover = cover_view(book, rect(10.0, 9.5, 41.0, 61.0), mtm);
+    center_cover(&cover, 41.0);
     cover.setUserInteractionEnabled(false);
+    // 深色底上阴影看不见，Apple 给封面描了一圈很淡的亮边。
+    // SAFETY: 现做的颜色对象，取它的 CGColor 只是读。
+    let edge = unsafe { UIColor::colorWithWhite_alpha(1.0, 0.25).CGColor() };
+    cover.layer().setBorderColor(Some(&edge));
+    cover.layer().setBorderWidth(0.5);
     let open = button(
         rect(0.0, 0.0, width - reserved, RAIL_HEIGHT),
         open_cover_action(book, &cover),
@@ -1159,36 +1204,57 @@ fn book_card(
             &[(100.0 * book.progress).clamp(0.0, 100.0).round() as usize],
         )
     };
-    let title = label(
+    // 三行字都是 13pt：书名半粗、最多两行、行距 15pt，作者和进度各隔 19pt。字是白色的三档透明度。
+    let text_x = 59.0;
+    let text_width = width - text_x - 50.0;
+    let lines = NSMutableParagraphStyle::new();
+    lines.setMinimumLineHeight(15.0);
+    lines.setMaximumLineHeight(15.0);
+    let title_text = styled(
         &book.title,
-        15.0,
-        unsafe { UIFontWeightSemibold },
-        &UIColor::labelColor(),
-        mtm,
+        &UIFont::systemFontOfSize_weight(13.0, unsafe { UIFontWeightSemibold }),
+        &UIColor::colorWithWhite_alpha(1.0, 1.0),
     );
+    // SAFETY: 段落属性的值是 NSParagraphStyle。
+    unsafe {
+        title_text.addAttribute_value_range(
+            NSParagraphStyleAttributeName,
+            &lines,
+            NSRange::new(0, title_text.length()),
+        );
+    }
+    let title = UILabel::new(mtm);
+    title.setAttributedText(Some(&title_text));
+    title.setNumberOfLines(2);
     title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    place(
-        &open,
-        &title,
-        rect(
-            69.0,
-            if byline.is_empty() { 23.0 } else { 15.0 },
-            width - 115.0,
-            20.0,
-        ),
-    );
+    let title_height = title
+        .sizeThatFits(CGSize::new(text_width, f64::MAX))
+        .height
+        .ceil()
+        .clamp(15.0, 30.0);
+    let rows = if byline.is_empty() { 1.0 } else { 2.0 };
+    let top = (RAIL_HEIGHT - (title_height + rows * 19.0)) / 2.0 + 1.0;
+    place(&open, &title, rect(text_x, top, text_width, title_height));
+    let mut y = top + title_height + 3.0;
     if !byline.is_empty() {
-        let author = label(byline, 13.0, medium(), &UIColor::secondaryLabelColor(), mtm);
-        place(&open, &author, rect(69.0, 36.0, width - 115.0, 18.0));
+        let author = label(
+            byline,
+            13.0,
+            unsafe { UIFontWeightRegular },
+            &UIColor::colorWithWhite_alpha(1.0, 0.75),
+            mtm,
+        );
+        place(&open, &author, rect(text_x, y, text_width, 17.0));
+        y += 19.0;
     }
     let kind = label(
         &progress,
-        12.0,
+        13.0,
         unsafe { UIFontWeightRegular },
-        &UIColor::secondaryLabelColor(),
+        &UIColor::colorWithWhite_alpha(1.0, 0.6),
         mtm,
     );
-    place(&open, &kind, rect(69.0, 57.0, width - 115.0, 18.0));
+    place(&open, &kind, rect(text_x, y, text_width, 17.0));
     let description = if byline.is_empty() {
         localized_fields("{0}, {1}", &[&book.title, &progress])
     } else {
@@ -1205,12 +1271,16 @@ fn book_card(
     open.setMenu(Some(&menu));
     open.setShowsMenuAsPrimaryAction(false);
     let more = UIButton::buttonWithType(UIButtonType::System, mtm);
-    more.setImage_forState(symbol("ellipsis", 17.0).as_deref(), UIControlState::Normal);
-    unsafe { more.setTintColor(Some(&UIColor::labelColor())) };
+    more.setImage_forState(symbol("ellipsis", 15.0).as_deref(), UIControlState::Normal);
+    unsafe { more.setTintColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.85))) };
     more.setMenu(Some(&menu));
     more.setShowsMenuAsPrimaryAction(true);
     accessible(&more, &localized_fields("More for {0}", &[&book.title]));
-    place(&card, &more, rect(width - 46.0, 22.0, 44.0, 48.0));
+    place(
+        &card,
+        &more,
+        rect(width - 46.0, (RAIL_HEIGHT - 48.0) / 2.0, 44.0, 48.0),
+    );
     (card, cover)
 }
 
@@ -1233,7 +1303,7 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
             None,
             rect(
                 INSET,
-                12.0 + index as f64 * 104.0,
+                12.0 + index as f64 * 92.0,
                 width - 2.0 * INSET,
                 RAIL_HEIGHT,
             ),
@@ -1241,7 +1311,7 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
         );
         scroll.addSubview(&card);
     }
-    scroll.setContentSize(CGSize::new(width, books.len() as f64 * 104.0 + 20.0));
+    scroll.setContentSize(CGSize::new(width, books.len() as f64 * 92.0 + 20.0));
     let weak = Weak::from_retained(&sheet);
     let close = action(
         move || {
