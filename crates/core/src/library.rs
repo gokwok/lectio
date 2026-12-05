@@ -48,7 +48,7 @@ pub struct ReadingGoalSettings {
     pub daily_minutes: u16,
     pub yearly_books: u16,
     pub coaching_dismissed: bool,
-    pub coaching_hour: Option<u8>,
+    pub coaching_time: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -572,6 +572,15 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 7 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE reading_goals ADD COLUMN coaching_minute INTEGER NOT NULL
+                     DEFAULT 0 CHECK (coaching_minute BETWEEN 0 AND 59);
+                 PRAGMA user_version = 7;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面几张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -1005,15 +1014,20 @@ impl Library {
     }
 
     pub fn save_reading_goals(&self, settings: ReadingGoalSettings) -> Result<()> {
+        let (hour, minute) = settings
+            .coaching_time
+            .map_or((None, 0), |(hour, minute)| (Some(hour), minute));
         self.db.execute(
             "UPDATE reading_goals SET daily_minutes = ?1, yearly_books = ?2,
-                                      coaching_dismissed = ?3, coaching_hour = ?4
+                                      coaching_dismissed = ?3, coaching_hour = ?4,
+                                      coaching_minute = ?5
              WHERE id = 0",
             params![
                 settings.daily_minutes,
                 settings.yearly_books,
                 settings.coaching_dismissed,
-                settings.coaching_hour
+                hour,
+                minute,
             ],
         )?;
         Ok(())
@@ -1025,15 +1039,17 @@ impl Library {
         local_day: impl Fn(i64) -> ReadingDay,
     ) -> Result<ReadingGoals> {
         let settings = self.db.query_row(
-            "SELECT daily_minutes, yearly_books, coaching_dismissed, coaching_hour
+            "SELECT daily_minutes, yearly_books, coaching_dismissed, coaching_hour, coaching_minute
              FROM reading_goals WHERE id = 0",
             [],
             |row| {
+                let hour: Option<u8> = row.get(3)?;
+                let minute = row.get(4)?;
                 Ok(ReadingGoalSettings {
                     daily_minutes: row.get(0)?,
                     yearly_books: row.get(1)?,
                     coaching_dismissed: row.get(2)?,
-                    coaching_hour: row.get(3)?,
+                    coaching_time: hour.map(|hour| (hour, minute)),
                 })
             },
         )?;

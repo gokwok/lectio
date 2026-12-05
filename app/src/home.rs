@@ -617,7 +617,7 @@ impl HomeController {
             unsafe { dismiss.setTintColor(Some(&secondary)) };
             accessible(&dismiss, "Dismiss Coaching");
             coaching.addSubview(&dismiss);
-            let title = if settings.coaching_hour.is_some() {
+            let title = if settings.coaching_time.is_some() {
                 "Coaching Settings"
             } else {
                 "Turn On in Settings"
@@ -1066,15 +1066,20 @@ define_class!(
     unsafe impl UIPickerViewDataSource for GoalPicker {
         #[unsafe(method(numberOfComponentsInPickerView:))]
         fn components(&self, _picker: &UIPickerView) -> isize {
-            1
+            if matches!(self.ivars(), GoalField::Coaching) {
+                2
+            } else {
+                1
+            }
         }
 
         #[unsafe(method(pickerView:numberOfRowsInComponent:))]
-        fn rows(&self, _picker: &UIPickerView, _component: isize) -> isize {
+        fn rows(&self, _picker: &UIPickerView, component: isize) -> isize {
             match self.ivars() {
                 GoalField::Daily => 1440,
                 GoalField::Yearly => 365,
-                GoalField::Coaching => 25,
+                GoalField::Coaching if component == 0 => 25,
+                GoalField::Coaching => 60,
             }
         }
     }
@@ -1085,7 +1090,7 @@ define_class!(
             &self,
             _picker: &UIPickerView,
             row: isize,
-            _component: isize,
+            component: isize,
         ) -> Option<Retained<NSString>> {
             let value = row + 1;
             let text = match self.ivars() {
@@ -1097,8 +1102,9 @@ define_class!(
                     "{value} {} per year",
                     if value == 1 { "book" } else { "books" }
                 ),
+                GoalField::Coaching if component == 1 => format!("{row:02}"),
                 GoalField::Coaching if row == 0 => "Off".to_string(),
-                GoalField::Coaching => format!("{:02}:00", row - 1),
+                GoalField::Coaching => format!("{:02}:", row - 1),
             };
             Some(NSString::from_str(&text))
         }
@@ -1122,14 +1128,22 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
     );
     picker.setDataSource(Some(ProtocolObject::from_ref(&*source)));
     picker.setDelegate(Some(ProtocolObject::from_ref(&*source)));
-    let selected = match field {
-        GoalField::Daily => settings.daily_minutes as isize - 1,
-        GoalField::Yearly => settings.yearly_books as isize - 1,
-        GoalField::Coaching => settings
-            .coaching_hour
-            .map_or(20, |hour| isize::from(hour) + 1),
-    };
-    picker.selectRow_inComponent_animated(selected, 0, false);
+    match field {
+        GoalField::Daily => {
+            picker.selectRow_inComponent_animated(settings.daily_minutes as isize - 1, 0, false)
+        }
+        GoalField::Yearly => {
+            picker.selectRow_inComponent_animated(settings.yearly_books as isize - 1, 0, false)
+        }
+        GoalField::Coaching => {
+            let (hour, minute) = settings.coaching_time.unwrap_or_else(|| {
+                let local = local_calendar(unix_now());
+                (local.tm_hour as u8, local.tm_min as u8)
+            });
+            picker.selectRow_inComponent_animated(isize::from(hour) + 1, 0, false);
+            picker.selectRow_inComponent_animated(isize::from(minute), 1, false);
+        }
+    }
     root.addSubview(&picker);
 
     let weak = Weak::from_retained(&sheet);
@@ -1147,10 +1161,13 @@ fn show_picker(settings: ReadingGoalSettings, field: GoalField, mtm: MainThreadM
             match field {
                 GoalField::Daily => settings.daily_minutes = (row + 1) as u16,
                 GoalField::Yearly => settings.yearly_books = (row + 1) as u16,
-                GoalField::Coaching => settings.coaching_hour = (row > 0).then(|| (row - 1) as u8),
+                GoalField::Coaching => {
+                    settings.coaching_time = (row > 0)
+                        .then(|| ((row - 1) as u8, picker.selectedRowInComponent(1) as u8));
+                }
             }
             let saved = move || {
-                if matches!(field, GoalField::Coaching) && settings.coaching_hour.is_some() {
+                if matches!(field, GoalField::Coaching) && settings.coaching_time.is_some() {
                     authorize_coaching(settings);
                 } else {
                     emit(ShellEvent::SetReadingGoals(settings));
@@ -1234,7 +1251,7 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let daily = NSString::from_str("reading-goal");
     let streak = NSString::from_str("reading-streak");
-    let Some(hour) = goals.settings.coaching_hour else {
+    let Some((hour, minute)) = goals.settings.coaching_time else {
         center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
             daily, streak,
         ]));
@@ -1261,7 +1278,8 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     };
     let daily_time = NSDateComponents::new();
     daily_time.setHour(hour.into());
-    daily_time.setMinute(0);
+    daily_time.setMinute(minute.into());
+    daily_time.setSecond(0);
     schedule(
         &daily,
         "Make time for your daily reading goal.",
@@ -1272,26 +1290,26 @@ pub(crate) fn schedule_coaching(goals: &ReadingGoals) {
     let now = unix_now();
     let target = i64::from(goals.settings.daily_minutes) * 60;
     let mut date = local_calendar(now);
-    let reminder_hour = if hour == 0 { 1 } else { hour - 1 };
     let completed_today = goals.week_seconds[goals.weekday] >= target;
-    if goals.streak == 0 || (!completed_today && date.tm_hour >= i32::from(reminder_hour)) {
+    date.tm_mday += i32::from(completed_today);
+    date.tm_hour = i32::from((hour + 23) % 24);
+    date.tm_min = i32::from(minute);
+    date.tm_sec = 0;
+    date.tm_isdst = -1;
+    let reminder = unsafe { libc::mktime(&mut date) };
+    if goals.streak == 0 || reminder <= now {
         center.removePendingNotificationRequestsWithIdentifiers(&NSArray::from_retained_slice(&[
             streak,
         ]));
         return;
     }
-    date.tm_mday += i32::from(completed_today);
-    date.tm_hour = i32::from(reminder_hour);
-    date.tm_min = 0;
-    date.tm_sec = 0;
-    date.tm_isdst = -1;
-    unsafe { libc::mktime(&mut date) };
     let date_time = NSDateComponents::new();
     date_time.setYear(date.tm_year as isize + 1900);
     date_time.setMonth(date.tm_mon as isize + 1);
     date_time.setDay(date.tm_mday as isize);
     date_time.setHour(date.tm_hour as isize);
-    date_time.setMinute(0);
+    date_time.setMinute(date.tm_min as isize);
+    date_time.setSecond(0);
     schedule(
         &streak,
         &format!("Keep your {}-day reading streak going.", goals.streak),
