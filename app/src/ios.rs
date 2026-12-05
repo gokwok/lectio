@@ -1,5 +1,6 @@
 //! 两处在运行时改 gpui-pre-ios 内部类的地方，依赖 `=0.3.12` 的类名，升级时必查：
-//! - `GPUIViewController` 没有实现 `prefersStatusBarHidden`，补上它，状态栏才能跟着阅读界面栏一起隐藏。
+//! - `GPUIViewController` 没有实现 `prefersStatusBarHidden` 和 `prefersHomeIndicatorAutoHidden`，补上它们，
+//!   状态栏和底部横条才能跟着阅读界面栏一起隐藏。
 //! - `GPUIIosSceneDelegate` 建的 `CADisplayLink` 没有声明帧率范围，系统只给 60Hz。换掉它的 `renderFrame:`，
 //!   动画进行时向 link 要 80–120Hz，停下后还给系统默认值。
 
@@ -11,10 +12,12 @@ use std::time::Instant;
 use gpui_ios::StatusBarContentStyle;
 use objc2::encode::{Encode, Encoding};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{msg_send, sel};
+use objc2::{MainThreadMarker, msg_send, sel};
+use objc2_ui_kit::{UIApplication, UIViewController, UIWindowScene};
 
 static STATUS_BAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 static STATUS_BAR_LIGHT: AtomicBool = AtomicBool::new(false);
+static HOME_INDICATOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static ANIMATING: AtomicBool = AtomicBool::new(false);
 static RENDER_FRAME: OnceLock<Imp> = OnceLock::new();
 
@@ -54,14 +57,35 @@ pub fn install() {
                 imp,
                 c"B@:".as_ptr(),
             );
-            // 第一帧在建窗口时就画了，那时还没有这个方法，补上后让 UIKit 重新问一次。
+            let imp = std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(
+                prefers_home_indicator_auto_hidden,
+            );
+            objc2::ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                sel!(prefersHomeIndicatorAutoHidden),
+                imp,
+                c"B@:".as_ptr(),
+            );
+            // 第一帧在建窗口时就画了，那时还没有这两个方法，补上后让 UIKit 重新问一次。
+            // 上次关 App 时开着书的话，第一帧就是阅读页，底部横条已经该藏了。
             gpui_ios::ios::set_status_bar_style(if STATUS_BAR_LIGHT.load(Ordering::Relaxed) {
                 StatusBarContentStyle::Light
             } else {
                 StatusBarContentStyle::Dark
             });
+            let mtm = MainThreadMarker::new().expect("install 在主线程调用");
+            for scene in UIApplication::sharedApplication(mtm).connectedScenes() {
+                let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
+                    continue;
+                };
+                for window in scene.windows() {
+                    if let Some(root) = window.rootViewController() {
+                        root.setNeedsUpdateOfHomeIndicatorAutoHidden();
+                    }
+                }
+            }
         },
-        None => eprintln!("lectio: 找不到 GPUIViewController，状态栏无法隐藏"),
+        None => eprintln!("lectio: 找不到 GPUIViewController，状态栏和底部横条无法隐藏"),
     }
 
     let method = AnyClass::get(c"GPUIIosSceneDelegate")
@@ -89,12 +113,23 @@ pub fn set_status_bar(hidden: bool, style: StatusBarContentStyle) {
     }
 }
 
+/// 每帧都可以调用，只有变了才让 UIKit 重新读取 prefersHomeIndicatorAutoHidden。
+pub fn set_home_indicator_hidden(controller: &UIViewController, hidden: bool) {
+    if HOME_INDICATOR_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {
+        controller.setNeedsUpdateOfHomeIndicatorAutoHidden();
+    }
+}
+
 pub fn set_animating(animating: bool) {
     ANIMATING.store(animating, Ordering::Relaxed);
 }
 
 extern "C-unwind" fn prefers_status_bar_hidden(_this: &AnyObject, _cmd: Sel) -> Bool {
     Bool::new(STATUS_BAR_HIDDEN.load(Ordering::Relaxed))
+}
+
+extern "C-unwind" fn prefers_home_indicator_auto_hidden(_this: &AnyObject, _cmd: Sel) -> Bool {
+    Bool::new(HOME_INDICATOR_HIDDEN.load(Ordering::Relaxed))
 }
 
 #[repr(C)]

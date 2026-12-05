@@ -149,6 +149,8 @@ pub struct Chrome {
     pub dark: bool,
     /// Line Guide 开着时的压暗档位，决定“…”菜单里 Line Guide 那一项的样子。
     pub line_guide: Option<Dimming>,
+    /// 只剩书页时（界面栏和面板都收着）让系统自动藏起底部的横条，和 Apple 图书一样。
+    pub home_indicator_hidden: bool,
 }
 
 /// 目录面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新视图。
@@ -360,6 +362,13 @@ pub fn chrome(window: &Window, chrome: Chrome) {
         if previous.is_none_or(|previous| previous.line_guide != chrome.line_guide) {
             views.more.setMenu(Some(&more_menu(chrome.line_guide, mtm)));
         }
+        if let Some(root) = views
+            .metal
+            .window()
+            .and_then(|window| window.rootViewController())
+        {
+            crate::ios::set_home_indicator_hidden(&root, chrome.home_indicator_hidden);
+        }
     });
 }
 
@@ -372,6 +381,9 @@ pub fn restore_shell_appearance() {
     });
     if let Some(window) = window {
         window.setOverrideUserInterfaceStyle(UIUserInterfaceStyle::Unspecified);
+        if let Some(root) = window.rootViewController() {
+            crate::ios::set_home_indicator_hidden(&root, false);
+        }
     }
 }
 

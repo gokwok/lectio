@@ -16,6 +16,7 @@ gpui_ios.workspace = true
 objc2.workspace = true
 objc2-avf-audio.workspace = true
 block2.workspace = true
+dispatch2 = "0.3.1"
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-ui-kit = { workspace = true, features = [
