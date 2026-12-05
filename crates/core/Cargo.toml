@@ -44,5 +44,9 @@ name = "latin_reading"
 harness = false
 
 [[test]]
+name = "window_reading"
+harness = false
+
+[[test]]
 name = "kindle"
 harness = false

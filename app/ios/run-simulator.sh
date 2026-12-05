@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 编译 Lectio 的 iOS 模拟器版，打包成 .app，装进 iPhone 17 Pro Max 模拟器并启动。
-# 用法：app/ios/run-simulator.sh [--release] [要导入的 EPUB、MOBI、AZW 或 AZW3 路径]
+# 编译 Lectio 的 iOS 模拟器版，打包成 .app，装进指定模拟器并启动。
+# 用法：app/ios/run-simulator.sh [--release] [--device UDID] [要导入的图书路径]
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -10,6 +10,11 @@ if [[ "${1:-}" == "--release" ]]; then
     profile=release
     cargo_flags+=(--release)
     shift
+fi
+udid="${LECTIO_SIMULATOR_UDID:-}"
+if [[ "${1:-}" == "--device" ]]; then
+    udid="${2:?--device 需要模拟器的 UDID}"
+    shift 2
 fi
 book="${1:-}"
 if [[ -n "$book" && "$book" != /* ]]; then
@@ -43,11 +48,10 @@ mkdir -p "$app"
 cp "$target_dir/aarch64-apple-ios-sim/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
 cp -R "$root/app/ios/"*.lproj "$app/"
-xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone \
+xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
     --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
 codesign --force --sign - "$app"
 
-udid="${LECTIO_SIMULATOR_UDID:-}"
 if [[ -z "$udid" ]]; then
     udid="$(xcrun simctl list devices -j | python3 -c '
 import json, sys

@@ -24,23 +24,28 @@ const BUTTON_CENTER_X: f32 = 42.0;
 const MORE_BUTTON: f32 = 48.0;
 #[cfg(target_os = "ios")]
 const MORE_CENTER: (f32, f32) = (387.5, 903.5);
-const PROGRESS_X: (f32, f32) = (122.4, 317.0);
 const PROGRESS_Y: f32 = 896.5;
 const PROGRESS_HEIGHT: f32 = 7.0;
 const POSITION_Y: f32 = 916.0;
 
 impl Reader {
+    fn progress_track(&self) -> (f32, f32) {
+        let width = (self.page_width - 245.4).clamp(100.0, 360.0);
+        (
+            (self.page_width - width) / 2.0,
+            (self.page_width + width) / 2.0,
+        )
+    }
+
     fn scrub_bounds(&self) -> Option<Bounds<Pixels>> {
         (self.overlay == super::Overlay::Chrome
             && self.shown_generation == self.generation
             && self.total_pages().is_some_and(|total| total > 1))
         .then(|| {
+            let (start, end) = self.progress_track();
             bounds(
-                point(
-                    px(PROGRESS_X.0),
-                    px(self.page_height - 956.0 + PROGRESS_Y - 22.0),
-                ),
-                size(px(PROGRESS_X.1 - PROGRESS_X.0), px(44.0)),
+                point(px(start), px(self.page_height - 956.0 + PROGRESS_Y - 22.0)),
+                size(px(end - start), px(44.0)),
             )
         })
     }
@@ -73,8 +78,9 @@ impl Reader {
             self.scrub_page = None;
             return true;
         };
-        let center_start = PROGRESS_X.0 + PROGRESS_HEIGHT / 2.0;
-        let center_travel = PROGRESS_X.1 - PROGRESS_X.0 - PROGRESS_HEIGHT;
+        let (start, end) = self.progress_track();
+        let center_start = start + PROGRESS_HEIGHT / 2.0;
+        let center_travel = end - start - PROGRESS_HEIGHT;
         let fraction =
             ((f32::from(event.position.x) - center_start) / center_travel).clamp(0.0, 1.0);
         let page = (fraction * (total - 1) as f32).round() as usize;
@@ -137,31 +143,35 @@ impl Reader {
         let progress = position.map_or(0.0, |(number, total)| {
             (number as f32 - 1.0) / (total as f32 - 1.0).max(1.0)
         });
-        let track = PROGRESS_X.1 - PROGRESS_X.0;
+        let (start, end) = self.progress_track();
+        let track = end - start;
         let bottom = height - 956.0;
 
         div()
             .absolute()
             .inset_0()
             .opacity(presence)
-            .child(
-                centered_line(HEADER_Y, 15.0)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted())
-                    .opacity(1.0 - notice_opacity)
-                    .child(status),
-            )
-            .child(
-                centered_line(HEADER_Y, 15.0)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted())
-                    .opacity(notice_opacity)
-                    .child(notice),
-            )
+            .when(!self.spread, |chrome| {
+                chrome
+                    .child(
+                        centered_line(HEADER_Y, 15.0)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted())
+                            .opacity(1.0 - notice_opacity)
+                            .child(status),
+                    )
+                    .child(
+                        centered_line(HEADER_Y, 15.0)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted())
+                            .opacity(notice_opacity)
+                            .child(notice),
+                    )
+            })
             .child(
                 div()
                     .absolute()
-                    .left(px(PROGRESS_X.0))
+                    .left(px(start))
                     .top(px(bottom + PROGRESS_Y - PROGRESS_HEIGHT / 2.0))
                     .w(px(track))
                     .h(px(PROGRESS_HEIGHT))
@@ -175,12 +185,16 @@ impl Reader {
                             .bg(with_alpha(theme.text, 0.75)),
                     ),
             )
-            .children(position.map(|(number, total)| {
-                centered_line(bottom + POSITION_Y, 15.0)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted())
-                    .child(tr_numbers("{0} of {1}", &[number, total]))
-            }))
+            .children(
+                position
+                    .filter(|_| !self.spread || self.scrub_page.is_some())
+                    .map(|(number, total)| {
+                        centered_line(bottom + POSITION_Y, 15.0)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted())
+                            .child(tr_numbers("{0} of {1}", &[number, total]))
+                    }),
+            )
     }
 }
 

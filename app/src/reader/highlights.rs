@@ -152,7 +152,7 @@ impl Reader {
 
     fn note_marker(&self, first: Rect) -> Rect {
         Rect {
-            x: self.page_width - 15.0,
+            x: self.leaf_width() - 15.0,
             y: first.y + (first.height - 11.0) / 2.0,
             width: 12.0,
             height: 11.0,
@@ -215,9 +215,10 @@ mod actions {
     }
 
     impl Reader {
-        fn highlight_page_at(&self, y: f32) -> Option<(usize, &Page, f32)> {
+        fn highlight_page_at(&self, x: f32, y: f32) -> Option<(usize, &Page, f32, f32)> {
             if !self.scrolling {
-                return Some((self.at.spine, self.page(self.at)?, 0.0));
+                let (at, dx) = self.leaf_at_x(x)?;
+                return Some((at.spine, self.page(at)?, dx, 0.0));
             }
             if !(CONTENT_TOP - SCROLL_FADE..self.page_height - CONTENT_BOTTOM + SCROLL_FADE)
                 .contains(&y)
@@ -228,14 +229,14 @@ mod actions {
                 let page = self.page(at)?;
                 (origin..origin + extent(page))
                     .contains(&y)
-                    .then_some((at.spine, page, origin))
+                    .then_some((at.spine, page, 0.0, origin))
             })
         }
 
         // 与长按钩子一样，x 与 y 是窗口逻辑点。
         pub fn highlight_at(&self, x: f32, y: f32) -> Option<Selection> {
-            let (spine, page, origin) = self.highlight_page_at(y)?;
-            let y = y - origin;
+            let (spine, page, dx, dy) = self.highlight_page_at(x, y)?;
+            let (x, y) = (x - dx, y - dy);
             let contains = |rect: Rect| {
                 (rect.x..=rect.x + rect.width).contains(&x)
                     && (rect.y..=rect.y + rect.height).contains(&y)
@@ -263,7 +264,7 @@ mod actions {
             else {
                 return false;
             };
-            let Some((_, page, origin)) = self.highlight_page_at(y) else {
+            let Some((_, page, dx, origin)) = self.highlight_page_at(x, y) else {
                 return false;
             };
             let Some(mut rect) = highlight_rects(page, selection.range()).min_by(|a, b| {
@@ -273,6 +274,7 @@ mod actions {
             }) else {
                 return false;
             };
+            rect.x += dx;
             rect.y += origin;
             native::highlights::open_palette(&item.saved, rect)
         }

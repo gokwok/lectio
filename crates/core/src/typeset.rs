@@ -73,6 +73,12 @@ pub struct PageLine {
 }
 
 impl Page {
+    pub fn index_at(pages: &[Self], offset: usize) -> usize {
+        pages
+            .partition_point(|page| page.start <= offset)
+            .saturating_sub(1)
+    }
+
     /// 章内字符区间 `start..end` 在这一页上的矩形，每行一个，高度是字体的上下高度。
     pub fn rects(&self, start: usize, end: usize) -> Vec<Rect> {
         self.lines

@@ -9,7 +9,7 @@ use lectio_core::flow::{Block, Locator, load_chapter};
 use lectio_core::selection::{Selection, word_at};
 use lectio_core::typeset::{PageLine, Rect};
 
-use super::{CONTENT_BOTTOM, CONTENT_TOP, Fill, Paint, Position, Press, Reader, SCROLL_FADE};
+use super::{CONTENT_BOTTOM, CONTENT_TOP, Fill, Paint, Press, Reader, SCROLL_FADE};
 use crate::native;
 
 /// 手柄圆点的直径（48px）、竖线的宽（6px），圆点中心离行框上下边 6pt（17–18px）。
@@ -45,38 +45,37 @@ struct Grab {
 }
 
 impl Reader {
-    fn shown_pages(&self) -> Vec<(Position, f32)> {
-        if self.scrolling {
-            self.scroll_pages()
-        } else {
-            vec![(self.at, 0.0)]
-        }
-    }
-
-    /// 屏幕上离 `y` 最近的一行，`spine` 给了时只在那一章里找。返回 spine、行和那一页原点的 y。
-    fn line_near(&self, y: f32, spine: Option<usize>) -> Option<(usize, &PageLine, f32)> {
-        let distance = |(_, line, dy): &(usize, &PageLine, f32)| {
+    /// 手指所在页上离 `y` 最近的一行。Scroll 时在可见的各页都找。
+    fn line_near(&self, x: f32, y: f32, spine: Option<usize>) -> Option<(usize, &PageLine, f32)> {
+        let distance = |(_, line, _, dy): &(usize, &PageLine, f32, f32)| {
             (line.top + dy - y).max(y - line.bottom - dy).max(0.0)
         };
-        self.shown_pages()
+        let leaf = (!self.scrolling)
+            .then(|| self.leaf_at_x(x))
+            .flatten()
+            .map(|(at, _)| at);
+        self.visible_pages()
             .into_iter()
-            .filter(|(at, _)| spine.is_none_or(|spine| spine == at.spine))
-            .filter_map(|(at, dy)| Some((at.spine, self.page(at)?, dy)))
-            .flat_map(|(spine, page, dy)| {
+            .filter(|(at, _, _)| {
+                (self.scrolling || leaf == Some(*at)) && spine.is_none_or(|spine| spine == at.spine)
+            })
+            .filter_map(|(at, dx, dy)| Some((at.spine, self.page(at)?, dx, dy)))
+            .flat_map(|(spine, page, dx, dy)| {
                 page.lines
                     .iter()
                     .filter(|line| line.start < line.end)
-                    .map(move |line| (spine, line, dy))
+                    .map(move |line| (spine, line, dx, dy))
             })
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .map(|(spine, line, dx, _)| (spine, line, dx))
     }
 
     /// 手指下面的那个字。
     fn char_at(&self, x: f32, y: f32) -> Option<Locator> {
-        let (spine, line, _) = self.line_near(y, None)?;
+        let (spine, line, dx) = self.line_near(x, y, None)?;
         let index = line
             .carets
-            .partition_point(|caret| *caret <= x)
+            .partition_point(|caret| *caret <= x - dx)
             .saturating_sub(1)
             .min(line.end - line.start - 1);
         Some(Locator {
@@ -87,7 +86,8 @@ impl Reader {
 
     /// 这一章里离 (x, y) 最近的插入点。
     fn caret_near(&self, spine: usize, x: f32, y: f32) -> Option<usize> {
-        let (_, line, _) = self.line_near(y, Some(spine))?;
+        let (_, line, dx) = self.line_near(x, y, Some(spine))?;
+        let x = x - dx;
         let index = line
             .carets
             .iter()
@@ -99,20 +99,20 @@ impl Reader {
 
     /// 插入点在屏幕上的竖条（宽为 0）。行首行尾相接处，选区的起点算在后一行开头，终点算在前一行末尾。
     fn caret_rect(&self, spine: usize, offset: usize, end: bool) -> Option<Rect> {
-        self.shown_pages()
+        self.visible_pages()
             .into_iter()
-            .filter(|(at, _)| at.spine == spine)
-            .filter_map(|(at, dy)| Some((self.page(at)?, dy)))
-            .flat_map(|(page, dy)| page.lines.iter().map(move |line| (line, dy)))
-            .find(|(line, _)| {
+            .filter(|(at, _, _)| at.spine == spine)
+            .filter_map(|(at, dx, dy)| Some((self.page(at)?, dx, dy)))
+            .flat_map(|(page, dx, dy)| page.lines.iter().map(move |line| (line, dx, dy)))
+            .find(|(line, _, _)| {
                 if end {
                     line.start < offset && offset <= line.end
                 } else {
                     line.start <= offset && offset < line.end
                 }
             })
-            .map(|(line, dy)| Rect {
-                x: line.carets[offset - line.start],
+            .map(|(line, dx, dy)| Rect {
+                x: line.carets[offset - line.start] + dx,
                 y: line.top + dy,
                 width: 0.0,
                 height: line.bottom - line.top,
@@ -123,7 +123,7 @@ impl Reader {
     fn selection_rects(&self, selection: Selection) -> Vec<Rect> {
         let Range { start, end } = selection.range();
         let mut rects = Vec::new();
-        for (at, dy) in self.shown_pages() {
+        for (at, dx, dy) in self.visible_pages() {
             let Some(page) = self
                 .page(at)
                 .filter(|_| at.spine == selection.spine_index())
@@ -151,7 +151,7 @@ impl Reader {
                     line.carets[to - line.start]
                 };
                 rects.push(Rect {
-                    x: x0,
+                    x: x0 + dx,
                     y: line.top + dy,
                     width: x1 - x0,
                     height: line.bottom - line.top,
