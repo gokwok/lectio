@@ -97,6 +97,8 @@ impl Clock {
     }
 }
 
+const BADGE_SIZE: f64 = 35.0;
+
 struct GoalBadge {
     button: Retained<UIButton>,
     progress: Retained<CAShapeLayer>,
@@ -155,30 +157,47 @@ impl HomeController {
         scroll.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
         scroll.setAlwaysBounceVertical(true);
         let badge = UIButton::buttonWithType(UIButtonType::Custom, mtm);
-        badge.setFrame(rect(0.0, 0.0, 44.0, 44.0));
-        let accent = UIColor::systemBlueColor();
+        badge.setFrame(rect(0.0, 0.0, BADGE_SIZE, BADGE_SIZE));
+        // 量自 Apple 图书 iPhone 主页的截图：环外径约 37.7pt、线宽 4pt，和玻璃底同心，底部开口约 90°；
+        // 分钟数约 16pt 圆体粗体居中，目标分钟数约 8pt 粗体落在开口里。颜色取自同一张截图。
+        let accent = appearance_color(
+            UIColor::colorWithRed_green_blue_alpha(0.30, 0.68, 0.83, 1.0),
+            UIColor::colorWithRed_green_blue_alpha(0.35, 0.78, 0.95, 1.0),
+        );
+        let center = BADGE_SIZE / 2.0;
         let ring = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
-            CGPoint::new(22.0, 21.0),
-            17.0,
-            PI * 0.80,
-            PI * 2.20,
+            CGPoint::new(center, center),
+            16.85,
+            PI * 0.75,
+            PI * 2.25,
             true,
         )
         .CGPath();
-        add_arc(&badge, &ring, 3.0, &UIColor::systemFillColor(), 1.0);
-        let progress = add_arc(&badge, &ring, 3.0, &accent, 0.0);
-        let minutes = label("0", 14.0, unsafe { UIFontWeightBold }, &accent, mtm);
+        add_arc(&badge, &ring, 4.0, &UIColor::systemFillColor(), 1.0);
+        let progress = add_arc(&badge, &ring, 4.0, &accent, 0.0);
+        let minutes = label("0", 16.0, unsafe { UIFontWeightBold }, &accent, mtm);
+        let bold = UIFont::systemFontOfSize_weight(16.0, unsafe { UIFontWeightBold });
+        if let Some(rounded) = unsafe { bold.fontDescriptor() }
+            .fontDescriptorWithDesign(unsafe { objc2_ui_kit::UIFontDescriptorSystemDesignRounded })
+        {
+            // SAFETY: 系统字体。
+            unsafe { minutes.setFont(Some(&UIFont::fontWithDescriptor_size(&rounded, 16.0))) };
+        }
         minutes.setTextAlignment(NSTextAlignment::Center);
-        place(&badge, &minutes, rect(0.0, 7.0, 44.0, 20.0));
+        place(&badge, &minutes, rect(0.0, center - 10.0, BADGE_SIZE, 20.0));
         let goal = label(
             "",
-            9.0,
-            unsafe { UIFontWeightSemibold },
+            8.0,
+            unsafe { UIFontWeightBold },
             &UIColor::labelColor(),
             mtm,
         );
         goal.setTextAlignment(NSTextAlignment::Center);
-        place(&badge, &goal, rect(0.0, 23.0, 44.0, 13.0));
+        place(
+            &badge,
+            &goal,
+            rect(0.0, center + 16.2 - 6.0, BADGE_SIZE, 12.0),
+        );
         let allocated = Self::alloc(mtm).set_ivars(HomeState {
             scroll: scroll.clone(),
             badge: GoalBadge {
@@ -215,6 +234,15 @@ impl HomeController {
                 mtm,
             ),
             UIControlEvents::TouchUpInside,
+        );
+        // 只给 frame 时，iOS 26 的导航栏按自己估的尺寸摆玻璃底，环会偏到右下、右边被裁（录屏 19-50-55）。
+        // 导航栏在自定义视图四周各加约 4.5pt，35pt 见方时玻璃底才是和账户按钮一样的 44pt 正圆，环和它同心。
+        objc2_ui_kit::NSLayoutConstraint::activateConstraints(
+            &NSArray::from_retained_slice(&[
+                badge.widthAnchor().constraintEqualToConstant(BADGE_SIZE),
+                badge.heightAnchor().constraintEqualToConstant(BADGE_SIZE),
+            ]),
+            mtm,
         );
         let ring = UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &badge);
         let account = UIBarButtonItem::initWithImage_menu(

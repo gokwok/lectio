@@ -13,7 +13,7 @@ use gpui_ios::StatusBarContentStyle;
 use objc2::encode::{Encode, Encoding};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_ui_kit::{UIApplication, UIViewController, UIWindowScene};
+use objc2_ui_kit::{UIApplication, UIColor, UIViewController, UIWindowScene};
 
 static STATUS_BAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 static STATUS_BAR_LIGHT: AtomicBool = AtomicBool::new(false);
@@ -55,6 +55,21 @@ pub fn take_frame_log() -> Vec<FrameSample> {
 
 /// 要在主窗口建好之后调用：`GPUIViewController` 在第一次建窗口时才注册。
 pub fn install() {
+    // GPUI 一建好窗口就让它可见，第一帧还没画时窗口和 Metal 视图都没有底色，系统撤下白色启动屏时淡进的是黑色，
+    // 看起来像闪了一下。先涂上和 LaunchScreen.storyboard 一样的 systemBackground。
+    let mtm = MainThreadMarker::new().expect("install 在主线程调用");
+    for scene in UIApplication::sharedApplication(mtm).connectedScenes() {
+        let Some(scene) = scene.downcast_ref::<UIWindowScene>() else {
+            continue;
+        };
+        for window in scene.windows() {
+            let background = UIColor::systemBackgroundColor();
+            window.setBackgroundColor(Some(&background));
+            if let Some(view) = window.rootViewController().and_then(|root| root.view()) {
+                view.setBackgroundColor(Some(&background));
+            }
+        }
+    }
     match AnyClass::get(c"GPUIViewController") {
         Some(class) => unsafe {
             let imp = std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel) -> Bool, Imp>(
