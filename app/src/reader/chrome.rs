@@ -5,15 +5,14 @@ use gpui::{
     TouchPhase, bounds, div, point, prelude::*, px, rgb, size,
 };
 
-use lectio_core::flow::Locator;
 #[cfg(target_os = "ios")]
-use lectio_core::library::bookmark_date;
+use crate::localization::tr;
+use crate::localization::tr_numbers;
+use lectio_core::flow::Locator;
 
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
 use super::{FONT_SIZES, Guide, Overlay};
-#[cfg(target_os = "ios")]
-use crate::theme::{DARK_THEMES, THEMES};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -118,8 +117,8 @@ impl Reader {
             .map_or(0, |(pages, page)| pages.saturating_sub(page + 1));
         let status: SharedString = match left {
             0 => self.title.clone(),
-            1 => "1 page left in chapter".into(),
-            n => format!("{n} pages left in chapter").into(),
+            1 => tr_numbers("{0} page left in chapter", &[left]).into(),
+            n => tr_numbers("{0} pages left in chapter", &[n]).into(),
         };
         // 书签提示和"还剩几页"在同一处交叉淡入淡出：进来、离开各用 FADE，中间停 NOTICE。
         let (notice, notice_opacity) = match &self.notice {
@@ -180,10 +179,7 @@ impl Reader {
                 centered_line(bottom + POSITION_Y, 15.0)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted())
-                    .child(crate::localization::tr_numbers(
-                        "{0} of {1}",
-                        &[number, total],
-                    ))
+                    .child(tr_numbers("{0} of {1}", &[number, total]))
             }))
     }
 }
@@ -257,7 +253,12 @@ impl Reader {
                 }
                 crate::native::close_customize();
             }
-            Event::SystemDark(dark) => self.system_dark = dark,
+            Event::DeviceAppearanceChanged
+                if self.appearance != lectio_core::library::Appearance::MatchDevice =>
+            {
+                return;
+            }
+            Event::DeviceAppearanceChanged => {}
             // 低于这个亮度算周围暗。自动亮度在室内灯光下通常停在四成以上，关灯后落到两成以下。
             Event::Brightness(brightness) => self.surroundings_dark = brightness < 0.3,
             // 开启时引导条停在版心里第一行（录屏第 18 秒）。
@@ -266,7 +267,7 @@ impl Reader {
                     let guide = Guide::At(start);
                     self.guide = Some(guide);
                     self.guide_toggled = (Instant::now(), guide);
-                    self.notice = Some(("Line Guide: On".into(), Instant::now()));
+                    self.notice = Some((tr("Line Guide: On").into(), Instant::now()));
                     crate::native::light_impact();
                     self.save_settings();
                 }
@@ -278,7 +279,7 @@ impl Reader {
             Event::LineGuideOff => {
                 if let Some(guide) = self.guide.take() {
                     self.guide_toggled = (Instant::now(), guide);
-                    self.notice = Some(("Line Guide: Off".into(), Instant::now()));
+                    self.notice = Some((tr("Line Guide: Off").into(), Instant::now()));
                     crate::native::light_impact();
                     self.save_settings();
                 }
@@ -366,7 +367,10 @@ impl Reader {
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::Chrome);
             }
-            Event::CloseBook => cx.emit(super::CloseBook),
+            Event::CloseBook => {
+                crate::native::restore_shell_appearance();
+                cx.emit(super::CloseBook);
+            }
             Event::CurlBegan => self.curl_began(),
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
             Event::PageTap(x, y) => self.tap(x, y, cx),
@@ -378,8 +382,7 @@ impl Reader {
     /// 目录面板要显示的全部内容。
     pub(super) fn native_contents(&self) -> crate::native::Contents {
         use crate::native::{BookmarkCard, Chapter, Contents, HighlightCard};
-        let now = super::unix_now();
-        let utc_offset = local_utc_offset(now);
+        let calendar = objc2_foundation::NSCalendar::autoupdatingCurrentCalendar();
         let chapters = self
             .toc
             .iter()
@@ -404,7 +407,7 @@ impl Reader {
             let page = self.page_number(target);
             BookmarkCard {
                 title,
-                date: bookmark_date(created_at, now, utc_offset),
+                date: bookmark_date(created_at, &calendar),
                 page,
                 target,
             }
@@ -452,7 +455,7 @@ impl Reader {
             page_turn: self.page_turn,
             dots,
             theme: self.restyle.map_or(self.theme, |(_, index)| index),
-            themes: if self.night() { &DARK_THEMES } else { &THEMES },
+            themes: self.palette,
             starred: std::array::from_fn(|index| {
                 self.customizations[index] != super::plain_customization()
             }),
@@ -527,17 +530,26 @@ impl Reader {
     }
 }
 
-/// 本地时间比 UTC 快的秒数，书签卡片上的“Today”按本地日历算。标准库没有时区，直接问 C 库；
-/// Apple 平台的 localtime_r 线程安全。
 #[cfg(target_os = "ios")]
-fn local_utc_offset(now: i64) -> i64 {
-    let time: libc::time_t = now;
-    // SAFETY: localtime_r 只写入传进去的 tm；全零的 tm 是合法的初值。
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&time, &mut local) }.is_null() {
-        return 0;
+fn bookmark_date(created_at: i64, calendar: &objc2_foundation::NSCalendar) -> String {
+    use objc2_foundation::{NSDate, NSInteger, NSString};
+    let date = NSDate::dateWithTimeIntervalSince1970(created_at as f64);
+    if calendar.isDateInToday(&date) {
+        return tr("Today");
     }
-    local.tm_gmtoff
+    if calendar.isDateInYesterday(&date) {
+        return tr("Yesterday");
+    }
+    // NSDateFormatterMediumStyle (2) and NSDateFormatterNoStyle (0).
+    let formatted: objc2::rc::Retained<NSString> = unsafe {
+        objc2::msg_send![
+            objc2::class!(NSDateFormatter),
+            localizedStringFromDate: &*date,
+            dateStyle: 2 as NSInteger,
+            timeStyle: 0 as NSInteger
+        ]
+    };
+    formatted.to_string()
 }
 
 pub(super) fn with_alpha(color: u32, alpha: f32) -> Rgba {

@@ -342,11 +342,20 @@ mod actions {
                     self.set_overlay(Overlay::Search);
                 }
                 SelectionAction::Copy | SelectionAction::Share => {
-                    let author = author.map(|name| format!("\n{name}")).unwrap_or_default();
-                    let excerpt = format!(
-                        "“{text}”\n\nExcerpt From\n{}{author}\nThis material may be protected by copyright.",
-                        self.title
-                    );
+                    let key = if author.is_some() {
+                        "“{0}”\n\nExcerpt From\n{1}\n{2}\nThis material may be protected by copyright."
+                    } else {
+                        "“{0}”\n\nExcerpt From\n{1}\nThis material may be protected by copyright."
+                    };
+                    let excerpt: String = crate::localization::tr(key)
+                        .split_inclusive('}')
+                        .flat_map(|part| match part.rsplit_once('{') {
+                            Some((prefix, "0}")) => [prefix, &text],
+                            Some((prefix, "1}")) => [prefix, &self.title],
+                            Some((prefix, "2}")) => [prefix, author.as_deref().unwrap_or("")],
+                            _ => [part, ""],
+                        })
+                        .collect();
                     if matches!(action, SelectionAction::Copy) {
                         native::highlights::copy(&excerpt);
                     } else {
