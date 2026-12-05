@@ -274,6 +274,7 @@ impl LibraryList {
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
     /// 多选态下已经不在这一页的书从选中里去掉。
     pub fn show(&self, shelf: Rc<Shelf>) {
+        let before = self.source.with_books(|books| books.to_vec());
         let mut current = self.source.ivars().shelf.borrow_mut();
         let previous = current.replace(shelf.clone());
         drop(current);
@@ -308,6 +309,9 @@ impl LibraryList {
         if books_unchanged {
             return;
         }
+        let same_layout = previous
+            .as_ref()
+            .is_some_and(|previous| previous.view == shelf.view && previous.sort == shelf.sort);
         if previous.is_none_or(|previous| previous.view != shelf.view) {
             self.lay_out(shelf.view);
         }
@@ -319,7 +323,58 @@ impl LibraryList {
         }
         self.source.update_chrome();
         self.empty.setHidden(!ids.is_empty());
-        self.grid.reloadData();
+        let removed: Vec<usize> = (0..before.len())
+            .filter(|&index| !ids.contains(&before[index].id))
+            .collect();
+        let inserted: Vec<usize> = (0..ids.len())
+            .filter(|&index| !before.iter().any(|book| book.id == ids[index]))
+            .collect();
+        let kept_before = before
+            .iter()
+            .map(|book| &book.id)
+            .filter(|id| ids.contains(id));
+        let kept_after = ids
+            .iter()
+            .filter(|id| before.iter().any(|book| &book.id == *id));
+        // 增删书时让格子用系统的插入、删除动画让位；顺序变了或网格还没算过行数（数目对不上）就整体重载，
+        // 不然 performBatchUpdates 会因前后数目不符直接崩。
+        let animate = same_layout
+            && self.grid.window().is_some()
+            && (!removed.is_empty() || !inserted.is_empty())
+            && kept_before.eq(kept_after)
+            && self.grid.numberOfItemsInSection(0) == before.len() as NSInteger;
+        if !animate {
+            self.grid.reloadData();
+            return;
+        }
+        let paths = |indices: &[usize]| {
+            let paths: Vec<Retained<NSIndexPath>> = indices
+                .iter()
+                .map(|&index| NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0))
+                .collect();
+            NSArray::from_retained_slice(&paths)
+        };
+        let changed: Vec<usize> = (0..ids.len())
+            .filter(|&index| {
+                self.source.with_books(|books| {
+                    before
+                        .iter()
+                        .find(|book| book.id == books[index].id)
+                        .is_some_and(|book| book != &books[index])
+                })
+            })
+            .collect();
+        let grid = self.grid.clone();
+        let (gone, new) = (paths(&removed), paths(&inserted));
+        let updates = RcBlock::new(move || {
+            grid.deleteItemsAtIndexPaths(&gone);
+            grid.insertItemsAtIndexPaths(&new);
+        });
+        self.grid
+            .performBatchUpdates_completion(Some(&updates), None);
+        if !changed.is_empty() {
+            self.grid.reconfigureItemsAtIndexPaths(&paths(&changed));
+        }
     }
 
     fn lay_out(&self, view: LibraryView) {
