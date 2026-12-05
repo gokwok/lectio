@@ -164,9 +164,11 @@ impl HomeController {
             UIColor::colorWithRed_green_blue_alpha(0.30, 0.68, 0.83, 1.0),
             UIColor::colorWithRed_green_blue_alpha(0.35, 0.78, 0.95, 1.0),
         );
+        // 导航栏给 35pt 的视图配的玻璃底宽约 44.3pt，视图落在它正中偏左 0.5pt（真机截图量得），内容整体右移补回。
+        let nudge = 0.5;
         let center = BADGE_SIZE / 2.0;
         let ring = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
-            CGPoint::new(center, center),
+            CGPoint::new(center + nudge, center),
             16.85,
             PI * 0.75,
             PI * 2.25,
@@ -176,7 +178,9 @@ impl HomeController {
         add_arc(&badge, &ring, 4.0, &UIColor::systemFillColor(), 1.0);
         let progress = add_arc(&badge, &ring, 4.0, &accent, 0.0);
         let minutes = label("0", 16.0, unsafe { UIFontWeightBold }, &accent, mtm);
-        let bold = UIFont::systemFontOfSize_weight(16.0, unsafe { UIFontWeightBold });
+        // 等宽数字："1" 的笔画落在字框正中，不会看着偏右。
+        let bold =
+            UIFont::monospacedDigitSystemFontOfSize_weight(16.0, unsafe { UIFontWeightBold });
         if let Some(rounded) = unsafe { bold.fontDescriptor() }
             .fontDescriptorWithDesign(unsafe { objc2_ui_kit::UIFontDescriptorSystemDesignRounded })
         {
@@ -184,7 +188,11 @@ impl HomeController {
             unsafe { minutes.setFont(Some(&UIFont::fontWithDescriptor_size(&rounded, 16.0))) };
         }
         minutes.setTextAlignment(NSTextAlignment::Center);
-        place(&badge, &minutes, rect(0.0, center - 10.0, BADGE_SIZE, 20.0));
+        place(
+            &badge,
+            &minutes,
+            rect(nudge, center - 10.0, BADGE_SIZE, 20.0),
+        );
         let goal = label(
             "",
             8.0,
@@ -196,7 +204,7 @@ impl HomeController {
         place(
             &badge,
             &goal,
-            rect(0.0, center + 16.2 - 6.0, BADGE_SIZE, 12.0),
+            rect(nudge, center + 16.2 - 6.0, BADGE_SIZE, 12.0),
         );
         let allocated = Self::alloc(mtm).set_ivars(HomeState {
             scroll: scroll.clone(),
