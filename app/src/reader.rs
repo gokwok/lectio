@@ -73,6 +73,7 @@ const TURN_SPRING: SpringConfig = SpringConfig::new(500.0, 43.8, 1.0);
 const FADE: Duration = Duration::from_millis(220);
 /// 状态提示（Bookmark: Added、Line Guide: On）显现多久才开始淡出，量自录屏第 17.6–20.7 秒。
 const NOTICE: Duration = Duration::from_millis(3000);
+const BACK_TIMEOUT: Duration = Duration::from_secs(8);
 /// 换主题时正文先淡出、空一会儿、再以新主题淡入，量自录屏第 52.3–52.8 秒（清单 P14）。
 const RESTYLE_OUT: Duration = Duration::from_millis(100);
 const RESTYLE_GAP: Duration = Duration::from_millis(150);
@@ -185,6 +186,8 @@ struct Scroll {
     /// 每秒多少点，正数朝书的后面走。
     velocity: f32,
     last_frame: Instant,
+    /// 跳转后停在目标行，等正文再次滚动才恢复章末页码估算和回弹。
+    positioned: bool,
 }
 
 struct ChapterLayout {
@@ -236,6 +239,8 @@ pub struct Reader {
     overlay: Overlay,
     overlay_from: Overlay,
     overlay_changed: Instant,
+    scrub_page: Option<usize>,
+    back: Option<(Locator, Task<()>)>,
     theme: usize,
     /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
     restyle: Option<(Instant, usize)>,
@@ -383,12 +388,15 @@ impl Reader {
                 y: 0.0,
                 velocity: 0.0,
                 last_frame: now,
+                positioned: false,
             },
             page_width: 440.0,
             page_height: 956.0,
             overlay: Overlay::None,
             overlay_from: Overlay::None,
             overlay_changed: now,
+            scrub_page: None,
+            back: None,
             theme,
             restyle: None,
             font_step,
@@ -589,6 +597,9 @@ impl Reader {
     /// 读到了哪里，界面栏、目录和页脚的页码照它：翻页时是当前页的开头；Scroll 时是版心顶上那一行，
     /// 版心里已经露出这一章的最后一行时算读到了章末，“还剩几页”归零，读到书末时页码等于总页数。
     fn reading_at(&self) -> Locator {
+        if !self.scrolling || self.scroll.positioned {
+            return self.anchor;
+        }
         let spine = self.anchor.spine_index;
         let last = self.pages(spine).and_then(|pages| {
             pages
@@ -597,7 +608,7 @@ impl Reader {
                 .iter()
                 .rfind(|line| line.start < line.end)
         });
-        let Some(last) = last.filter(|_| self.scrolling) else {
+        let Some(last) = last else {
             return self.anchor;
         };
         let shown = self
@@ -643,15 +654,35 @@ impl Reader {
         }
     }
 
-    /// 跳到书里某处。那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
-    fn jump_to(&mut self, locator: Locator) {
+    fn jump_to(&mut self, locator: Locator, cx: &mut Context<Self>) {
+        if locator != self.anchor {
+            let timeout = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BACK_TIMEOUT).await;
+                let _ = this.update(cx, |reader, cx| {
+                    reader.back = None;
+                    cx.notify();
+                });
+            });
+            self.back = Some((self.anchor, timeout));
+        }
+        self.relocate(locator);
+    }
+
+    /// 那一章还没排好时先停在它的第一页，排好后 `accept` 按 `anchor` 找准页。
+    fn relocate(&mut self, locator: Locator) {
         // 跳走了，跳之前记着的点按不再翻。
         self.waiting.clear();
+        #[cfg(target_os = "ios")]
+        self.clear_queued_curls();
+        self.mark = None;
+        self.scrub_page = None;
+        self.turn.drag = None;
         self.anchor = locator;
         self.place();
         self.turn.offset = 0.0;
         self.turn.velocity = 0.0;
         self.turn.settling = false;
+        self.turn.faded_from = None;
         self.save_progress();
     }
 
@@ -665,6 +696,7 @@ impl Reader {
         self.at = Position { spine, page };
         self.scroll.y = y;
         self.scroll.velocity = 0.0;
+        self.scroll.positioned = true;
     }
 
     /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
@@ -714,6 +746,7 @@ impl Reader {
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
         self.generation += 1;
         self.waiting.clear();
+        self.scrub_page = None;
         let generation = self.generation;
         let spine_count = self.chapters.len();
         let first = self.anchor.spine_index;
@@ -876,6 +909,7 @@ impl Reader {
         self.overlay_from = self.overlay;
         self.overlay = overlay;
         self.overlay_changed = Instant::now();
+        self.scrub_page = None;
         // 菜单收起的空隙里按下、面板出来后才抬起的触摸不再算点按，否则它会把 overlay 改回 None，
         // 面板开着却不再刷新（模拟器上点完 Search Book 立刻点搜索框时遇到过）。
         if overlay.is_sheet() {
@@ -947,6 +981,7 @@ impl Reader {
         };
         self.go_to(next);
         self.mark = None;
+        self.back = None;
         // 往回翻时引导条接着读的顺序停在上一页的末行。
         if !forward
             && self.guide.is_some()
@@ -1054,6 +1089,8 @@ impl Reader {
         let shift =
             (bottom - (self.page_height - CONTENT_BOTTOM)).max(0.0) + (top - CONTENT_TOP).min(0.0);
         if self.scrolling && shift != 0.0 {
+            self.back = None;
+            self.scroll.positioned = false;
             self.scroll.y += shift;
             self.scroll.velocity = 0.0;
             self.wrap_scroll();
@@ -1195,7 +1232,16 @@ impl Reader {
 
     /// 手指拖着正文走 `delta` 点（正数朝书的后面）。越过书的两头时照 UIScrollView 越拉越紧。
     fn drag_scroll(&mut self, delta: f32) {
-        let over = self.overscroll().abs();
+        if delta == 0.0 {
+            return;
+        }
+        self.back = None;
+        let over = if self.scroll.positioned {
+            0.0
+        } else {
+            self.overscroll().abs()
+        };
+        self.scroll.positioned = false;
         let height = self.page_height;
         let tension = if over > 0.0 {
             0.55 * ((height - over).max(0.0) / height).powi(2)
@@ -1216,6 +1262,9 @@ impl Reader {
         self.scroll.last_frame = now;
         if self.turn.drag.is_some() {
             return true;
+        }
+        if self.scroll.positioned || self.scrub_page.is_some() {
+            return false;
         }
         let over = self.overscroll();
         if over != 0.0 {
@@ -1280,6 +1329,10 @@ impl Reader {
     fn touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) {
         let now = Instant::now();
         let x = f32::from(event.position.x);
+        if self.scrub_touch(event, cx) {
+            cx.notify();
+            return;
+        }
         match event.phase {
             TouchPhase::Started => {
                 // 目录、设置和搜索面板只由原生事件开关（`on_native`）。菜单收起到面板盖住页面之间有一小段空隙，
@@ -1405,7 +1458,7 @@ impl Reader {
                     self.long_press(Press::Ended, event.position);
                 } else if !drag.moved {
                     if !drag.stopped {
-                        self.tap(drag.start_x, drag.start_y);
+                        self.tap(drag.start_x, drag.start_y, cx);
                     }
                 } else if self.scrolling {
                     // 松手时手指的速度原样交给惯性滚动（手指往上推，正文朝书的后面走）。
@@ -1489,7 +1542,7 @@ impl Reader {
     /// （录屏没有演示 Scroll，照 Apple 图书滚动时不按页翻的做法）。
     /// Line Guide 开着时按 Apple 的说明（录屏看不到手指）：点引导条上面或左页边，引导条上移一行；
     /// 点下面或右页边，下移一行；点在引导条上，显示或收起界面栏。界面栏不因此收起（录屏第 19.7–21.7 秒）。
-    fn tap(&mut self, x: f32, y: f32) {
+    fn tap(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         // 选区开着时点哪里都只是去掉选区（录屏第 100.5–103.5 秒）；点在高亮上出它的颜色条，不翻页。
         #[cfg(target_os = "ios")]
         if self.selecting.is_some() {
@@ -1502,8 +1555,7 @@ impl Reader {
         }
         // 书内链接（目录页的章名、注释号）点了就跳过去，各种翻页方式都一样（Apple 图书也是）。
         if let Some(locator) = self.link_at(x, y) {
-            self.mark = None;
-            self.jump_to(locator);
+            self.jump_to(locator, cx);
             return;
         }
         if let Some((top, bottom)) = self.guided_band() {
@@ -1693,7 +1745,6 @@ impl Reader {
         let Some(page) = self.page(at) else {
             return paint;
         };
-        let theme = self.theme();
         for image in &page.images {
             let Some(decoded) = self
                 .images
@@ -1735,28 +1786,33 @@ impl Reader {
             paint.extend(self.band_paint(page, &band, 0.0, veil));
         }
         if folio > 0.0 {
-            let muted = Rgba {
-                a: folio,
-                ..theme.muted()
-            };
-            let number = self
-                .page_number(Locator {
-                    spine_index: at.spine,
-                    char_offset: page.start,
-                })
-                .map(|number| number.to_string());
-            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
-                let Some(text) = text else {
-                    continue;
-                };
-                paint.extend(centered_glyphs(
-                    &text,
-                    center_y,
-                    self.page_width,
-                    muted,
-                    window,
-                ));
-            }
+            let number = self.page_number(Locator {
+                spine_index: at.spine,
+                char_offset: page.start,
+            });
+            paint.extend(self.folio_paint(folio, number, window));
+        }
+        paint
+    }
+
+    fn folio_paint(&self, opacity: f32, number: Option<usize>, window: &Window) -> Vec<Paint> {
+        let muted = Rgba {
+            a: opacity,
+            ..self.theme().muted()
+        };
+        let header = self
+            .notice
+            .as_ref()
+            .map_or(&self.title, |(notice, _)| notice);
+        let mut paint = centered_glyphs(header, HEADER_Y, self.page_width, muted, window);
+        if let Some(number) = number {
+            paint.extend(centered_glyphs(
+                &number.to_string(),
+                FOLIO_Y,
+                self.page_width,
+                muted,
+                window,
+            ));
         }
         paint
     }
@@ -1928,21 +1984,11 @@ impl Reader {
                     gpui::linear_color_stop(clear, 1.0),
                 ))
         };
-        let mut folio_paint = Vec::new();
-        if folio > 0.0 {
-            let muted = Rgba {
-                a: folio,
-                ..self.theme().muted()
-            };
-            let number = self
-                .page_number(self.reading_at())
-                .map(|number| number.to_string());
-            for (text, center_y) in [(Some(self.title.to_string()), HEADER_Y), (number, FOLIO_Y)] {
-                if let Some(text) = text {
-                    folio_paint.extend(centered_glyphs(&text, center_y, width, muted, window));
-                }
-            }
-        }
+        let folio_paint = if folio > 0.0 {
+            self.folio_paint(folio, self.page_number(self.reading_at()), window)
+        } else {
+            Vec::new()
+        };
         div()
             .absolute()
             .size_full()
@@ -2028,10 +2074,14 @@ impl Render for Reader {
         let turning = turning || faded.is_some();
         let fading = now.duration_since(self.overlay_changed) < FADE
             || now.duration_since(self.guide_toggled.0) < FADE;
-        let noticing = self
+        if self
             .notice
             .as_ref()
-            .is_some_and(|(_, since)| now.duration_since(*since) < NOTICE + FADE)
+            .is_some_and(|(_, since)| now.duration_since(*since) >= NOTICE + FADE)
+        {
+            self.notice = None;
+        }
+        let noticing = self.notice.is_some()
             || self
                 .font_changed
                 .is_some_and(|since| now.duration_since(since) < NOTICE + FADE);

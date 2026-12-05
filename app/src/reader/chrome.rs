@@ -1,8 +1,10 @@
 use std::time::Instant;
 
-use gpui::{FontWeight, IntoElement, Rgba, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, Context, FontWeight, IntoElement, Pixels, Rgba, SharedString, TouchDragEvent,
+    TouchPhase, bounds, div, point, prelude::*, px, rgb, size,
+};
 
-#[cfg(target_os = "ios")]
 use lectio_core::flow::Locator;
 #[cfg(target_os = "ios")]
 use lectio_core::library::bookmark_date;
@@ -25,9 +27,82 @@ const MORE_BUTTON: f32 = 48.0;
 const MORE_CENTER: (f32, f32) = (387.5, 903.5);
 const PROGRESS_X: (f32, f32) = (122.4, 317.0);
 const PROGRESS_Y: f32 = 896.5;
+const PROGRESS_HEIGHT: f32 = 7.0;
 const POSITION_Y: f32 = 916.0;
 
 impl Reader {
+    fn scrub_bounds(&self) -> Option<Bounds<Pixels>> {
+        (self.overlay == super::Overlay::Chrome
+            && self.shown_generation == self.generation
+            && self.total_pages().is_some_and(|total| total > 1))
+        .then(|| {
+            bounds(
+                point(
+                    px(PROGRESS_X.0),
+                    px(self.page_height - 956.0 + PROGRESS_Y - 22.0),
+                ),
+                size(px(PROGRESS_X.1 - PROGRESS_X.0), px(44.0)),
+            )
+        })
+    }
+
+    pub(super) fn scrub_touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) -> bool {
+        if event.phase == TouchPhase::Started {
+            if self.turn.drag.is_some()
+                || !self
+                    .scrub_bounds()
+                    .is_some_and(|area| area.contains(&event.position))
+            {
+                return false;
+            }
+            #[cfg(target_os = "ios")]
+            {
+                crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
+                self.clear_selection();
+                self.clear_queued_curls();
+            }
+            self.scroll.velocity = 0.0;
+        } else if self.scrub_page.is_none() {
+            return false;
+        }
+
+        if event.phase == TouchPhase::Cancelled {
+            self.scrub_page = None;
+            return true;
+        }
+        let Some(total) = self.total_pages() else {
+            self.scrub_page = None;
+            return true;
+        };
+        let center_start = PROGRESS_X.0 + PROGRESS_HEIGHT / 2.0;
+        let center_travel = PROGRESS_X.1 - PROGRESS_X.0 - PROGRESS_HEIGHT;
+        let fraction =
+            ((f32::from(event.position.x) - center_start) / center_travel).clamp(0.0, 1.0);
+        let page = (fraction * (total - 1) as f32).round() as usize;
+        if event.phase != TouchPhase::Ended {
+            self.scrub_page = Some(page + 1);
+            return true;
+        }
+
+        self.scrub_page = None;
+        let mut index = page;
+        for (spine_index, starts) in self.folios.iter().enumerate() {
+            let Some(starts) = starts else { break };
+            if let Some(&char_offset) = starts.get(index) {
+                self.jump_to(
+                    Locator {
+                        spine_index,
+                        char_offset,
+                    },
+                    cx,
+                );
+                break;
+            }
+            index -= starts.len();
+        }
+        true
+    }
+
     /// 界面栏里 GPUI 画的部分：顶上的状态文字，底下的进度条和页码。按钮是原生的（`native_chrome`）。
     pub(super) fn render_chrome(
         &self,
@@ -57,7 +132,8 @@ impl Reader {
             None => (SharedString::default(), 0.0),
         };
         let position = self
-            .page_number(reading)
+            .scrub_page
+            .or_else(|| self.page_number(reading))
             .zip(self.total_pages())
             .map(|(number, total)| (number, total, format!("{number} of {total}")));
         let progress = position.as_ref().map_or(0.0, |(number, total, _)| {
@@ -88,15 +164,15 @@ impl Reader {
                 div()
                     .absolute()
                     .left(px(PROGRESS_X.0))
-                    .top(px(bottom + PROGRESS_Y - 3.5))
+                    .top(px(bottom + PROGRESS_Y - PROGRESS_HEIGHT / 2.0))
                     .w(px(track))
-                    .h(px(7.0))
+                    .h(px(PROGRESS_HEIGHT))
                     .rounded_full()
                     .bg(with_alpha(theme.text, 0.08))
                     .child(
                         div()
                             .h_full()
-                            .w(px(7.0 + (track - 7.0) * progress))
+                            .w(px(PROGRESS_HEIGHT + (track - PROGRESS_HEIGHT) * progress))
                             .rounded_full()
                             .bg(with_alpha(theme.text, 0.75)),
                     ),
@@ -122,6 +198,7 @@ impl Reader {
                 | Event::PagePress(..)
                 | Event::Jump(..)
                 | Event::OpenHit(..)
+                | Event::ReturnFromJump
         ) {
             crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
         }
@@ -208,9 +285,15 @@ impl Reader {
                 }
             }
             Event::Jump(target) => {
-                self.jump_to(target);
+                self.jump_to(target, cx);
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
+            }
+            Event::ReturnFromJump => {
+                if let Some((locator, _)) = self.back.take() {
+                    self.clear_selection();
+                    self.relocate(locator);
+                }
             }
             Event::DeleteBookmarks(locators) => {
                 match self.library.remove_bookmarks(&self.book_id, &locators) {
@@ -266,7 +349,7 @@ impl Reader {
             Event::ClearRecentSearches => self.search.recent.clear(),
             // 录屏里没点过结果：照系统的做法关面板、跳到那一页、把命中标出来，再开面板时查询和结果还在。
             Event::OpenHit(target, end) => {
-                self.jump_to(target);
+                self.jump_to(target, cx);
                 self.mark = Some((target.spine_index, target.char_offset..end));
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
@@ -287,7 +370,7 @@ impl Reader {
             Event::CloseBook => cx.emit(super::CloseBook),
             Event::CurlBegan => self.curl_began(),
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
-            Event::PageTap(x, y) => self.tap(x, y),
+            Event::PageTap(x, y) => self.tap(x, y, cx),
             Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
         }
         cx.notify();
@@ -422,6 +505,19 @@ impl Reader {
                 height - 956.0 + MORE_CENTER.1,
                 MORE_BUTTON,
             ),
+            scrub: self.scrub_bounds(),
+            back: self
+                .back
+                .as_ref()
+                .filter(|_| !self.overlay.is_sheet() && !self.curl_in_flight())
+                .and_then(|(locator, _)| {
+                    let page = self.page_number(*locator)?;
+                    let frame = bounds(
+                        point(px(16.0), px(height - 54.0)),
+                        size(px(160.0), px(38.0)),
+                    );
+                    Some((frame, page))
+                }),
             opacity: controls,
             bookmark_opacity: bookmark,
             bookmarked: self.is_bookmarked(),

@@ -76,6 +76,7 @@ pub enum Event {
     SheetDismissed,
     /// 点了目录里的一章或一张书签卡片。
     Jump(Locator),
+    ReturnFromJump,
     DeleteBookmarks(Vec<Locator>),
     DeleteHighlights(Vec<Selection>),
     HighlightStyle(Selection, HighlightStyle),
@@ -131,12 +132,14 @@ pub struct CurlPages {
     pub scale: f64,
 }
 
-/// 界面栏上的三个玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
+/// 阅读页上的玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
 #[derive(Clone, Copy, PartialEq)]
 pub struct Chrome {
     pub close: Bounds<Pixels>,
     pub bookmark: Bounds<Pixels>,
     pub more: Bounds<Pixels>,
+    pub scrub: Option<Bounds<Pixels>>,
+    pub back: Option<(Bounds<Pixels>, usize)>,
     /// ✕ 和“…”的不透明度。书签另给，设置面板打开时只有它留着。
     pub opacity: f32,
     pub bookmark_opacity: f32,
@@ -231,6 +234,7 @@ struct Views {
     close: Retained<UIButton>,
     bookmark: Retained<UIButton>,
     more: Retained<UIButton>,
+    back: Retained<UIButton>,
     chrome: Option<Chrome>,
 }
 
@@ -287,6 +291,21 @@ pub fn chrome(window: &Window, chrome: Chrome) {
         let previous = views.chrome.replace(chrome);
         if previous == Some(chrome) {
             return;
+        }
+        views.overlay.ivars().scrub.set(chrome.scrub);
+        views.back.setHidden(chrome.back.is_none());
+        if let Some((frame, page)) = chrome.back {
+            views.back.setFrame(cg_rect(frame));
+            if previous.and_then(|previous| previous.back.map(|(_, page)| page)) != Some(page) {
+                let configuration = glass_configuration(None, mtm);
+                configuration.setCornerStyle(UIButtonConfigurationCornerStyle::Capsule);
+                configuration.setAttributedTitle(Some(&styled(
+                    &format!("Back to page {page}"),
+                    &UIFont::systemFontOfSize_weight(15.0, unsafe { UIFontWeightMedium }),
+                    &UIColor::labelColor(),
+                )));
+                views.back.setConfiguration(Some(&configuration));
+            }
         }
         for (button, frame, opacity) in [
             (&views.close, chrome.close, chrome.opacity),
@@ -385,6 +404,7 @@ fn interface_style(dark: bool) -> UIUserInterfaceStyle {
 struct OverlayState {
     pages: Option<Retained<UIPageViewController>>,
     capture: Cell<bool>,
+    scrub: Cell<Option<Bounds<Pixels>>>,
 }
 
 define_class!(
@@ -402,14 +422,14 @@ define_class!(
         fn hit_test(&self, point: CGPoint, event: Option<&UIEvent>) -> Option<Retained<UIView>> {
             let hit: Option<Retained<UIView>> =
                 unsafe { msg_send![super(self), hitTest: point, withEvent: event] };
-            self.touched(hit)
+            self.touched(hit, point)
         }
     }
 );
 
 impl Overlay {
     /// 按钮拿到落在自己上面的触摸；其余的卷页接管时交给翻页控制器正显示的那页，否则落回 GPUI。
-    fn touched(&self, hit: Option<Retained<UIView>>) -> Option<Retained<UIView>> {
+    fn touched(&self, hit: Option<Retained<UIView>>, point: CGPoint) -> Option<Retained<UIView>> {
         let pages = self.ivars().pages.as_ref();
         let button = hit.filter(|view| {
             !std::ptr::eq(&**view, &**self)
@@ -417,7 +437,13 @@ impl Overlay {
                     .and_then(|pages| pages.viewIfLoaded())
                     .is_some_and(|pages| view.isDescendantOfView(&pages))
         });
-        if button.is_some() || !self.ivars().capture.get() {
+        let on_scrub = self.ivars().scrub.get().is_some_and(|area| {
+            area.contains(&gpui::point(
+                gpui::px(point.x as f32),
+                gpui::px(point.y as f32),
+            ))
+        });
+        if button.is_some() || on_scrub || !self.ivars().capture.get() {
             return button;
         }
         pages?.viewControllers()?.firstObject()?.viewIfLoaded()
@@ -443,6 +469,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
     let overlay = Overlay::alloc(mtm).set_ivars(OverlayState {
         pages: Some(pages.clone()),
         capture: Cell::new(false),
+        scrub: Cell::new(None),
     });
     let overlay: Retained<Overlay> =
         unsafe { msg_send![super(overlay), initWithFrame: metal.frame()] };
@@ -528,7 +555,11 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
     more.setShowsMenuAsPrimaryAction(true);
     // 菜单从底部的按钮往上长。默认顺序会把第一项翻到离按钮最近处，Apple 图书是 Line Guide 一排在最上面。
     more.setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
-    for button in [&close, &bookmark, &more] {
+    let back = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(None, mtm),
+        Some(&action(|| emit(Event::ReturnFromJump), mtm)),
+    );
+    for button in [&close, &bookmark, &more, &back] {
         button.setHidden(true);
         overlay.addSubview(button);
     }
@@ -542,6 +573,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         close,
         bookmark,
         more,
+        back,
         chrome: None,
     })
 }
@@ -1750,6 +1782,7 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
     let row = Overlay::alloc(mtm).set_ivars(OverlayState {
         pages: None,
         capture: Cell::new(false),
+        scrub: Cell::new(None),
     });
     let row: Retained<Overlay> = unsafe { msg_send![super(row), init] };
     row.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1818,6 +1851,7 @@ fn search_bar_views(sheet: &Retained<UIView>, query: &str, mtm: MainThreadMarker
         set_text_input_trait(&field, sel!(setReturnKeyType:), 6_isize);
         set_text_input_trait(&field, sel!(setEnablesReturnKeyAutomatically:), Bool::YES);
     }
+    content.addSubview(&field);
 
     let trailing = |name: &str, from_right: f64, handler: Box<dyn Fn()>| {
         let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
