@@ -19,6 +19,8 @@ struct SearchScreen {
     generation: Cell<u64>,
     query: RefCell<String>,
     discovery: RefCell<Option<catalog::FeedResult>>,
+    /// 已经列出来的书名和作者。同一本书常有好几个格式和上传，Apple 的搜索每本书只列一次。
+    listed: RefCell<HashSet<String>>,
 }
 
 define_class!(
@@ -146,6 +148,7 @@ fn search_controller(
         generation: Cell::new(0),
         query: RefCell::new(String::new()),
         discovery: RefCell::new(None),
+        listed: RefCell::new(HashSet::new()),
     });
     *controller.ivars().borrow_mut() = Some(screen.clone());
     let weak = Rc::downgrade(&screen);
@@ -298,9 +301,23 @@ impl SearchScreen {
                         ));
                     }
                     Ok(results) => {
-                        let rows = vertical(13.0, mtm);
+                        if page == 1 {
+                            screen.listed.borrow_mut().clear();
+                        }
+                        let rows = vertical(12.0, mtm);
                         let siblings = Siblings::new();
                         for book in &results.books {
+                            let key = format!(
+                                "{}\n{}",
+                                book.title.trim().to_lowercase(),
+                                book.author.as_deref().unwrap_or("").trim().to_lowercase()
+                            );
+                            if !screen.listed.borrow_mut().insert(key) {
+                                continue;
+                            }
+                            if rows.arrangedSubviews().count() > 0 {
+                                rows.addArrangedSubview(&row_separator(mtm));
+                            }
                             rows.addArrangedSubview(&book_row(
                                 &screen.store,
                                 &owner,
@@ -592,4 +609,14 @@ pub(super) fn debug_search(
         }
     };
     (nav.into_super(), activate)
+}
+
+/// 两行之间的细线，从文字左缘开始（封面 52 + 间距 16），和 Apple 图书的搜索结果一样。
+fn row_separator(mtm: MainThreadMarker) -> Retained<UIStackView> {
+    let line = UIView::new(mtm);
+    line.setBackgroundColor(Some(&UIColor::separatorColor()));
+    line.heightAnchor()
+        .constraintEqualToConstant(1.0 / 3.0)
+        .setActive(true);
+    padded(&line, insets(0.0, 68.0, 0.0, 0.0))
 }

@@ -1,15 +1,14 @@
-use std::ptr::{NonNull, null_mut};
-
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, define_class, msg_send};
 use objc2::{DefinedClass, MainThreadOnly};
+use objc2_core_foundation::CGAffineTransform;
 use objc2_foundation::NSNumber;
 use objc2_ui_kit::{
-    NSTextAlignment, UIButtonType, UIControlState, UIModalPresentationStyle, UIPageViewController,
+    NSTextAlignment, UIEdgeInsets, UIModalPresentationStyle, UIPageViewController,
     UIPageViewControllerDataSource, UIPageViewControllerDelegate,
     UIPageViewControllerNavigationDirection, UIPageViewControllerNavigationOrientation,
     UIPageViewControllerOptionInterPageSpacingKey, UIPageViewControllerTransitionStyle,
-    UIViewAutoresizing, UIViewControllerTransition, UIZoomTransitionSourceViewProviderContext,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UIViewAnimationOptions,
 };
 use quick_xml::{Reader, events::Event as XmlEvent};
 
@@ -47,12 +46,49 @@ impl Siblings {
     }
 }
 
+/// 一张卡片。内容先藏在转圈后面，底色和书的详情都到了再一起淡入（录屏 22-05-05 第 0.7 秒），不露半成品。
+/// 滑过去还没停下的邻页不等详情，底色好了就显示。
 struct Page {
     controller: Retained<ProductController>,
+    scroll: Retained<UIScrollView>,
+    spinner: Retained<UIView>,
     hero: Retained<UIStackView>,
     description: Retained<UIStackView>,
     related: Retained<UIStackView>,
     opened: Cell<bool>,
+    wash_ready: Cell<bool>,
+    detail_ready: Cell<bool>,
+    revealed: Cell<bool>,
+    after_reveal: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+fn reveal(page: &Page) {
+    if page.revealed.get()
+        || !page.wash_ready.get()
+        || (page.opened.get() && !page.detail_ready.get())
+    {
+        return;
+    }
+    page.revealed.set(true);
+    let mtm = page.controller.mtm();
+    let (scroll, spinner) = (page.scroll.clone(), page.spinner.clone());
+    let fade = block2::RcBlock::new(move || {
+        scroll.setAlpha(1.0);
+        spinner.setAlpha(0.0);
+    });
+    let spinner = page.spinner.clone();
+    let done = block2::RcBlock::new(move |_: objc2::runtime::Bool| spinner.removeFromSuperview());
+    UIView::animateWithDuration_delay_options_animations_completion(
+        0.2,
+        0.0,
+        UIViewAnimationOptions::AllowUserInteraction,
+        &fade,
+        Some(&done),
+        mtm,
+    );
+    if let Some(then) = page.after_reveal.take() {
+        then();
+    }
 }
 
 struct Carousel {
@@ -60,7 +96,19 @@ struct Carousel {
     siblings: Rc<Siblings>,
     pages: RefCell<Vec<Option<Rc<Page>>>>,
     current: Cell<usize>,
+    card: RefCell<Option<Retained<UIView>>>,
+    swipe: RefCell<Option<Retained<UIScrollView>>>,
+    close: RefCell<Option<Retained<UIButton>>>,
+    lift: Cell<f64>,
 }
+
+/// 卡片停着时左右各缩进 16、顶在 68（量自 Apple 图书 iPhone 版，440pt 宽）。
+const CARD_INSET: f64 = 16.0;
+const CARD_TOP: f64 = 68.0;
+const CARD_RADIUS: f64 = 38.0;
+/// 往上滚时卡片先展开成全屏，顶边走的速度约是手指的 0.58，剩下的才是内容在卡片里滚
+/// （录屏 22-05-05 第 2.2 秒，60 帧逐帧量：卡片顶边走 66pt 时封面走了 114pt）。
+const LIFT_RATE: f64 = 0.58;
 
 define_class!(
     #[unsafe(super(UIViewController))]
@@ -113,6 +161,13 @@ define_class!(
             self.show(index);
         }
     }
+
+    unsafe impl UIScrollViewDelegate for CarouselController {
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn did_scroll(&self, scroll: &UIScrollView) {
+            self.track(scroll);
+        }
+    }
 );
 
 impl CarouselController {
@@ -140,7 +195,12 @@ impl CarouselController {
         if let Some(Some(page)) = state.pages.borrow().get(index) {
             return Some(page.clone());
         }
-        let page = Rc::new(build_page(&state.store, &book, self.mtm()));
+        let page = build_page(&state.store, &book, self.mtm());
+        // SAFETY: 滚动视图只弱引用代理；轮播控制器活得比它的每一页都长。
+        unsafe {
+            page.scroll
+                .setDelegate(Some(ProtocolObject::from_ref(self)))
+        };
         let mut pages = state.pages.borrow_mut();
         if pages.len() <= index {
             pages.resize(index + 1, None);
@@ -186,6 +246,21 @@ impl CarouselController {
             );
             history.viewed.truncate(15);
         });
+        // 详情接口慢时最多等 3 秒，之后先用书单里的信息显示，详情到了再补。
+        let late = Rc::downgrade(&page);
+        let timer = state.store.background.timer(Duration::from_secs(3));
+        state
+            .store
+            .foreground
+            .spawn(async move {
+                timer.await;
+                if let Some(page) = late.upgrade() {
+                    page.detail_ready.set(true);
+                    reveal(&page);
+                }
+            })
+            .detach();
+        let ready = Rc::downgrade(&page);
         load_description(
             &state.store,
             &page.controller,
@@ -193,7 +268,141 @@ impl CarouselController {
             &page.description,
             &page.related,
             &book,
+            Rc::new(move || {
+                if let Some(page) = ready.upgrade() {
+                    page.detail_ready.set(true);
+                    reveal(&page);
+                }
+            }),
         );
+    }
+
+    /// 当前卡片往上滚：先把卡片推成全屏（左右缩进、顶边、圆角一起收掉），再让内容在里面滚；
+    /// 滚回顶上时反过来收回。手指走过的距离 = 卡片顶边走的 + 内容在卡片里滚的，所以内容始终跟手。
+    fn track(&self, scroll: &UIScrollView) {
+        let state = self.ivars();
+        let Some(page) = state
+            .pages
+            .borrow()
+            .get(state.current.get())
+            .cloned()
+            .flatten()
+        else {
+            return;
+        };
+        if !std::ptr::eq(&*page.scroll, scroll) {
+            return;
+        }
+        let offset = scroll.contentOffset();
+        let travel = offset.y + state.lift.get();
+        let lift = (travel * LIFT_RATE).clamp(0.0, CARD_TOP);
+        if lift == state.lift.get() {
+            return;
+        }
+        state.lift.set(lift);
+        scroll.setContentOffset(CGPoint::new(offset.x, travel - lift));
+        self.place();
+    }
+
+    fn place(&self) {
+        let state = self.ivars();
+        let (Some(root), Some(card), Some(close)) = (
+            self.view(),
+            state.card.borrow().clone(),
+            state.close.borrow().clone(),
+        ) else {
+            return;
+        };
+        let rest = 1.0 - state.lift.get() / CARD_TOP;
+        let bounds = root.bounds();
+        card.setFrame(CGRect::new(
+            CGPoint::new(CARD_INSET * rest, CARD_TOP * rest),
+            CGSize::new(
+                bounds.size.width - 2.0 * CARD_INSET * rest,
+                bounds.size.height - CARD_TOP * rest,
+            ),
+        ));
+        // 关闭按钮跟着卡片的左上角走，展开后停在状态栏下面一点（录屏里圆心从 106 走到 77）。
+        let resting = CARD_TOP + 18.0;
+        let expanded = root.safeAreaInsets().top - 5.0;
+        close.setFrame(CGRect::new(
+            CGPoint::new(26.0 + 8.0 * rest, expanded + (resting - expanded) * rest),
+            CGSize::new(40.0, 40.0),
+        ));
+        if let Some(Some(page)) = state.pages.borrow().get(state.current.get())
+            && let Some(view) = page.controller.view()
+        {
+            view.layer().setCornerRadius(CARD_RADIUS * rest);
+        }
+        // 展开后不能再左右换书，收回到顶上才可以。
+        if let Some(swipe) = state.swipe.borrow().as_ref() {
+            swipe.setScrollEnabled(rest >= 1.0);
+        }
+    }
+
+    /// 从底部弹上来，背后压暗（录屏 22-05-05 第 0.55 秒起，约 0.2 秒到位）。
+    fn rise(&self) {
+        let (Some(root), Some(card)) = (self.view(), self.ivars().card.borrow().clone()) else {
+            return;
+        };
+        let height = root.bounds().size.height;
+        card.setTransform(shifted(height));
+        root.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.0)));
+        let animations = block2::RcBlock::new(move || {
+            card.setTransform(shifted(0.0));
+            root.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.35)));
+        });
+        UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+            0.4,
+            0.0,
+            0.0,
+            0.0,
+            UIViewAnimationOptions::AllowUserInteraction,
+            &animations,
+            None,
+            self.mtm(),
+        );
+    }
+
+    /// 关掉时卡片滑回底部再撤掉。Apple 两段录屏都没拍到关闭，先按弹上来的反方向做。
+    fn sink(&self) {
+        let state = self.ivars();
+        let (Some(root), Some(card)) = (self.view(), state.card.borrow().clone()) else {
+            return;
+        };
+        if let Some(close) = state.close.borrow().as_ref() {
+            close.setAlpha(0.0);
+        }
+        let height = root.bounds().size.height;
+        let animations = block2::RcBlock::new(move || {
+            card.setTransform(shifted(height));
+            root.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.0)));
+        });
+        let weak = Weak::from(self);
+        let done = block2::RcBlock::new(move |_: objc2::runtime::Bool| {
+            if let Some(carousel) = weak.load() {
+                carousel.dismissViewControllerAnimated_completion(false, None);
+            }
+        });
+        UIView::animateWithDuration_delay_options_animations_completion(
+            0.3,
+            0.0,
+            UIViewAnimationOptions::CurveEaseIn,
+            &animations,
+            Some(&done),
+            self.mtm(),
+        );
+    }
+}
+
+fn shifted(down: f64) -> CGAffineTransform {
+    CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: down,
     }
 }
 
@@ -216,8 +425,8 @@ fn reveal_in_rail(cover: &UIView) {
     }
 }
 
-/// 详情页做成 Apple 图书那样的卡片轮播（量自 Apple 图书 iPhone 版，440pt 宽）：卡片左右各缩进 16、顶在 68，
-/// 大圆角，上半截底色取自封面；左右滑动换到同一排的上一本、下一本，卡片之间隔 8。
+/// 详情页做成 Apple 图书那样的卡片轮播：上半截底色取自封面；左右滑动换到同一排的上一本、下一本，
+/// 卡片之间隔 8。卡片放在当前标签页里弹出，底部标签栏浮在卡片上面。
 pub(super) fn open(
     store: &Rc<Store>,
     from: &UIViewController,
@@ -230,15 +439,14 @@ pub(super) fn open(
         siblings: siblings.clone(),
         pages: RefCell::new(Vec::new()),
         current: Cell::new(index),
+        card: RefCell::new(None),
+        swipe: RefCell::new(None),
+        close: RefCell::new(None),
+        lift: Cell::new(0.0),
     });
     let carousel: Retained<CarouselController> = unsafe { msg_send![super(carousel), init] };
     let root = carousel.view().expect("UIKit controller view");
     root.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.35)));
-    let bounds = root.bounds();
-    let card = CGRect::new(
-        CGPoint::new(16.0, 68.0),
-        CGSize::new(bounds.size.width - 32.0, bounds.size.height - 68.0),
-    );
     // SAFETY: 选项字典的值是 NSNumber，正是这个键要的类型。
     let pager = unsafe {
         let spacing = NSNumber::numberWithDouble(8.0);
@@ -257,14 +465,15 @@ pub(super) fn open(
     pager.setDelegate(Some(ProtocolObject::from_ref(&*carousel)));
     carousel.addChildViewController(&pager);
     let pager_view = pager.view().expect("UIKit controller view");
-    pager_view.setFrame(card);
-    pager_view.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
-    );
     // 滑动时相邻的卡片从两侧的空隙里露出来。
     pager_view.setClipsToBounds(false);
     for inner in pager_view.subviews().iter() {
         inner.setClipsToBounds(false);
+        if let Ok(swipe) = inner.downcast::<UIScrollView>() {
+            // 卡片展开到状态栏下面时，系统会在顶边加一层模糊；Apple 的卡片没有。
+            swipe.topEdgeEffect().setHidden(true);
+            *carousel.ivars().swipe.borrow_mut() = Some(swipe);
+        }
     }
     root.addSubview(&pager_view);
     pager.didMoveToParentViewController(Some(&carousel));
@@ -277,28 +486,39 @@ pub(super) fn open(
     );
 
     let weak = Weak::from(&*carousel);
-    let close = UIButton::buttonWithType_primaryAction(
-        UIButtonType::System,
+    // 玻璃底：停在有底色的头部上和滚到白色正文上都看得清，和 Apple 的一样。
+    let style = crate::native::glass_configuration(symbol("xmark", 15.0).as_deref(), mtm);
+    style.setCornerStyle(objc2_ui_kit::UIButtonConfigurationCornerStyle::Capsule);
+    let close = UIButton::buttonWithConfiguration_primaryAction(
+        &style,
         Some(&action(
             move || {
                 if let Some(carousel) = weak.load() {
-                    carousel.dismissViewControllerAnimated_completion(true, None);
+                    carousel.sink();
                 }
             },
             mtm,
         )),
-        mtm,
     );
-    close.setImage_forState(symbol("xmark", 15.0).as_deref(), UIControlState::Normal);
-    unsafe { close.setTintColor(Some(&UIColor::whiteColor())) };
-    close.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.2)));
-    close.layer().setCornerRadius(20.0);
     close.setAccessibilityLabel(Some(&NSString::from_str(&tr("Close"))), mtm);
-    close.setFrame(CGRect::new(
-        CGPoint::new(card.origin.x + 18.0, card.origin.y + 18.0),
-        CGSize::new(40.0, 40.0),
-    ));
+    // 按钮等内容出来后再淡入，比内容晚一拍（录屏 22-05-05 第 1.3 秒）。
+    close.setAlpha(0.0);
     root.addSubview(&close);
+    *carousel.ivars().card.borrow_mut() = Some(pager_view);
+    *carousel.ivars().close.borrow_mut() = Some(close.clone());
+    carousel.place();
+    *first.after_reveal.borrow_mut() = Some(Box::new(move || {
+        let mtm = close.mtm();
+        let fade = block2::RcBlock::new(move || close.setAlpha(1.0));
+        UIView::animateWithDuration_delay_options_animations_completion(
+            0.25,
+            0.3,
+            UIViewAnimationOptions::AllowUserInteraction,
+            &fade,
+            None,
+            mtm,
+        );
+    }));
 
     let presented = if from.downcast_ref::<ProductController>().is_some()
         && let Some(nav) = from.navigationController()
@@ -308,33 +528,16 @@ pub(super) fn open(
     } else {
         let nav = navigation(&carousel, false);
         nav.setNavigationBarHidden(true);
-        nav.setModalPresentationStyle(UIModalPresentationStyle::OverFullScreen);
+        // 盖在当前标签页上而不是整个窗口上，标签栏才留在卡片上面。
+        if let Some(tab) = from.navigationController() {
+            tab.setDefinesPresentationContext(true);
+        }
+        nav.setModalPresentationStyle(UIModalPresentationStyle::OverCurrentContext);
         if let Some(view) = nav.view() {
             view.setBackgroundColor(Some(&UIColor::clearColor()));
         }
-        let weak = Weak::from(&*carousel);
-        let provider = block2::RcBlock::new(
-            move |_: NonNull<UIZoomTransitionSourceViewProviderContext>| {
-                let Some(carousel) = weak.load() else {
-                    return null_mut();
-                };
-                let state = carousel.ivars();
-                state
-                    .siblings
-                    .covers
-                    .borrow()
-                    .get(state.current.get())
-                    .and_then(|cover| cover.load())
-                    .filter(|view| view.window().is_some())
-                    .map(|view| Retained::as_ptr(&view).cast_mut().cast::<UIView>())
-                    .unwrap_or(null_mut())
-            },
-        );
-        let zoom = unsafe {
-            UIViewControllerTransition::zoomWithOptions_sourceViewProvider(None, &provider)
-        };
-        nav.setPreferredTransition(Some(&zoom));
-        modal(from, &nav, None)
+        carousel.rise();
+        present_still(from, &nav)
     };
     let owner: Retained<UIViewController> = first.controller.clone().into_super();
     if presented {
@@ -343,15 +546,60 @@ pub(super) fn open(
     owner
 }
 
+/// 不带系统动画地弹出，动画由卡片自己做。
+/// 优先从标签页的导航控制器弹：它管的范围包括导航栏，搜索框激活时也在导航栏里，这样卡片能盖住搜索框，
+/// 又仍在标签页里，标签栏浮在上面。导航控制器已经弹着别的东西（比如表单）时，就弹在最上面那层上。
+fn present_still(from: &UIViewController, sheet: &UIViewController) -> bool {
+    let mut presenter = match from.navigationController() {
+        Some(tab) if tab.presentedViewController().is_none() => tab.into_super(),
+        _ => from.retain(),
+    };
+    while let Some(presented) = presenter.presentedViewController() {
+        if presented.isBeingDismissed() || presented.isBeingPresented() {
+            return false;
+        }
+        presenter = presented;
+    }
+    if presenter.view().and_then(|view| view.window()).is_none() {
+        return false;
+    }
+    presenter.presentViewController_animated_completion(sheet, false, None);
+    true
+}
+
 /// 一本书的详情页，做成轮播里的一张卡片。简介和相关图书等停在这一页时才拉（见 `CarouselController::show`）。
-fn build_page(store: &Rc<Store>, book: &BookSummary, mtm: MainThreadMarker) -> Page {
+fn build_page(store: &Rc<Store>, book: &BookSummary, mtm: MainThreadMarker) -> Rc<Page> {
     let controller: Retained<ProductController> =
         unsafe { msg_send![ProductController::alloc(mtm), init] };
-    let (_, content) = page(&controller, "", 0.0, insets(0.0, 0.0, 32.0, 0.0));
-    if let Some(root) = controller.view() {
-        root.layer().setCornerRadius(38.0);
-        root.layer().setMasksToBounds(true);
-    }
+    let (scroll, content) = page(&controller, "", 0.0, insets(0.0, 0.0, 32.0, 0.0));
+    // 卡片展开到屏幕顶上时安全区会变，系统自动调的内边距会让内容跳一下；底部留出浮着的标签栏。
+    scroll.setContentInsetAdjustmentBehavior(UIScrollViewContentInsetAdjustmentBehavior::Never);
+    scroll.setContentInset(UIEdgeInsets {
+        top: 0.0,
+        left: 0.0,
+        bottom: 90.0,
+        right: 0.0,
+    });
+    scroll.topEdgeEffect().setHidden(true);
+    scroll.setShowsVerticalScrollIndicator(false);
+    scroll.setAlpha(0.0);
+    let root = controller.view().expect("UIKit controller view");
+    root.layer().setCornerRadius(CARD_RADIUS);
+    root.layer().setMasksToBounds(true);
+    let spinner = loading(mtm);
+    spinner.setTranslatesAutoresizingMaskIntoConstraints(false);
+    root.addSubview(&spinner);
+    activate(
+        &[
+            spinner
+                .centerXAnchor()
+                .constraintEqualToAnchor(&root.centerXAnchor()),
+            spinner
+                .centerYAnchor()
+                .constraintEqualToAnchor_constant(&root.centerYAnchor(), -60.0),
+        ],
+        mtm,
+    );
     let hero = vertical(26.0, mtm);
     hero.setDirectionalLayoutMargins(insets(74.0, 32.0, 28.0, 32.0));
     hero.setLayoutMarginsRelativeArrangement(true);
@@ -381,10 +629,31 @@ fn build_page(store: &Rc<Store>, book: &BookSummary, mtm: MainThreadMarker) -> P
         ],
         mtm,
     );
+    product_header(store, &controller, &hero, book);
+    let description = vertical(8.0, mtm);
+    description.setDirectionalLayoutMargins(insets(28.0, 32.0, 30.0, 32.0));
+    description.setLayoutMarginsRelativeArrangement(true);
+    content.addArrangedSubview(&description);
+    let related = vertical(18.0, mtm);
+    content.addArrangedSubview(&related);
+    let page = Rc::new(Page {
+        controller,
+        scroll,
+        spinner: Retained::into_super(spinner),
+        hero,
+        description,
+        related,
+        opened: Cell::new(false),
+        wash_ready: Cell::new(book.cover_url.is_none()),
+        detail_ready: Cell::new(false),
+        revealed: Cell::new(false),
+        after_reveal: RefCell::new(None),
+    });
     // 底色取自封面，和主页精选卡片同一套算法，亮一些、留更多颜色。封面在列书单时已经下载过。
     if let Some(url) = book.cover_url.clone() {
         let dir = store.cache_dir.clone();
         let target = Weak::from(&*backdrop);
+        let ready = Rc::downgrade(&page);
         store.run(
             move || {
                 let bytes = cover_bytes(&dir, &url).ok()?;
@@ -393,43 +662,33 @@ fn build_page(store: &Rc<Store>, book: &BookSummary, mtm: MainThreadMarker) -> P
                 cover_wash(&cg, 0.85, 0.28, 0.5)
             },
             move |pixels| {
-                let (Some(pixels), Some(backdrop)) = (pixels, target.load()) else {
-                    return;
-                };
-                let mtm = backdrop.mtm();
-                let wash = wash_view(&pixels, backdrop.bounds(), mtm);
-                wash.setTranslatesAutoresizingMaskIntoConstraints(false);
-                backdrop.addSubview(&wash);
-                activate(
-                    &[
-                        wash.topAnchor()
-                            .constraintEqualToAnchor(&backdrop.topAnchor()),
-                        wash.bottomAnchor()
-                            .constraintEqualToAnchor(&backdrop.bottomAnchor()),
-                        wash.leadingAnchor()
-                            .constraintEqualToAnchor(&backdrop.leadingAnchor()),
-                        wash.trailingAnchor()
-                            .constraintEqualToAnchor(&backdrop.trailingAnchor()),
-                    ],
-                    mtm,
-                );
+                if let (Some(pixels), Some(backdrop)) = (pixels, target.load()) {
+                    let mtm = backdrop.mtm();
+                    let wash = wash_view(&pixels, backdrop.bounds(), mtm);
+                    wash.setTranslatesAutoresizingMaskIntoConstraints(false);
+                    backdrop.addSubview(&wash);
+                    activate(
+                        &[
+                            wash.topAnchor()
+                                .constraintEqualToAnchor(&backdrop.topAnchor()),
+                            wash.bottomAnchor()
+                                .constraintEqualToAnchor(&backdrop.bottomAnchor()),
+                            wash.leadingAnchor()
+                                .constraintEqualToAnchor(&backdrop.leadingAnchor()),
+                            wash.trailingAnchor()
+                                .constraintEqualToAnchor(&backdrop.trailingAnchor()),
+                        ],
+                        mtm,
+                    );
+                }
+                if let Some(page) = ready.upgrade() {
+                    page.wash_ready.set(true);
+                    reveal(&page);
+                }
             },
         );
     }
-    product_header(store, &controller, &hero, book);
-    let description = vertical(8.0, mtm);
-    description.setDirectionalLayoutMargins(insets(28.0, 32.0, 30.0, 32.0));
-    description.setLayoutMarginsRelativeArrangement(true);
-    content.addArrangedSubview(&description);
-    let related = vertical(18.0, mtm);
-    content.addArrangedSubview(&related);
-    Page {
-        controller,
-        hero,
-        description,
-        related,
-        opened: Cell::new(false),
-    }
+    page
 }
 
 fn product_header(
@@ -458,6 +717,7 @@ fn product_header(
     top.addArrangedSubview(&title);
     if let Some(author) = &book.author {
         let author = text(author, 17.0, mtm);
+        author.setNumberOfLines(2);
         unsafe { author.setTextColor(Some(&muted)) };
         author.setTextAlignment(NSTextAlignment::Center);
         top.addArrangedSubview(&author);
@@ -562,6 +822,7 @@ fn load_description(
     content: &UIStackView,
     related: &UIStackView,
     book: &BookSummary,
+    loaded: Rc<dyn Fn()>,
 ) {
     remove_content(content);
     content.setHidden(false);
@@ -589,9 +850,27 @@ fn load_description(
             };
             let mtm = owner.mtm();
             remove_content(&content);
+            // 淡入和下面换上的详情在同一轮主线程里，画出来的第一帧已经是完整内容。
+            loaded();
             match result {
                 Ok((book, description)) => {
-                    product_header(&screen_store, &owner, &hero, &book);
+                    // 详情超过 3 秒才到时卡片已经用书单信息显示了，换头部用淡入淡出，不硬跳。
+                    let refresh = {
+                        let (store, owner, target, book) = (
+                            screen_store.clone(),
+                            owner.clone(),
+                            hero.clone(),
+                            book.clone(),
+                        );
+                        block2::RcBlock::new(move || product_header(&store, &owner, &target, &book))
+                    };
+                    UIView::transitionWithView_duration_options_animations_completion(
+                        &hero,
+                        0.2,
+                        UIViewAnimationOptions::TransitionCrossDissolve,
+                        Some(&refresh),
+                        None,
+                    );
                     let description = description.filter(|text| !text.is_empty());
                     content.setHidden(description.is_none());
                     related.setLayoutMarginsRelativeArrangement(true);
@@ -671,6 +950,7 @@ fn load_description(
                                     &content,
                                     &related,
                                     &book,
+                                    loaded.clone(),
                                 );
                             }
                         },

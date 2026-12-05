@@ -504,7 +504,8 @@ fn book_id<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u6
 fn rating<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<f32>, D::Error> {
-    Ok(optional_number(deserializer)?.filter(|rating: &f32| rating.is_finite()))
+    // 没人评过分的书接口给 0，当作没有评分，不显示成"★ 0.0"。
+    Ok(optional_number(deserializer)?.filter(|rating: &f32| rating.is_finite() && *rating > 0.0))
 }
 
 fn optional_text<'de, D: Deserializer<'de>>(
