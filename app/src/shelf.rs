@@ -15,7 +15,7 @@ use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
     define_class, msg_send, sel,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGInterpolationQuality};
 use objc2_foundation::{NSArray, NSIndexPath, NSInteger, NSString, NSURL};
 use objc2_ui_kit::{
@@ -24,13 +24,13 @@ use objc2_ui_kit::{
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration,
     UICollectionView, UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
     UICollectionViewFlowLayout, UIColor, UIContentUnavailableConfiguration,
-    UIContentUnavailableView, UIContextMenuConfiguration, UIEdgeInsets, UIFontWeightRegular,
-    UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
+    UIContentUnavailableView, UIContextMenuConfiguration, UIControl, UIControlEvents, UIEdgeInsets,
+    UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
     UIGraphicsImageRendererFormat, UIImage, UIImageView, UILabel, UILongPressGestureRecognizer,
     UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
-    UIMenuOptions, UIScrollView, UIScrollViewDelegate, UIView, UIViewAutoresizing,
-    UIViewContentMode, UIViewController,
+    UIMenuOptions, UIScrollView, UIScrollViewDelegate, UIView, UIViewAnimationOptions,
+    UIViewAutoresizing, UIViewContentMode, UIViewController,
 };
 
 use crate::collections::collection_title;
@@ -451,6 +451,20 @@ define_class!(
             self.context_menu_at(view, indexes, point)
         }
 
+        #[unsafe(method(collectionView:didHighlightItemAtIndexPath:))]
+        fn highlight(&self, view: &UICollectionView, index_path: &NSIndexPath) {
+            if let Some(cover) = cell_cover(view, index_path) {
+                press_cover(&cover, true);
+            }
+        }
+
+        #[unsafe(method(collectionView:didUnhighlightItemAtIndexPath:))]
+        fn unhighlight(&self, view: &UICollectionView, index_path: &NSIndexPath) {
+            if let Some(cover) = cell_cover(view, index_path) {
+                press_cover(&cover, false);
+            }
+        }
+
         #[unsafe(method(collectionView:didSelectItemAtIndexPath:))]
         fn select(&self, view: &UICollectionView, index_path: &NSIndexPath) {
             view.deselectItemAtIndexPath_animated(index_path, false);
@@ -472,9 +486,7 @@ define_class!(
                 None => false,
             };
             if !toggled {
-                if let Some(cover) = view.cellForItemAtIndexPath(index_path)
-                    .and_then(|cell| cell.contentView().viewWithTag(COVER))
-                {
+                if let Some(cover) = cell_cover(view, index_path) {
                     open_book_from_cover(&id, &cover);
                 } else {
                     emit(ShellEvent::OpenBook(id));
@@ -1348,6 +1360,12 @@ fn fill_cell(
     }
 }
 
+fn cell_cover(view: &UICollectionView, index_path: &NSIndexPath) -> Option<Retained<UIView>> {
+    view.cellForItemAtIndexPath(index_path)?
+        .contentView()
+        .viewWithTag(COVER)
+}
+
 fn on_reorder_handle(view: &UICollectionView, index: &NSIndexPath, point: CGPoint) -> bool {
     view.cellForItemAtIndexPath(index)
         .and_then(|cell| cell.contentView().viewWithTag(REORDER_HANDLE))
@@ -1518,6 +1536,67 @@ pub(crate) fn shade_cover(view: &UIView, cover: CGRect) {
     layer.setShadowOpacity(0.3);
     layer.setShadowRadius((10.0 * scale).max(2.0));
     layer.setShadowOffset(CGSize::new(0.0, 9.0 * scale));
+}
+
+// 按下封面：量自新录屏 77.8–78.0 秒点书店封面，约 150ms 缩到 0.95，松手弹回后才开始放大过渡。
+const PRESSED_SCALE: CGFloat = 0.95;
+
+/// 按下时封面缩小，松手弹回。用系统弹簧，跟着 120Hz 的显示链走。
+pub(crate) fn press_cover(cover: &UIView, pressed: bool) {
+    let scale = if pressed { PRESSED_SCALE } else { 1.0 };
+    let target = cover.retain();
+    let animations = RcBlock::new(move || {
+        target.setTransform(CGAffineTransform {
+            a: scale,
+            b: 0.0,
+            c: 0.0,
+            d: scale,
+            tx: 0.0,
+            ty: 0.0,
+        });
+    });
+    let (duration, bounce) = if pressed { (0.2, 0.0) } else { (0.4, 0.25) };
+    UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+        duration,
+        bounce,
+        0.0,
+        0.0,
+        UIViewAnimationOptions::AllowUserInteraction | UIViewAnimationOptions::BeginFromCurrentState,
+        &animations,
+        None,
+        cover.mtm(),
+    );
+}
+
+/// 给点得开的控件接上 `press_cover`：按下、拖回控件里缩小，抬手、拖出、取消时弹回。
+pub(crate) fn press_feedback(control: &UIControl, cover: &UIView) {
+    let mtm = control.mtm();
+    for (events, pressed) in [
+        (
+            UIControlEvents::TouchDown | UIControlEvents::TouchDragEnter,
+            true,
+        ),
+        (
+            UIControlEvents::TouchUpInside
+                | UIControlEvents::TouchUpOutside
+                | UIControlEvents::TouchDragExit
+                | UIControlEvents::TouchCancel,
+            false,
+        ),
+    ] {
+        let cover = Weak::from(cover);
+        control.addAction_forControlEvents(
+            &action(
+                move || {
+                    if let Some(cover) = cover.load() {
+                        press_cover(&cover, pressed);
+                    }
+                },
+                mtm,
+            ),
+            events,
+        );
+    }
 }
 
 /// 没有封面的书：按书名挑一种沉稳的底色，衬线书名在上、作者在下，像 Apple 图书给无封面 EPUB 画的那样。

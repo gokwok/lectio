@@ -40,7 +40,7 @@ use objc2_user_notifications::{
 use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, styled, symbol};
 use crate::reader::unix_now;
-use crate::shelf::{book_menu, cover_image, cover_view};
+use crate::shelf::{book_menu, cover_image, cover_view, press_feedback};
 use crate::shell::{Shelf, ShellEvent, appearance_color, local_calendar, localized_fields};
 use crate::store::Store;
 use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
@@ -1004,6 +1004,7 @@ fn book_card(
         mtm,
     );
     open.addSubview(&cover);
+    press_feedback(&open, &cover);
 
     let byline = book.author.as_deref().unwrap_or("");
     let progress = if book.finished_at.is_some() {

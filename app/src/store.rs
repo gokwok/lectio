@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, styled, symbol};
-use crate::shelf::{finished_cover, shade_cover};
+use crate::shelf::{finished_cover, press_feedback, shade_cover};
 use crate::shell::{ShellEvent, appearance_color, localized_decimal, localized_fields};
 use crate::tabs;
 
@@ -1004,6 +1004,7 @@ fn book_hit_area(
         },
         mtm,
     );
+    press_feedback(&tap, cover);
     tap.setTranslatesAutoresizingMaskIntoConstraints(false);
     tile.addSubview(&tap);
     activate(
