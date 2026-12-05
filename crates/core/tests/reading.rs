@@ -20,7 +20,7 @@ fn main() {
     let book = paginate_whole_book_like_apple_books(&text_system);
     point_at_lines_and_phrases(&book);
     search_the_book_like_apple_books(&book);
-    reopen_where_the_reader_left_off(&text_system);
+    reopen_where_the_reader_left_off(&text_system, &book);
     customize_a_theme_and_keep_the_place(&text_system);
     let pages: usize = book.iter().map(|chapter| chapter.pages.len()).sum();
     eprintln!("reading: ok ({pages} pages)");
@@ -319,7 +319,7 @@ fn point_at_lines_and_phrases(book: &[Chapter]) {
 
 /// 读到第 1 章中间时关掉书再打开：书库记得位置，重新分页后停在含那个字的一页；书签连日期一起留着，
 /// 换过的主题、字号和翻页方式也留着。
-fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
+fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>, chapters: &[Chapter]) {
     let path = local_fixture("mowang-vol1.epub");
     let id = book_id(&path).unwrap();
     let dir = std::env::temp_dir().join(format!("lectio-reading-{}", std::process::id()));
@@ -373,8 +373,27 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
         line_guide: true,
         dimming: Dimming::Low,
     };
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let layout = format!("{:?}", spec(defaults.font_size));
+    let folios: Vec<Vec<usize>> = chapters
+        .iter()
+        .map(|chapter| chapter.pages.iter().map(|page| page.start).collect())
+        .collect();
+    assert!(
+        library
+            .page_folios(&id, modified, &layout, chapters.len())
+            .unwrap()
+            .is_none()
+    );
+    library
+        .save_page_folios(
+            &id,
+            modified,
+            &layout,
+            &folios.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        )
+        .unwrap();
     library.save_reader_settings(&defaults).unwrap();
-    library.save_reader_settings(&chosen).unwrap();
     library.save_progress(&id, saved, None).unwrap();
     let bookmarks = [
         // 12-03 23:30 UTC 是北京时间 12-04 07:30：按本地日历是今天。
@@ -397,7 +416,45 @@ fn reopen_where_the_reader_left_off(text_system: &Arc<TextSystem>) {
 
     let library = Library::open(&library_path).unwrap();
     let restored = library.open_book(&id, "魔王奶爸 第一卷", now).unwrap();
+    let same_settings = library.reader_settings(defaults.clone()).unwrap();
+    let cached = library
+        .page_folios(
+            &id,
+            modified,
+            &format!("{:?}", spec(same_settings.font_size)),
+            chapters.len(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached, folios);
+    assert_eq!(cached.iter().map(Vec::len).sum::<usize>(), 702);
+
+    library.save_reader_settings(&chosen).unwrap();
+    drop(library);
+    let library = Library::open(&library_path).unwrap();
     assert_eq!(library.reader_settings(defaults).unwrap(), chosen);
+    assert!(
+        library
+            .page_folios(
+                &id,
+                modified,
+                &format!("{:?}", spec(chosen.font_size)),
+                chapters.len(),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        library
+            .page_folios(
+                &id,
+                modified + std::time::Duration::from_nanos(1),
+                &layout,
+                chapters.len(),
+            )
+            .unwrap()
+            .is_none()
+    );
     let mut book = Epub::open(&path).unwrap();
     let blocks = load_chapter(&mut book, restored.spine_index).unwrap();
     let text = chapter_text(&blocks);

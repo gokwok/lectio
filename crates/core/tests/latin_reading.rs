@@ -187,10 +187,7 @@ fn jane_eyre(path: &Path, spec: &PageSpec, shape: &mut impl FnMut(&str, usize, f
         }
     }
     eprintln!("latin_reading: Jane Eyre ({total} pages)");
-    assert!(
-        total >= 200,
-        "expected a full-length book, got {total} pages"
-    );
+    assert_eq!(total, 1065);
     assert!(found, "the opening of Chapter III should appear on a page");
 }
 
