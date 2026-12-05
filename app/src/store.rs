@@ -81,6 +81,7 @@ enum DownloadFailure {
     Request,
     Staging,
     Import,
+    DrmProtected,
 }
 
 impl Store {
@@ -308,13 +309,21 @@ impl Store {
                 if let Some(fixture) = fixture {
                     #[cfg(all(debug_assertions, target_abi = "sim"))]
                     std::thread::sleep(Duration::from_secs(2));
-                    let bytes = std::fs::read(fixture).map_err(|_| DownloadFailure::Staging)?;
-                    return stage_download(&bytes, &std::env::temp_dir());
+                    let bytes = std::fs::read(&fixture).map_err(|_| DownloadFailure::Staging)?;
+                    return stage_download(
+                        &bytes,
+                        fixture.extension().and_then(|ext| ext.to_str()),
+                        &std::env::temp_dir(),
+                    );
                 }
                 let session = session.ok_or(DownloadFailure::Request)?;
                 let download = store::download(&domain, &session, requested.id, &requested.hash)
                     .map_err(|_| DownloadFailure::Request)?;
-                stage_download(&download.bytes, &std::env::temp_dir())
+                stage_download(
+                    &download.bytes,
+                    download.extension.as_deref(),
+                    &std::env::temp_dir(),
+                )
             },
             move |result| match result {
                 Ok(path) => (store.emit)(Event::Downloaded {
@@ -326,8 +335,21 @@ impl Store {
         );
     }
 
-    pub(crate) fn download_imported(&self, edition: &StoreEdition, book: Option<String>) {
-        self.download_finished(edition, book.ok_or(DownloadFailure::Import));
+    pub(crate) fn download_imported(
+        &self,
+        edition: &StoreEdition,
+        result: &anyhow::Result<String>,
+    ) {
+        self.download_finished(
+            edition,
+            result.as_ref().cloned().map_err(|error| {
+                if error.is::<lectio_core::mobi::DrmProtected>() {
+                    DownloadFailure::DrmProtected
+                } else {
+                    DownloadFailure::Import
+                }
+            }),
+        );
     }
 
     fn download_finished(&self, edition: &StoreEdition, result: Result<String, DownloadFailure>) {
@@ -887,7 +909,7 @@ fn book_action(
     let supported = book
         .extension
         .as_deref()
-        .is_none_or(|ext| ext.eq_ignore_ascii_case("epub"));
+        .is_none_or(|ext| lectio_core::mobi::import_extension(ext).is_some());
     let get = UIButton::buttonWithConfiguration_primaryAction(
         &configuration,
         Some(&action(
@@ -1080,10 +1102,17 @@ fn cover_rail(
     (scroll, row)
 }
 
-fn stage_download(bytes: &[u8], dir: &Path) -> Result<tempfile::TempPath, DownloadFailure> {
+fn stage_download(
+    bytes: &[u8],
+    extension: Option<&str>,
+    dir: &Path,
+) -> Result<tempfile::TempPath, DownloadFailure> {
+    let suffix = extension
+        .and_then(lectio_core::mobi::import_extension)
+        .map_or_else(String::new, |ext| format!(".{ext}"));
     let mut temp = tempfile::Builder::new()
         .prefix("lectio-store-")
-        .suffix(".epub")
+        .suffix(&suffix)
         .tempfile_in(dir)
         .map_err(|_| DownloadFailure::Staging)?;
     temp.write_all(bytes)
@@ -1099,7 +1128,8 @@ fn download_error(owner: &UIViewController, failure: DownloadFailure) {
         DownloadFailure::Staging => {
             "The book couldn’t be saved on this iPhone. Check your available storage."
         }
-        DownloadFailure::Import => "The downloaded file couldn’t be added to your EPUB library.",
+        DownloadFailure::Import => "The downloaded file couldn’t be added to your library.",
+        DownloadFailure::DrmProtected => lectio_core::mobi::DRM_MESSAGE,
     };
     alert(owner, &tr("Couldn’t Download"), &tr(message));
 }

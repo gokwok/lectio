@@ -156,10 +156,10 @@ pub(crate) fn emit(event: ShellEvent) {
 
 pub(crate) fn store_download_finished(
     edition: &lectio_core::library::StoreEdition,
-    book: Option<String>,
+    result: &anyhow::Result<String>,
 ) {
     if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
-        store.download_imported(edition, book);
+        store.download_imported(edition, result);
     }
 }
 
@@ -687,12 +687,25 @@ pub(crate) fn top_controller() -> Option<Retained<UIViewController>> {
 }
 
 pub fn alert(title: &str, message: &str) {
+    let _ = try_alert(title, message);
+}
+
+pub(crate) fn try_alert(title: &str, message: &str) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
-    let Some(top) = top_controller() else {
-        return;
+    let Some(mut top) = VIEWS.with(|views| Some(views.borrow().as_ref()?.root.clone())) else {
+        return false;
     };
+    while let Some(presented) = top.presentedViewController() {
+        top = presented;
+    }
+    if top.isBeingPresented()
+        || top.isBeingDismissed()
+        || top.viewIfLoaded().and_then(|view| view.window()).is_none()
+    {
+        return false;
+    }
     let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
         Some(&NSString::from_str(title)),
         Some(&NSString::from_str(message)),
@@ -706,9 +719,10 @@ pub fn alert(title: &str, message: &str) {
         mtm,
     ));
     top.presentViewController_animated_completion(&alert, true, None);
+    true
 }
 
-/// 系统的文件选择器，可以多选 EPUB。选的是副本（asCopy），不用申请安全作用域访问原文件。
+/// 系统的文件选择器，可以多选图书。选的是副本（asCopy），不用申请安全作用域访问原文件。
 pub(crate) fn pick_books() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -716,13 +730,19 @@ pub(crate) fn pick_books() {
     let Some(top) = top_controller() else {
         return;
     };
-    let Some(epub) = UTType::typeWithIdentifier(&NSString::from_str("org.idpf.epub-container"))
-    else {
-        return;
-    };
+    let types: Vec<_> = [
+        "org.idpf.epub-container",
+        "com.amazon.mobi",
+        "com.amazon.azw",
+        "com.amazon.azw3",
+        "com.amazon.kfx",
+    ]
+    .into_iter()
+    .filter_map(|id| UTType::typeWithIdentifier(&NSString::from_str(id)))
+    .collect();
     let picker = UIDocumentPickerViewController::initForOpeningContentTypes_asCopy(
         UIDocumentPickerViewController::alloc(mtm),
-        &NSArray::from_retained_slice(&[epub]),
+        &NSArray::from_retained_slice(&types),
         true,
     );
     picker.setAllowsMultipleSelection(true);
