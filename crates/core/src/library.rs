@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -578,6 +579,20 @@ impl Library {
                  ALTER TABLE reading_goals ADD COLUMN coaching_minute INTEGER NOT NULL
                      DEFAULT 0 CHECK (coaching_minute BETWEEN 0 AND 59);
                  PRAGMA user_version = 7;
+                 COMMIT;",
+            )?;
+        }
+        if version < 8 {
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS page_folios (
+                     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                     epub_modified TEXT NOT NULL,
+                     layout TEXT NOT NULL,
+                     folios TEXT NOT NULL,
+                     PRIMARY KEY (book_id, epub_modified, layout)
+                 ) WITHOUT ROWID;
+                 PRAGMA user_version = 8;
                  COMMIT;",
             )?;
         }
@@ -1211,6 +1226,54 @@ impl Library {
             },
         )?;
         Ok(locator)
+    }
+
+    pub fn page_folios(
+        &self,
+        id: &str,
+        modified: SystemTime,
+        layout: &str,
+        spine_count: usize,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let stored: Option<String> = self
+            .db
+            .query_row(
+                "SELECT folios FROM page_folios
+                 WHERE book_id = ?1 AND epub_modified = ?2 AND layout = ?3",
+                params![id, format!("{modified:?}"), layout],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let folios: Vec<Vec<usize>> = serde_json::from_str(&stored)?;
+        Ok((folios.len() == spine_count
+            && folios
+                .iter()
+                .all(|starts| !starts.is_empty() && starts.is_sorted()))
+        .then_some(folios))
+    }
+
+    pub fn save_page_folios(
+        &self,
+        id: &str,
+        modified: SystemTime,
+        layout: &str,
+        folios: &[&[usize]],
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO page_folios (book_id, epub_modified, layout, folios) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (book_id, epub_modified, layout) DO UPDATE SET folios = excluded.folios
+             WHERE page_folios.folios <> excluded.folios",
+            params![
+                id,
+                format!("{modified:?}"),
+                layout,
+                serde_json::to_string(folios)?
+            ],
+        )?;
+        Ok(())
     }
 
     /// `progress` 是读到全书的几分之几；阅读器还没排完全书、算不出来时给 None，保留上次存的。

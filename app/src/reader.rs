@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::{Future, poll_fn};
 use std::ops::Range;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
@@ -138,7 +141,7 @@ struct Position {
 }
 
 /// 决定分页结果的全部设置；任何一项变了就重排。
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct LayoutKey {
     width: f32,
     height: f32,
@@ -155,6 +158,17 @@ struct LayoutKey {
     columns: usize,
     /// Scroll：一章排成一整页，不分页。
     scroll: bool,
+}
+
+impl LayoutKey {
+    fn folio_key(&self) -> String {
+        // Scroll 的页码用同一套翻页版式。分页算法或版式常量改动时递增版本。
+        let paged = Self {
+            scroll: false,
+            ..self.clone()
+        };
+        format!("1:{paged:?}")
+    }
 }
 
 /// 当前页的水平位移和拖动、回弹状态。`offset` 为负时右边的下一页露出来。
@@ -207,6 +221,7 @@ impl gpui::EventEmitter<CloseBook> for Reader {}
 pub struct Reader {
     library: Library,
     book_id: String,
+    epub_modified: Option<SystemTime>,
     /// 书库里存着的位置和百分比，和现在算出来的不同时才写。打开时还不知道存着的百分比可不可信（None），
     /// 全书排完、算得出来就写一次。
     saved: (Locator, Option<f64>),
@@ -301,6 +316,10 @@ impl Reader {
         >,
         cx: &App,
     ) -> Result<Reader> {
+        let epub_modified = path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let mut epub = Epub::open(path)?;
         let book_id = book_id(path)?;
         let library = Library::open(library_path)?;
@@ -349,6 +368,7 @@ impl Reader {
         Ok(Reader {
             library,
             book_id,
+            epub_modified,
             saved: (saved, None),
             title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
@@ -803,50 +823,120 @@ impl Reader {
             },
         ]);
         let text_system = cx.text_system().clone();
+        let folio_key = key.folio_key();
+        let cached_folios = self
+            .epub_modified
+            .filter(|_| self.shown_generation == 0)
+            .and_then(|modified| {
+                self.library
+                    .page_folios(&self.book_id, modified, &folio_key, spine_count)
+                    .unwrap_or_else(|error| {
+                        eprintln!("lectio: 页码缓存没有读出：{error:#}");
+                        None
+                    })
+            });
+        // 整套新页码排完再换掉缓存，避免同一个页码混用新旧章节的偏移。
+        let mut refreshed_folios = cached_folios.as_ref().map(|_| vec![None; spine_count]);
+        match cached_folios {
+            Some(folios) => self.folios = folios.into_iter().map(Some).collect(),
+            None if self.shown_generation == 0 => self.folios.fill(None),
+            None => {}
+        }
         let epub = self.epub.clone();
         let use_publisher_font = key.use_publisher_font;
         let known_images: Arc<HashSet<String>> = Arc::new(self.images.keys().cloned().collect());
         self.layout_key = Some(key);
         self._layout = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
             #[cfg(target_os = "ios")]
-            crate::native::activate_reader_font(
-                &fonts[0].family,
-                &text_system,
-                cx.background_executor(),
-            )
-            .await;
-            for spine in order {
+            crate::native::activate_reader_font(&fonts[0].family, &text_system, &executor).await;
+            let start_chapter = |spine| {
                 let (epub, fonts, text_system, known_images) = (
                     epub.clone(),
                     fonts.clone(),
                     text_system.clone(),
                     known_images.clone(),
                 );
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        lay_out(
-                            &epub,
-                            spine,
-                            &spec,
-                            folio_spec.as_ref(),
-                            if use_publisher_font {
-                                ChapterFonts::PublisherElse(&fonts)
-                            } else {
-                                ChapterFonts::Theme(&fonts)
-                            },
-                            &text_system,
-                            &known_images,
-                        )
-                    })
-                    .await;
+                executor.spawn(async move {
+                    lay_out(
+                        &epub,
+                        spine,
+                        &spec,
+                        folio_spec.as_ref(),
+                        if use_publisher_font {
+                            ChapterFonts::PublisherElse(&fonts)
+                        } else {
+                            ChapterFonts::Theme(&fonts)
+                        },
+                        &text_system,
+                        &known_images,
+                    )
+                })
+            };
+            let mut order = order.into_iter();
+            let Some(first) = order.next() else {
+                return;
+            };
+            let mut running = vec![(first, start_chapter(first))];
+            let parallelism = executor.num_cpus().max(1);
+            let mut all_chapters_ok = true;
+            while !running.is_empty() {
+                let (index, result) = poll_fn(|cx| {
+                    for (index, (_, task)) in running.iter_mut().enumerate() {
+                        if let Poll::Ready(result) = Pin::new(task).poll(cx) {
+                            return Poll::Ready((index, result));
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                let (spine, _) = running.swap_remove(index);
+                all_chapters_ok &= result.is_ok();
                 let accepted = this.update(cx, |reader, cx| {
-                    reader.accept(generation, spine, scroll, result, cx);
+                    reader.accept(
+                        generation,
+                        spine,
+                        scroll,
+                        result,
+                        refreshed_folios.as_deref_mut(),
+                        cx,
+                    )
                 });
-                if accepted.is_err() {
+                if !accepted.unwrap_or(false) {
                     return;
                 }
+                while running.len() < parallelism
+                    && let Some(spine) = order.next()
+                {
+                    running.push((spine, start_chapter(spine)));
+                }
             }
+            let _ = this.update(cx, |reader, cx| {
+                if generation != reader.generation {
+                    return;
+                }
+                if let Some(folios) = refreshed_folios {
+                    reader.folios = folios;
+                    reader.save_progress();
+                    cx.notify();
+                }
+                if all_chapters_ok
+                    && let Some(modified) = reader.epub_modified
+                    && let Some(folios) = reader
+                        .folios
+                        .iter()
+                        .map(Option::as_deref)
+                        .collect::<Option<Vec<_>>>()
+                    && let Err(error) = reader.library.save_page_folios(
+                        &reader.book_id,
+                        modified,
+                        &folio_key,
+                        &folios,
+                    )
+                {
+                    eprintln!("lectio: 页码缓存没有存上：{error:#}");
+                }
+            });
         });
     }
 
@@ -856,10 +946,11 @@ impl Reader {
         spine: usize,
         scroll: bool,
         result: Result<ChapterLayout>,
+        refreshed_folios: Option<&mut [Option<Vec<usize>>]>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if generation != self.generation {
-            return;
+            return false;
         }
         let layout = result.unwrap_or_else(|error| {
             eprintln!("lectio: 第 {spine} 个 spine 项排版失败：{error:#}");
@@ -875,7 +966,9 @@ impl Reader {
             self.shown_generation = generation;
             self.scrolling = scroll;
             self.chapters.iter_mut().for_each(|chapter| *chapter = None);
-            self.folios.iter_mut().for_each(|folios| *folios = None);
+            if refreshed_folios.is_none() {
+                self.folios.fill(None);
+            }
         }
         self.images.extend(layout.images);
         self.links[spine] = layout.links;
@@ -890,7 +983,7 @@ impl Reader {
             });
         }
         self.chapters[spine] = Some(Arc::new(pages));
-        self.folios[spine] = Some(if layout.folios.is_empty() {
+        refreshed_folios.unwrap_or(&mut self.folios)[spine] = Some(if layout.folios.is_empty() {
             vec![0]
         } else {
             layout.folios
@@ -908,6 +1001,7 @@ impl Reader {
         }
         self.save_progress();
         cx.notify();
+        true
     }
 
     fn set_overlay(&mut self, overlay: Overlay) {
