@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 生成书库测试用的三本小 EPUB（自制内容，可再分发）：书名、作者各不相同，用来测排序；各带一张封面。
+# 生成书库和阅读测试用的小 EPUB（自制内容，可再分发）。
 # 用法：python3 fixtures/make-epubs.py，输出到本文件旁边。需要 Pillow。
 import io
 import zipfile
@@ -18,6 +18,27 @@ CHAPTERS = [
     ("Two", "By morning the harbour was quiet again, and the keeper went home to sleep."),
 ]
 
+ANONYMOUS_BODY = """Before the lamp.
+<div class="lead" id="opening">
+    T<span>HE LAMP<span> was lit.</span></span><p class="empty"/>
+    <a href="#end">Along the shore.</a>
+    <p>Inside the cottage.</p>
+    <span class="block">Beyond the window.</span>
+    And back again.
+</div>
+<section>At the harbour.
+    <blockquote>Keep the light.<p>Watch the tide.</p>Until dawn.</blockquote>
+    <ul><li>Pack <em>a lantern.</em><br class="block"/>Carry a match.</li></ul>
+</section>
+<div class="empty"> <span> </span> </div>
+<span id="end">Home by morning.</span><p class="empty"></p>
+"""
+
+ANONYMOUS_CSS = """div.lead { text-align: center; color: #666; margin-top: 5%; }
+.empty { margin-top: 100%; }
+.block { display: block; }
+"""
+
 
 def cover(title, author, color):
     image = Image.new("RGB", (600, 900), color)
@@ -31,21 +52,19 @@ def cover(title, author, color):
     return data.getvalue()
 
 
-def chapter(heading, text):
-    return f"""<?xml version="1.0" encoding="utf-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{heading}</title></head>
-<body><h1>{heading}</h1><p>{text}</p></body></html>
-"""
-
-
-def epub(slug, title, author, color):
+def epub(slug, title, author, color, chapters, stylesheet):
+    stylesheet_item = (
+        '<item id="style" href="stylesheet.css" media-type="text/css"/>\n'
+        if stylesheet else ""
+    )
+    stylesheet_link = '<link rel="stylesheet" href="stylesheet.css"/>' if stylesheet else ""
     manifest = "\n".join(
         f'<item id="ch{i}" href="ch{i}.xhtml" media-type="application/xhtml+xml"/>'
-        for i in range(len(CHAPTERS))
+        for i in range(len(chapters))
     )
-    spine = "\n".join(f'<itemref idref="ch{i}"/>' for i in range(len(CHAPTERS)))
+    spine = "\n".join(f'<itemref idref="ch{i}"/>' for i in range(len(chapters)))
     nav_items = "\n".join(
-        f'<li><a href="ch{i}.xhtml">{heading}</a></li>' for i, (heading, _) in enumerate(CHAPTERS)
+        f'<li><a href="ch{i}.xhtml">{heading}</a></li>' for i, (heading, _) in enumerate(chapters)
     )
     opf = f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
@@ -59,7 +78,7 @@ def epub(slug, title, author, color):
 <manifest>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
 <item id="cover" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
-{manifest}
+{stylesheet_item}{manifest}
 </manifest>
 <spine>
 {spine}
@@ -92,9 +111,17 @@ def epub(slug, title, author, color):
         put("OEBPS/content.opf", opf)
         put("OEBPS/nav.xhtml", nav)
         put("OEBPS/cover.jpg", cover(title, author, color))
-        for i, (heading, text) in enumerate(CHAPTERS):
-            put(f"OEBPS/ch{i}.xhtml", chapter(heading, text))
+        if stylesheet:
+            put("OEBPS/stylesheet.css", stylesheet)
+        for i, (heading, body) in enumerate(chapters):
+            put(f"OEBPS/ch{i}.xhtml", f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>{heading}</title>{stylesheet_link}</head>
+<body>{body}</body></html>
+""")
 
 
 for book in BOOKS:
-    epub(*book)
+    epub(*book, [(heading, f"<h1>{heading}</h1><p>{text}</p>") for heading, text in CHAPTERS], "")
+
+epub("anonymous-blocks", "The Harbour Light", "Mara Quill", (38, 70, 120),
+     [("The Harbour Light", ANONYMOUS_BODY)], ANONYMOUS_CSS)
