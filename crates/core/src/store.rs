@@ -92,7 +92,7 @@ pub struct SearchPagination {
     pub next_page: Option<u32>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadQuota {
     pub daily_used: Option<u32>,
     pub daily_limit: Option<u32>,
@@ -340,7 +340,7 @@ pub fn profile(domain: &str, session: &Session) -> Result<Account> {
 }
 
 /// 书店账号的资料。邮箱和名字没在接口上实测过，公开客户端里有，所以都可能没有。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub email: Option<String>,
     pub name: Option<String>,

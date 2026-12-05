@@ -146,6 +146,7 @@ define_class!(
             let png = avatar_png(&image);
             let saved = Library::open(&self.ivars().store.library)
                 .and_then(|library| library.set_profile_avatar(Some(&png)));
+            self.ivars().store.account_changed();
             if saved.is_err() {
                 alert(
                     self,
@@ -153,7 +154,6 @@ define_class!(
                     &tr("The photo couldn’t be saved on this iPhone."),
                 );
             }
-            render(self);
         }
 
         #[unsafe(method(imagePickerControllerDidCancel:))]
@@ -192,6 +192,28 @@ impl Store {
             }
         });
         modal(presenter, &nav, None);
+    }
+
+    /// 首页右上角的账户按钮：设了头像就用圆形的头像，原色显示；没设返回 None，用系统的人形。
+    pub(crate) fn account_image(&self) -> Option<Retained<UIImage>> {
+        const SIZE: f64 = 32.0;
+        let path = Library::open(&self.library)
+            .and_then(|library| library.profile())
+            .ok()?
+            .avatar?;
+        let photo = UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))?;
+        let renderer = UIGraphicsImageRenderer::initWithSize(
+            UIGraphicsImageRenderer::alloc(),
+            CGSize::new(SIZE, SIZE),
+        );
+        let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+            let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(SIZE, SIZE));
+            objc2_ui_kit::UIBezierPath::bezierPathWithOvalInRect(bounds).addClip();
+            photo.drawInRect(bounds);
+        });
+        // SAFETY: 绘制块只在这次调用里同步执行。
+        let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+        Some(image.imageWithRenderingMode(objc2_ui_kit::UIImageRenderingMode::AlwaysOriginal))
     }
 
     pub(super) fn present_sign_in(
@@ -376,7 +398,13 @@ fn render(page: &AccountController) {
     let keychain_error = store.session.borrow().is_err();
     if *state.fetched_for.borrow() != session {
         state.fetched_for.replace(session.clone());
-        state.account.replace(None);
+        let cached = store
+            .account
+            .borrow()
+            .as_ref()
+            .filter(|(owner, _)| Some(owner) == session.as_ref())
+            .map(|(_, account)| Ok(account.clone()));
+        state.account.replace(cached);
         if let Some(session) = session.clone() {
             let domain = store.domain.clone();
             let weak = Weak::from(page);
@@ -393,6 +421,16 @@ fn render(page: &AccountController) {
                         && read_sign_in_email(&state.store.domain).as_ref() != Some(email)
                     {
                         let _ = write_session(&state.store.domain, &session, email);
+                    }
+                    // 页面整页重画会收起正开着的头像菜单，资料没变就不画。
+                    if *state.account.borrow() == Some(result.clone()) {
+                        return;
+                    }
+                    if let (Ok(account), Some(session)) = (&result, state.store.session()) {
+                        state
+                            .store
+                            .account
+                            .replace(Some((session, account.clone())));
                     }
                     state.account.replace(Some(result));
                     render(&page);
@@ -897,7 +935,7 @@ fn profile_header(
             };
             let _ = Library::open(&owner.ivars().store.library)
                 .and_then(|library| library.set_profile_avatar(None));
-            render(&owner);
+            owner.ivars().store.account_changed();
         });
         remove.setAttributes(UIMenuElementAttributes::Destructive);
         items.push(remove.into_super());
@@ -1060,7 +1098,7 @@ fn rename_prompt(page: &AccountController, current: &str) {
         let name = field_text(&field);
         let _ = Library::open(&owner.ivars().store.library)
             .and_then(|library| library.set_profile_name(Some(&name)));
-        render(&owner);
+        owner.ivars().store.account_changed();
     });
     let save = UIAlertAction::actionWithTitle_style_handler(
         Some(&NSString::from_str(&tr("Save"))),

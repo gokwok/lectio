@@ -294,6 +294,20 @@ impl HomeController {
             mtm,
         )));
         account.setAccessibilityLabel(Some(&NSString::from_str(&tr("Account"))), mtm);
+        if let Some(avatar) = controller.ivars().store.account_image() {
+            account.setImage(Some(&avatar));
+        }
+        let button = Weak::from_retained(&account);
+        let store = controller.ivars().store.clone();
+        controller
+            .ivars()
+            .store
+            .observe_account(&controller, move || {
+                if let Some(button) = button.load() {
+                    let image = store.account_image().or_else(|| symbol("person.fill", 0.0));
+                    button.setImage(image.as_deref());
+                }
+            });
         controller
             .navigationItem()
             .setRightBarButtonItems(Some(&NSArray::from_retained_slice(&[

@@ -61,6 +61,8 @@ pub(crate) struct Store {
     history_file: PathBuf,
     history: RefCell<History>,
     session: RefCell<anyhow::Result<Option<Session>>>,
+    /// 上次从接口拿到的账号资料：再打开账户页先画它，接口回来没变就不重画。
+    account: RefCell<Option<(Session, store::Account)>>,
     signing_in: Cell<bool>,
     account_observers: RefCell<Vec<AccountObserver>>,
     catalog: catalog::Catalog,
@@ -121,6 +123,7 @@ impl Store {
             } else {
                 account::read_session(&domain)
             }),
+            account: RefCell::new(None),
             domain,
             library,
             cache_dir: home.join("Library/Caches/Lectio/StoreCovers"),
