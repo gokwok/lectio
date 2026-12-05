@@ -11,10 +11,13 @@ imagesize.workspace = true
 objc2-core-foundation.workspace = true
 percent-encoding.workspace = true
 quick-xml.workspace = true
+regex = "1"
 rusqlite.workspace = true
+scraper = { version = "0.25", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3.27"
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 ureq.workspace = true
@@ -38,4 +41,8 @@ harness = false
 
 [[test]]
 name = "latin_reading"
+harness = false
+
+[[test]]
+name = "kindle"
 harness = false

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 编译 Lectio 的 iOS 模拟器版，打包成 .app，装进 iPhone 17 Pro Max 模拟器并启动。
-# 用法：app/ios/run-simulator.sh [--release] [要打开的 EPUB 路径]
+# 用法：app/ios/run-simulator.sh [--release] [要导入的 EPUB、MOBI、AZW 或 AZW3 路径]
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -14,6 +14,10 @@ fi
 book="${1:-}"
 if [[ -n "$book" && "$book" != /* ]]; then
     book="$PWD/$book"
+fi
+if [[ -n "$book" && ! -f "$book" ]]; then
+    printf '找不到图书：%s\n' "$book" >&2
+    exit 1
 fi
 
 device_name="Lectio iPhone 17 Pro Max"

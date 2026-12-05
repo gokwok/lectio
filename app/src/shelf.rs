@@ -224,7 +224,7 @@ impl LibraryList {
             ))));
         } else {
             configuration.setSecondaryText(Some(&NSString::from_str(&tr(
-                "EPUB books you import or open in Lectio appear here.",
+                "Books you import or open in Lectio appear here.",
             ))));
             let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
             button.setTitle(Some(&NSString::from_str(&tr("Import Books"))));

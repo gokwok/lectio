@@ -109,7 +109,9 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
                                 timer.await;
                                 if is_get {
                                     store.request_download(&owner, &book);
-                                } else if let Err(failure) = stage_download(&[], &invalid_dir) {
+                                } else if let Err(failure) =
+                                    stage_download(&[], Some("epub"), &invalid_dir)
+                                {
                                     download_error(&owner, failure);
                                 }
                             })

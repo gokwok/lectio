@@ -88,7 +88,7 @@ fn simulator_guest() -> bool {
 
 fn main() {
     // 真机上拿不到 Mac 的路径，也不能每次从主屏幕启动都带环境变量，所以 run-device.sh 把书拷进包里，叫 book.epub。
-    // 它和 LECTIO_BOOK 都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
+    // 它和 LECTIO_BOOK 指定的 EPUB 或 Kindle 图书都在启动时导入书库（同一本书导入几次都一样），不再直接打开。
     let bundled_book = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("book.epub")))
