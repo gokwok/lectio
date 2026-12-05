@@ -57,7 +57,9 @@ use crate::reader::{Press, Reader, SelectionAction};
 use crate::theme::Theme;
 
 mod customize;
-pub use customize::{Customize, Preview, close_customize, open_customize, update_customize};
+pub use customize::{
+    Customize, Preview, activate_reader_font, close_customize, open_customize, update_customize,
+};
 
 pub mod highlights;
 pub mod selection;

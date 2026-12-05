@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use block2::RcBlock;
-use gpui::{FontWeight, SharedString};
+use gpui::{BackgroundExecutor, FontWeight, SharedString, TextSystem, font};
 use lectio_core::library::{Columns, ThemeCustomization};
 use lectio_core::typeset::word_spacing_after;
 use objc2::rc::Retained;
@@ -999,23 +999,16 @@ unsafe extern "C-unwind" {
     ) -> bool;
 }
 
-fn download_font(
-    family: &'static str,
-    controller: &Retained<UINavigationController>,
-    list: &Retained<UIViewController>,
-    label: Retained<UILabel>,
-    downloading: std::rc::Rc<std::cell::Cell<bool>>,
-) {
-    let Some(cx) = SINK.with(|sink| Some(sink.borrow().as_ref()?.cx.clone())) else {
-        downloading.set(false);
-        return;
-    };
+const FONT_MATCH_FAILED: i32 = -1;
+const FONT_MATCHED: i32 = 101;
+
+fn begin_font_match(family: &str) -> Option<Arc<AtomicI32>> {
     let progress = Arc::new(AtomicI32::new(0));
     let report = progress.clone();
     let block = RcBlock::new(
         move |state: u32, info: NonNull<CFDictionary<CFString, CFType>>| {
             match state {
-                1 => report.store(101, Ordering::Relaxed),
+                1 => report.store(FONT_MATCHED, Ordering::Relaxed),
                 5 => {
                     // SAFETY: the CoreText download callback supplies the percentage key in this state.
                     let percent = unsafe { info.as_ref().get(kCTFontDescriptorMatchingPercentage) }
@@ -1025,7 +1018,7 @@ fn download_font(
                     report.store(percent.round().clamp(0.0, 100.0) as i32, Ordering::Relaxed);
                 }
                 8 => {
-                    report.store(-1, Ordering::Relaxed);
+                    report.store(FONT_MATCH_FAILED, Ordering::Relaxed);
                     return Bool::NO;
                 }
                 _ => {}
@@ -1048,11 +1041,63 @@ fn download_font(
             RcBlock::as_ptr(&block),
         )
     };
-    if !started {
+    started.then_some(progress)
+}
+
+// iOS can have a downloaded face on disk before it participates in CoreText font matching.
+pub async fn activate_reader_font(
+    family: &SharedString,
+    text_system: &TextSystem,
+    executor: &BackgroundExecutor,
+) {
+    if !FONT_CHOICES
+        .iter()
+        .any(|&(_, name, downloadable)| downloadable && name == family.as_ref())
+    {
+        return;
+    }
+    let request = font(family.clone());
+    let id = text_system.resolve_font(&request);
+    if text_system
+        .get_font_for_id(id)
+        .is_some_and(|resolved| resolved.family == *family)
+    {
+        return;
+    }
+    let Some(progress) = begin_font_match(family) else {
+        return;
+    };
+    for _ in 0..40 {
+        match progress.load(Ordering::Relaxed) {
+            FONT_MATCHED => {
+                // Registering zero faces invalidates GPUI's cached fallback without copying an OS font.
+                if let Err(error) = text_system.add_fonts(Vec::new()) {
+                    eprintln!("lectio: 字体缓存刷新失败：{error:#}");
+                }
+                return;
+            }
+            FONT_MATCH_FAILED => return,
+            _ => executor.timer(Duration::from_millis(50)).await,
+        }
+    }
+}
+
+fn download_font(
+    family: &'static str,
+    controller: &Retained<UINavigationController>,
+    list: &Retained<UIViewController>,
+    label: Retained<UILabel>,
+    downloading: std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    let Some(cx) = SINK.with(|sink| Some(sink.borrow().as_ref()?.cx.clone())) else {
+        downloading.set(false);
+        return;
+    };
+    let Some(progress) = begin_font_match(family) else {
         label.setText(Some(&NSString::from_str("Tap to retry")));
         downloading.set(false);
         return;
-    }
+    };
     label.setText(Some(&NSString::from_str("Downloading…")));
     let controller = objc2::rc::Weak::from_retained(controller);
     let list = objc2::rc::Weak::from_retained(list);
@@ -1068,12 +1113,12 @@ fn download_font(
                     break;
                 }
                 match progress.load(Ordering::Relaxed) {
-                    101 if font_installed(family) => {
+                    FONT_MATCHED if font_installed(family) => {
                         change(|values| values.font = Some(family.to_string()));
                         controller.popViewControllerAnimated(true);
                         break;
                     }
-                    -1 | 101 => {
+                    FONT_MATCH_FAILED | FONT_MATCHED => {
                         label.setText(Some(&NSString::from_str("Tap to retry")));
                         break;
                     }

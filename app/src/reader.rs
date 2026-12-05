@@ -790,6 +790,13 @@ impl Reader {
         let known_images: Arc<HashSet<String>> = Arc::new(self.images.keys().cloned().collect());
         self.layout_key = Some(key);
         self._layout = cx.spawn(async move |this, cx| {
+            #[cfg(target_os = "ios")]
+            crate::native::activate_reader_font(
+                &fonts[0].family,
+                &text_system,
+                cx.background_executor(),
+            )
+            .await;
             for spine in order {
                 let (epub, fonts, text_system, known_images) = (
                     epub.clone(),
