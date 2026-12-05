@@ -26,14 +26,23 @@ thread_local! {
     static APPLIED: Cell<(*const AnyObject, bool)> = const { Cell::new((std::ptr::null(), false)) };
     // 探针（reader/probe.rs）打开时收集动画帧；平时是 None，什么都不记。
     static FRAME_LOG: RefCell<Option<Vec<FrameSample>>> = const { RefCell::new(None) };
+    // 这次 link 回调里阅读器有没有重画：没重画的回调只是空转，探针不算它的耗时。
+    static DREW: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 动画中的一帧，单位秒。`timestamp` 是 link 上一帧上屏的时刻，`period` 是系统这一帧给的间隔
-/// （`targetTimestamp - timestamp`，看得出被限到 60Hz 还是在 120Hz 上掉帧），`work` 是 GPUI 画这一帧花的时间。
+/// 探针打开期间的一次 link 回调，单位秒。`timestamp` 是 link 上一帧上屏的时刻，`period` 是系统这一帧给的间隔
+/// （`targetTimestamp - timestamp`，看得出被限到 60Hz 还是在 120Hz 上掉帧），`work` 是 GPUI 画这一帧花的时间，
+/// `drew` 是阅读器这一帧有没有重画。
 pub struct FrameSample {
     pub timestamp: f64,
     pub period: f64,
     pub work: f64,
+    pub drew: bool,
+}
+
+/// 阅读器每次 `render` 时调：探针据此分出真画了的帧。
+pub fn note_drawn() {
+    DREW.with(|drew| drew.set(true));
 }
 
 pub fn start_frame_log() {
@@ -178,18 +187,17 @@ extern "C-unwind" fn render_frame(this: &AnyObject, cmd: Sel, link: &AnyObject) 
             original(this, cmd, link);
         }
     }
-    // 动画停下的那一帧画完 ANIMATING 已经是 false，翻页落定时写进度也在这一帧里，所以画前画后有一个在动就记。
-    if fast || ANIMATING.load(Ordering::Relaxed) {
-        FRAME_LOG.with(|log| {
-            if let Some(log) = log.borrow_mut().as_mut() {
-                let (timestamp, target): (f64, f64) =
-                    unsafe { (msg_send![link, timestamp], msg_send![link, targetTimestamp]) };
-                log.push(FrameSample {
-                    timestamp,
-                    period: target - timestamp,
-                    work: started.elapsed().as_secs_f64(),
-                });
-            }
-        });
-    }
+    let drew = DREW.with(|drew| drew.replace(false));
+    FRAME_LOG.with(|log| {
+        if let Some(log) = log.borrow_mut().as_mut() {
+            let (timestamp, target): (f64, f64) =
+                unsafe { (msg_send![link, timestamp], msg_send![link, targetTimestamp]) };
+            log.push(FrameSample {
+                timestamp,
+                period: target - timestamp,
+                work: started.elapsed().as_secs_f64(),
+                drew,
+            });
+        }
+    });
 }
