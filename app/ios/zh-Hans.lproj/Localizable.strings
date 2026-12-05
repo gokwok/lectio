@@ -195,6 +195,10 @@
 /* app/src/native/customize.rs */
 "B" = "B"; /* unverified */
 "Abc\n↔" = "字词\n↔"; /* unverified */
+"System" = "系统"; /* lectio-only */
+"Serif" = "衬线"; /* lectio-only */
+"Mono" = "等宽"; /* lectio-only */
+"Rounded" = "圆体"; /* lectio-only */
 "Palatino" = "Palatino";
 "Georgia" = "Georgia"; /* unverified */
 "Tap to retry" = "轻点以重试"; /* lectio-only */
