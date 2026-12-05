@@ -2393,7 +2393,7 @@ impl Render for Reader {
             }
             let bookmark = shown.max(on_page);
             let update_appearance = || {
-                crate::ios::set_status_bar(
+                let status_bar_changed = crate::ios::set_status_bar(
                     self.overlay == Overlay::None,
                     if theme.dark {
                         gpui_ios::StatusBarContentStyle::Light
@@ -2401,7 +2401,11 @@ impl Render for Reader {
                         gpui_ios::StatusBarContentStyle::Dark
                     },
                 );
-                crate::native::chrome(window, self.native_chrome(chrome, bookmark, width, height));
+                crate::native::chrome(
+                    window,
+                    self.native_chrome(chrome, bookmark, width, height),
+                    status_bar_changed,
+                );
                 match self.overlay {
                     Overlay::Contents => crate::native::update_contents(&self.native_contents()),
                     Overlay::Settings => {

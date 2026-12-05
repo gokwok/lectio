@@ -240,6 +240,8 @@ struct Views {
     more: Retained<UIButton>,
     back: Retained<UIButton>,
     chrome: Option<Chrome>,
+    /// 这一帧有按钮该显现却还藏着，等下一帧（见 `chrome`）。
+    held_back: bool,
 }
 
 /// 原生事件送往哪里。
@@ -282,7 +284,7 @@ fn emit(event: Event) {
 }
 
 /// 每帧调用。第一次调用时建好浮层和按钮，之后只在值变了时改 UIKit。
-pub fn chrome(window: &Window, chrome: Chrome) {
+pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -295,7 +297,7 @@ pub fn chrome(window: &Window, chrome: Chrome) {
             return;
         };
         let previous = views.chrome.replace(chrome);
-        if previous == Some(chrome) {
+        if previous == Some(chrome) && !views.held_back {
             return;
         }
         if previous.is_none() {
@@ -321,6 +323,7 @@ pub fn chrome(window: &Window, chrome: Chrome) {
             frame.size.width = frame.size.width.max(fitted.width);
             views.back.setFrame(frame);
         }
+        let (mut revealed, mut held_back) = (status_bar_changed, false);
         for (button, frame, opacity) in [
             (&views.close, chrome.close, chrome.opacity),
             (&views.bookmark, chrome.bookmark, chrome.bookmark_opacity),
@@ -329,7 +332,15 @@ pub fn chrome(window: &Window, chrome: Chrome) {
             button.setFrame(cg_rect(frame));
             button.setAlpha(f64::from(opacity));
             // 完全淡出后藏起来：合成器跳过它，玻璃也不再采样下面的页面。
-            button.setHidden(opacity == 0.0);
+            // 藏着的玻璃按钮显现时 UIKit 要现建玻璃，模拟器上一个 1–4ms，状态栏出来也要 1–3ms。
+            // 一帧只做其中一件，其余的晚一两帧（淡入才刚开始，看不出），点按那一帧就不会超出 120Hz 的预算。
+            let hold = opacity > 0.0 && button.isHidden() && std::mem::replace(&mut revealed, true);
+            held_back |= hold;
+            button.setHidden(opacity == 0.0 || hold);
+        }
+        views.held_back = held_back;
+        if held_back {
+            window.request_animation_frame();
         }
         if previous.is_none_or(|previous| previous.bookmarked != chrome.bookmarked) {
             highlights::accessibility_label(
@@ -697,6 +708,7 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         more,
         back,
         chrome: None,
+        held_back: false,
     })
 }
 
