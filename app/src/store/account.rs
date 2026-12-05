@@ -21,12 +21,11 @@ use objc2_ui_kit::{
     UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIButtonType,
     UIControlState, UIFontWeightBlack, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
     UIGraphicsImageRendererFormat, UIImagePickerController, UIImagePickerControllerDelegate,
-    UIImagePickerControllerEditedImage, UIImagePickerControllerInfoKey,
-    UIImagePickerControllerOriginalImage, UIImagePickerControllerSourceType, UIKeyboardType,
-    UIMenu, UIMenuElement, UIMenuElementAttributes, UIModalPresentationStyle,
-    UINavigationControllerDelegate, UIReturnKeyType, UITextAutocapitalizationType,
-    UITextBorderStyle, UITextContentTypePassword, UITextContentTypeUsername, UITextField,
-    UITextFieldViewMode,
+    UIImagePickerControllerInfoKey, UIImagePickerControllerOriginalImage,
+    UIImagePickerControllerSourceType, UIKeyboardType, UIMenu, UIMenuElement,
+    UIMenuElementAttributes, UIModalPresentationStyle, UINavigationControllerDelegate,
+    UIReturnKeyType, UIScrollViewDelegate, UITextAutocapitalizationType, UITextBorderStyle,
+    UITextContentTypePassword, UITextContentTypeUsername, UITextField, UITextFieldViewMode,
 };
 
 use super::*;
@@ -134,26 +133,20 @@ define_class!(
             picker: &UIImagePickerController,
             info: &NSDictionary<UIImagePickerControllerInfoKey, AnyObject>,
         ) {
-            let image = unsafe {
-                info.objectForKey(UIImagePickerControllerEditedImage)
-                    .or_else(|| info.objectForKey(UIImagePickerControllerOriginalImage))
-            }
-            .and_then(|image| image.downcast::<UIImage>().ok());
-            picker.dismissViewControllerAnimated_completion(true, None);
+            let image = unsafe { info.objectForKey(UIImagePickerControllerOriginalImage) }
+                .and_then(|image| image.downcast::<UIImage>().ok());
             let Some(image) = image else {
+                picker.dismissViewControllerAnimated_completion(true, None);
                 return;
             };
-            let png = avatar_png(&image);
-            let saved = Library::open(&self.ivars().store.library)
-                .and_then(|library| library.set_profile_avatar(Some(&png)));
-            self.ivars().store.account_changed();
-            if saved.is_err() {
-                alert(
-                    self,
-                    &tr("Couldn’t Save"),
-                    &tr("The photo couldn’t be saved on this iPhone."),
-                );
-            }
+            // 相册关好了再弹裁切页：两个一起动会被 UIKit 拒掉。
+            let page = Weak::from(self);
+            let open = RcBlock::new(move || {
+                if let Some(page) = page.load() {
+                    present_crop(&page, &image);
+                }
+            });
+            picker.dismissViewControllerAnimated_completion(true, Some(&open));
         }
 
         #[unsafe(method(imagePickerControllerDidCancel:))]
@@ -1016,14 +1009,13 @@ pub(crate) fn menu_item(
     }
 }
 
-/// 系统的相册选择器自带方形裁切（allowsEditing），不用相册权限。
+/// 系统相册选择器不用相册权限；选好后进自己的裁切页（系统自带的裁切页按钮不跟 App 的语言）。
 fn choose_photo(page: &AccountController) {
     let mtm = page.mtm();
     let picker = UIImagePickerController::new(mtm);
-    // PHPicker 没有裁切，这里要的正是旧选择器自带的方形裁切。
+    // 弃用提示要换 PHPicker；PHPicker 要另引一个框架，换它没有好处。
     #[allow(deprecated)]
     picker.setSourceType(UIImagePickerControllerSourceType::PhotoLibrary);
-    picker.setAllowsEditing(true);
     // SAFETY: AccountController 实现了两个委托协议；委托是弱引用，账户页开着时一直在。
     unsafe {
         picker.setDelegate(Some(
@@ -1033,11 +1025,11 @@ fn choose_photo(page: &AccountController) {
     modal(page, &picker, None);
 }
 
-/// 不超过 512 像素见方的 PNG，居中裁成正方形。头像最大画到 96pt，512 够清楚。
-fn avatar_png(image: &UIImage) -> Vec<u8> {
+/// 取图片里 `crop`（图片坐标，点）那一块，画成不超过 512 像素见方的 PNG。头像最大画到 96pt，512 够清楚。
+fn avatar_png(image: &UIImage, crop: CGRect) -> Vec<u8> {
     // SAFETY: 只读图片的尺寸和倍率。
     let (size, scale) = unsafe { (image.size(), image.scale()) };
-    let side = (size.width.min(size.height) * scale).clamp(1.0, 512.0);
+    let side = (crop.size.width * scale).clamp(1.0, 512.0);
     let format = UIGraphicsImageRendererFormat::preferredFormat();
     format.setScale(1.0);
     let renderer = UIGraphicsImageRenderer::initWithSize_format(
@@ -1045,16 +1037,266 @@ fn avatar_png(image: &UIImage) -> Vec<u8> {
         CGSize::new(side, side),
         &format,
     );
-    let fill = side / size.width.min(size.height);
-    let drawn = CGSize::new(size.width * fill, size.height * fill);
-    let origin = CGPoint::new((side - drawn.width) / 2.0, (side - drawn.height) / 2.0);
+    let k = side / crop.size.width;
+    let drawn = CGRect::new(
+        CGPoint::new(-crop.origin.x * k, -crop.origin.y * k),
+        CGSize::new(size.width * k, size.height * k),
+    );
     let image = image.retain();
     let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
-        image.drawInRect(CGRect::new(origin, drawn));
+        image.drawInRect(drawn);
     });
     // SAFETY: 绘制块只在这次调用里同步执行。
     let png = unsafe { renderer.PNGDataWithActions(RcBlock::as_ptr(&draw)) };
     png.to_vec()
+}
+
+/// 裁切页（照 quiet.md 的头像裁切）：一直是深色，整宽的正方形取景框竖直居中，框外压暗；
+/// 拖动、双指缩放都交给 UIScrollView，最小缩放刚好铺满方框，最大是它的 6 倍。
+struct Crop {
+    image: Retained<UIImage>,
+    page: Weak<AccountController>,
+    scroll: RefCell<Option<Retained<UIScrollView>>>,
+    photo: RefCell<Option<Retained<UIImageView>>>,
+    square: std::cell::Cell<CGRect>,
+}
+
+define_class!(
+    #[unsafe(super(UIViewController))]
+    #[name = "LectioAvatarCropController"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Crop]
+    struct CropController;
+
+    unsafe impl NSObjectProtocol for CropController {}
+
+    unsafe impl UIScrollViewDelegate for CropController {
+        #[unsafe(method_id(viewForZoomingInScrollView:))]
+        fn zooming(&self, _scroll: &UIScrollView) -> Option<Retained<UIView>> {
+            self.ivars().photo.borrow().clone().map(Retained::into_super)
+        }
+    }
+
+    impl CropController {
+        #[unsafe(method(viewDidLayoutSubviews))]
+        fn layout(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidLayoutSubviews];
+            }
+            if self.ivars().scroll.borrow().is_none() {
+                self.build();
+            }
+        }
+    }
+);
+
+impl CropController {
+    fn build(&self) {
+        let mtm = self.mtm();
+        let Some(view) = self.view() else {
+            return;
+        };
+        let bounds = view.bounds();
+        let safe = view.safeAreaInsets();
+        let side = bounds.size.width;
+        let square = CGRect::new(
+            CGPoint::new(0.0, ((bounds.size.height - side) / 2.0).round()),
+            CGSize::new(side, side),
+        );
+        self.ivars().square.set(square);
+        let image = &self.ivars().image;
+        // SAFETY: 只读图片的尺寸。
+        let size = unsafe { image.size() };
+
+        let scroll = UIScrollView::new(mtm);
+        scroll.setFrame(bounds);
+        scroll.setShowsHorizontalScrollIndicator(false);
+        scroll.setShowsVerticalScrollIndicator(false);
+        scroll.setContentInsetAdjustmentBehavior(
+            objc2_ui_kit::UIScrollViewContentInsetAdjustmentBehavior::Never,
+        );
+        scroll.setAlwaysBounceVertical(true);
+        scroll.setAlwaysBounceHorizontal(true);
+        // 内容只能拖到图片边缘贴着方框边缘：上下各留出方框以外的那段。
+        scroll.setContentInset(objc2_ui_kit::UIEdgeInsets {
+            top: square.origin.y,
+            left: 0.0,
+            bottom: bounds.size.height - square.origin.y - side,
+            right: 0.0,
+        });
+        let photo = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(image));
+        photo.setFrame(CGRect::new(CGPoint::ZERO, size));
+        scroll.addSubview(&photo);
+        // 缩放要先有委托交出被缩放的视图，所以先存好图片视图、设委托，再设缩放比例。
+        self.ivars().photo.replace(Some(photo.clone()));
+        // SAFETY: 委托是这个控制器自己，裁切页开着时一直在。
+        unsafe { scroll.setDelegate(Some(ProtocolObject::from_ref(self))) };
+
+        scroll.setContentSize(size);
+        let fill = side / size.width.min(size.height);
+        scroll.setMinimumZoomScale(fill);
+        scroll.setMaximumZoomScale(fill * 6.0);
+        scroll.setZoomScale(fill);
+        scroll.setContentOffset(CGPoint::new(
+            (size.width * fill - side) / 2.0,
+            (size.height * fill - side) / 2.0 - square.origin.y,
+        ));
+        view.addSubview(&scroll);
+
+        for band in [
+            CGRect::new(CGPoint::ZERO, CGSize::new(side, square.origin.y)),
+            CGRect::new(
+                CGPoint::new(0.0, square.origin.y + side),
+                CGSize::new(side, bounds.size.height - square.origin.y - side),
+            ),
+        ] {
+            let dim = UIView::new(mtm);
+            dim.setFrame(band);
+            dim.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.5)));
+            dim.setUserInteractionEnabled(false);
+            view.addSubview(&dim);
+        }
+        let frame = UIView::new(mtm);
+        frame.setFrame(square);
+        frame.layer().setBorderWidth(1.0);
+        // SAFETY: 只取一个固定颜色的 CGColor。
+        let edge = unsafe { UIColor::colorWithWhite_alpha(1.0, 0.6).CGColor() };
+        frame.layer().setBorderColor(Some(&edge));
+        frame.setUserInteractionEnabled(false);
+        view.addSubview(&frame);
+
+        let title = label(
+            &tr("Move and Scale"),
+            17.0,
+            unsafe { UIFontWeightSemibold },
+            &UIColor::whiteColor(),
+            mtm,
+        );
+        title.setTextAlignment(objc2_ui_kit::NSTextAlignment::Center);
+        title.setFrame(CGRect::new(
+            CGPoint::new(0.0, safe.top + 38.0),
+            CGSize::new(side, 24.0),
+        ));
+        view.addSubview(&title);
+
+        let bar_height = 73.0 + safe.bottom;
+        let bar = UIView::new(mtm);
+        bar.setFrame(CGRect::new(
+            CGPoint::new(0.0, bounds.size.height - bar_height),
+            CGSize::new(side, bar_height),
+        ));
+        bar.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.55)));
+        view.addSubview(&bar);
+        let owner = Weak::from(self);
+        let cancel = crop_button(
+            &tr("Cancel"),
+            unsafe { UIFontWeightRegular },
+            mtm,
+            move || {
+                if let Some(owner) = owner.load() {
+                    owner.dismissViewControllerAnimated_completion(true, None);
+                }
+            },
+        );
+        cancel.setFrame(CGRect::new(
+            CGPoint::new(12.0, 0.0),
+            CGSize::new(100.0, 73.0),
+        ));
+        cancel.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
+        bar.addSubview(&cancel);
+        let owner = Weak::from(self);
+        let choose = crop_button(
+            &tr("Choose"),
+            unsafe { UIFontWeightSemibold },
+            mtm,
+            move || {
+                if let Some(owner) = owner.load() {
+                    owner.choose();
+                }
+            },
+        );
+        choose.setFrame(CGRect::new(
+            CGPoint::new(side - 112.0, 0.0),
+            CGSize::new(100.0, 73.0),
+        ));
+        choose.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Trailing);
+        bar.addSubview(&choose);
+
+        self.ivars().scroll.replace(Some(scroll));
+    }
+
+    fn choose(&self) {
+        let state = self.ivars();
+        let Some(scroll) = state.scroll.borrow().clone() else {
+            return;
+        };
+        let square = state.square.get();
+        let zoom = scroll.zoomScale();
+        let offset = scroll.contentOffset();
+        let crop = CGRect::new(
+            CGPoint::new(
+                (offset.x + square.origin.x) / zoom,
+                (offset.y + square.origin.y) / zoom,
+            ),
+            CGSize::new(square.size.width / zoom, square.size.height / zoom),
+        );
+        let png = avatar_png(&state.image, crop);
+        let page = state.page.load();
+        self.dismissViewControllerAnimated_completion(true, None);
+        let Some(page) = page else {
+            return;
+        };
+        let saved = Library::open(&page.ivars().store.library)
+            .and_then(|library| library.set_profile_avatar(Some(&png)));
+        page.ivars().store.account_changed();
+        if saved.is_err() {
+            alert(
+                &page,
+                &tr("Couldn’t Save"),
+                &tr("The photo couldn’t be saved on this iPhone."),
+            );
+        }
+    }
+}
+
+fn crop_button(
+    title: &str,
+    weight: objc2_ui_kit::UIFontWeight,
+    mtm: MainThreadMarker,
+    handler: impl Fn() + 'static,
+) -> Retained<UIButton> {
+    let button = UIButton::buttonWithType(UIButtonType::System, mtm);
+    unsafe { button.setTintColor(Some(&UIColor::whiteColor())) };
+    button.setAttributedTitle_forState(
+        Some(&styled(
+            title,
+            &UIFont::systemFontOfSize_weight(17.0, weight),
+            &UIColor::whiteColor(),
+        )),
+        UIControlState::Normal,
+    );
+    button.addAction_forControlEvents(&action(handler, mtm), UIControlEvents::TouchUpInside);
+    button
+}
+
+fn present_crop(page: &AccountController, image: &UIImage) {
+    let mtm = page.mtm();
+    let crop = CropController::alloc(mtm).set_ivars(Crop {
+        image: image.retain(),
+        page: Weak::from(page),
+        scroll: RefCell::new(None),
+        photo: RefCell::new(None),
+        square: std::cell::Cell::new(CGRect::ZERO),
+    });
+    let crop: Retained<CropController> = unsafe { msg_send![super(crop), init] };
+    crop.view()
+        .expect("Crop view")
+        .setBackgroundColor(Some(&UIColor::blackColor()));
+    crop.setOverrideUserInterfaceStyle(objc2_ui_kit::UIUserInterfaceStyle::Dark);
+    // 拖图片时容易误触下滑收起。
+    crop.setModalInPresentation(true);
+    crop.setModalPresentationStyle(UIModalPresentationStyle::FullScreen);
+    modal(page, &crop, None);
 }
 
 fn rename_prompt(page: &AccountController, current: &str) {

@@ -298,6 +298,8 @@
 "Change Photo" = "更换头像"; /* lectio-only */
 "Choose Photo" = "从照片中选取"; /* lectio-only */
 "Remove Photo" = "移除头像"; /* lectio-only */
+"Move and Scale" = "移动和缩放";
+"Choose" = "选取";
 "Name" = "名字";
 "Shown on your account." = "显示在你的账户上。"; /* lectio-only */
 "The photo couldn’t be saved on this iPhone." = "无法将照片保存到此iPhone。"; /* lectio-only */

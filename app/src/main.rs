@@ -137,6 +137,7 @@ fn main() {
             && screen.starts_with("store")
         {
             store::debug::open(&screen, &home, &library, cx);
+            appearance::apply(objc2::MainThreadMarker::new().expect("main thread"));
             return;
         }
         #[cfg(target_os = "ios")]
