@@ -31,6 +31,8 @@ objc2-ui-kit = { workspace = true, features = [
     "UINavigationBar",
     "UINavigationController",
     "UINavigationItem",
+    "UIPageViewController",
+    "UIRefreshControl",
     "UISearchBar",
     "UISearchController",
     "UISearchTextField",

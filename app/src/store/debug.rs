@@ -98,7 +98,9 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
                         }
                         .summary(),
                     };
-                    let owner = product::open(&preview_store, &root, book.clone(), None);
+                    let siblings = product::Siblings::new();
+                    siblings.add(&book, None);
+                    let owner = product::open(&preview_store, &root, siblings, 0);
                     if is_get || staging_failure {
                         let invalid_dir = preview_store.history_file.clone();
                         let timer = preview_store.background.timer(Duration::from_millis(750));

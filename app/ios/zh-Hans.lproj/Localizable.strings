@@ -307,6 +307,11 @@
 "Explore best-selling books in this genre." = "探索此类型的畅销图书。"; /* unverified */
 "Read Fiction Bestsellers" = "阅读畅销小说"; /* unverified */
 "Read Popular Mysteries & Thrillers" = "阅读热门悬疑与惊悚小说"; /* unverified */
+"Picked for you from your reading." = "根据你的阅读为你挑选。";
+"New books you can start today." = "今天就能开始读的新书。";
+"Explore the books readers love." = "探索读者喜爱的图书。";
+"Find your next great novel." = "找到你的下一本好小说。";
+"Twists you won’t see coming." = "意想不到的反转。";
 "Most Popular" = "最热门"; /* lectio-only */
 "Recently Added" = "最近添加";
 "Popular in Chinese" = "热门中文图书"; /* lectio-only */
@@ -361,3 +366,5 @@
 
 /* app/src/store/debug.rs */
 "Book Details" = "图书详情"; /* lectio-only */
+"Featured" = "精选推荐";
+"Book Recommendation" = "图书推荐";

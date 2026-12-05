@@ -34,56 +34,141 @@ const PUBLIC_FEEDS: [Feed; 5] = [
 struct HomeFeed {
     feed: Feed,
     title: &'static str,
-    subtitle: Option<&'static str>,
-    cover_width: f64,
+    subtitle: &'static str,
+    large: bool,
 }
 
+impl HomeFeed {
+    /// 封面格子的宽高，量自 Apple 图书主页：大封面 180×275、小封面 82×125，格子留出一点余量。
+    fn slot(self) -> (f64, f64) {
+        if self.large {
+            (180.0, 278.0)
+        } else {
+            (82.0, 125.0)
+        }
+    }
+}
+
+// 主页只放图书，不放有声书。大小封面交替，学 Apple 的节奏。
 const HOME_FEEDS: [HomeFeed; 7] = [
     HomeFeed {
         feed: Feed::Popular,
         title: "Current Bestsellers",
-        subtitle: Some("See what’s popular right now."),
-        cover_width: 180.0,
+        subtitle: "See what’s popular right now.",
+        large: true,
     },
     HomeFeed {
         feed: Feed::Recommended,
         title: "Recommended",
-        subtitle: None,
-        cover_width: 84.0,
+        subtitle: "Picked for you from your reading.",
+        large: false,
     },
     HomeFeed {
         feed: Feed::RecentlyAdded,
         title: "Start Reading for Free",
-        subtitle: None,
-        cover_width: 180.0,
+        subtitle: "New books you can start today.",
+        large: true,
     },
     HomeFeed {
         feed: Feed::Favorites,
         title: "Customer Favorites",
-        subtitle: None,
-        cover_width: 180.0,
+        subtitle: "Explore the books readers love.",
+        large: true,
     },
     HomeFeed {
         feed: Feed::HorrorManga,
         title: "Horror Manga",
-        subtitle: Some("Explore best-selling books in this genre."),
-        cover_width: 84.0,
+        subtitle: "Explore best-selling books in this genre.",
+        large: false,
     },
     HomeFeed {
         feed: Feed::Fiction,
         title: "Read Fiction Bestsellers",
-        subtitle: None,
-        cover_width: 180.0,
+        subtitle: "Find your next great novel.",
+        large: true,
     },
     HomeFeed {
         feed: Feed::Mysteries,
         title: "Read Popular Mysteries & Thrillers",
-        subtitle: None,
-        cover_width: 180.0,
+        subtitle: "Twists you won’t see coming.",
+        large: true,
     },
 ];
 
+pub(crate) struct HomeShelf {
+    feed: HomeFeed,
+    books: Rc<[BookSummary]>,
+}
+
+impl HomeShelf {
+    /// 一条色带的高度：封面格子顶在 +92，封面底到色带底还有 33。
+    pub(crate) fn height(&self) -> f64 {
+        92.0 + self.feed.slot().1 + 33.0
+    }
+
+    /// 精选推荐从"推荐"（登录后才有）里取前几本，没有就取"当前畅销书"；取走的书不再在原来的书架里重复出现。
+    pub(crate) fn split_hero(shelves: &[HomeShelf]) -> (Option<HomeShelf>, Vec<HomeShelf>) {
+        let source = shelves
+            .iter()
+            .position(|shelf| shelf.feed.feed == Feed::Recommended)
+            .or_else(|| {
+                shelves
+                    .iter()
+                    .position(|shelf| shelf.feed.feed == Feed::Popular)
+            });
+        let Some(source) = source else {
+            return (None, shelves.iter().map(HomeShelf::copy).collect());
+        };
+        let books = &shelves[source].books;
+        let hero = HomeShelf {
+            feed: shelves[source].feed,
+            books: books.iter().take(HERO_COUNT).cloned().collect(),
+        };
+        let rest = shelves
+            .iter()
+            .enumerate()
+            .map(|(index, shelf)| {
+                if index == source {
+                    HomeShelf {
+                        feed: shelf.feed,
+                        books: books.iter().skip(HERO_COUNT).cloned().collect(),
+                    }
+                } else {
+                    shelf.copy()
+                }
+            })
+            .filter(|shelf| !shelf.books.is_empty())
+            .collect();
+        (Some(hero), rest)
+    }
+
+    fn copy(&self) -> HomeShelf {
+        HomeShelf {
+            feed: self.feed,
+            books: self.books.clone(),
+        }
+    }
+}
+
+/// 精选推荐色带的高度：卡片顶在 +68.7，卡片底到色带底 31。
+pub(crate) const HERO_BAND_HEIGHT: f64 = 68.7 + 370.0 + 31.3;
+
 impl Feed {
+    fn cache_name(self) -> &'static str {
+        match self {
+            Self::Popular => "popular.json",
+            Self::RecentlyAdded => "recently-added.json",
+            Self::Chinese => "chinese.json",
+            Self::History => "history.json",
+            Self::ScienceFiction => "science-fiction.json",
+            Self::Recommended => "recommended.json",
+            Self::Favorites => "favorites.json",
+            Self::HorrorManga => "horror-manga.json",
+            Self::Fiction => "fiction.json",
+            Self::Mysteries => "mysteries.json",
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Popular => "Most Popular",
@@ -156,6 +241,65 @@ impl Feed {
 }
 
 pub(super) type FeedResult = Result<Rc<[BookSummary]>, ()>;
+
+const FEED_FRESH: u64 = 24 * 3600;
+/// `book_like` 的规则改了就加一，按旧规则筛过的书单整份作废、重新拉。
+const COVER_RULE: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct CachedFeed {
+    fetched_at: u64,
+    books: Vec<BookSummary>,
+    /// 还没检查封面的书。先查够一屏交给界面，剩下的在后台查完再并进 `books`。
+    #[serde(default)]
+    unchecked: Vec<BookSummary>,
+    #[serde(default)]
+    cover_rule: u32,
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// 联网拉书单，从头检查封面（见 `presentable`），凑够 16 本合格的就停：主页一排摆 12 本、书店预览最多 16 本，
+/// 这一批就够界面一次摆齐。剩下的书记在 `unchecked` 里，交给 `check_rest` 在后台查完。
+fn fetch_presentable(
+    feed: Feed,
+    domain: &str,
+    session: Option<&Session>,
+    covers: &Path,
+    file: &Path,
+) -> anyhow::Result<CachedFeed> {
+    let books = feed.fetch(domain, session)?;
+    let mut checked = 0;
+    let mut good = Vec::new();
+    while good.len() < 16 && checked < books.len() {
+        let batch = &books[checked..(checked + 12).min(books.len())];
+        good.extend(presentable(batch.to_vec(), covers));
+        checked += batch.len();
+    }
+    let cached = CachedFeed {
+        fetched_at: unix_seconds(),
+        books: good,
+        unchecked: books[checked..].to_vec(),
+        cover_rule: COVER_RULE,
+    };
+    write_feed(file, &cached);
+    Ok(cached)
+}
+
+fn write_feed(file: &Path, cached: &CachedFeed) {
+    if let Some(dir) = file.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && let Ok(json) = serde_json::to_vec(cached)
+        && let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir)
+        && temp.write_all(&json).is_ok()
+    {
+        let _ = temp.persist(file);
+    }
+}
 type FeedListener = Box<dyn FnOnce(FeedResult)>;
 
 enum FeedState {
@@ -226,6 +370,8 @@ define_class!(
 );
 
 impl Store {
+    /// 书单先看内存，再看磁盘：24 小时内的缓存直接用；更旧的先拿来显示，同时在后台换新，
+    /// 新书单下次进来才用上，免得内容在眼前跳动。都没有才联网。
     pub(super) fn load_feed(self: &Rc<Self>, feed: Feed, done: impl FnOnce(FeedResult) + 'static) {
         let session = if feed == Feed::Recommended {
             let Some(session) = self.session() else {
@@ -255,11 +401,28 @@ impl Store {
         drop(feeds);
 
         let domain = self.domain.clone();
+        let covers = self.cache_dir.clone();
+        let file = self.feed_dir.join(feed.cache_name());
         let store = Rc::downgrade(self);
         let revision = self.catalog.recommendation_revision.get();
         self.run(
-            move || feed.fetch(&domain, session.as_ref()),
-            move |result| {
+            move || {
+                let cached = std::fs::read(&file)
+                    .ok()
+                    .and_then(|json| serde_json::from_slice::<CachedFeed>(&json).ok())
+                    .filter(|cached| cached.cover_rule == COVER_RULE);
+                match cached {
+                    Some(cached) => {
+                        let stale = unix_seconds().saturating_sub(cached.fetched_at) > FEED_FRESH;
+                        (Ok(cached), stale)
+                    }
+                    None => (
+                        fetch_presentable(feed, &domain, session.as_ref(), &covers, &file),
+                        false,
+                    ),
+                }
+            },
+            move |(result, stale)| {
                 let Some(store) = store.upgrade() else {
                     return;
                 };
@@ -268,7 +431,11 @@ impl Store {
                 {
                     return;
                 }
-                let result: FeedResult = result.map(Rc::from).map_err(|_| ());
+                let unchecked = result
+                    .as_ref()
+                    .is_ok_and(|cached| !cached.unchecked.is_empty());
+                let result: FeedResult =
+                    result.map(|cached| Rc::from(cached.books)).map_err(|_| ());
                 let mut feeds = store.catalog.feeds.borrow_mut();
                 let Some(FeedState::Loading(listeners)) = feeds.remove(&feed) else {
                     return;
@@ -279,6 +446,83 @@ impl Store {
                 drop(feeds);
                 for listener in listeners {
                     listener(result.clone());
+                }
+                if stale {
+                    store.refresh_feed(feed, |_| {});
+                } else if unchecked {
+                    store.check_rest(feed);
+                }
+            },
+        );
+    }
+
+    /// 把缓存里还没检查的书查完，合格的接在后面，写回磁盘，内存里的书单也换成完整的。
+    fn check_rest(self: &Rc<Self>, feed: Feed) {
+        let covers = self.cache_dir.clone();
+        let file = self.feed_dir.join(feed.cache_name());
+        let store = Rc::downgrade(self);
+        self.run(
+            move || {
+                let mut cached: CachedFeed =
+                    serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+                let rest = std::mem::take(&mut cached.unchecked);
+                cached.books.extend(presentable(rest, &covers));
+                write_feed(&file, &cached);
+                Some(cached.books)
+            },
+            move |books| {
+                let (Some(store), Some(books)) = (store.upgrade(), books) else {
+                    return;
+                };
+                let mut feeds = store.catalog.feeds.borrow_mut();
+                if !matches!(feeds.get(&feed), Some(FeedState::Loading(_))) {
+                    feeds.insert(feed, FeedState::Ready(Rc::from(books)));
+                }
+            },
+        );
+    }
+
+    /// 不管缓存，联网重拉一遍并写回磁盘。失败时内存和磁盘里的旧书单都不动。
+    pub(super) fn refresh_feed(
+        self: &Rc<Self>,
+        feed: Feed,
+        done: impl FnOnce(FeedResult) + 'static,
+    ) {
+        let session = self.session();
+        if feed == Feed::Recommended && session.is_none() {
+            done(Err(()));
+            return;
+        }
+        let domain = self.domain.clone();
+        let covers = self.cache_dir.clone();
+        let file = self.feed_dir.join(feed.cache_name());
+        let store = Rc::downgrade(self);
+        let revision = self.catalog.recommendation_revision.get();
+        self.run(
+            move || fetch_presentable(feed, &domain, session.as_ref(), &covers, &file),
+            move |result| {
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                if feed == Feed::Recommended
+                    && store.catalog.recommendation_revision.get() != revision
+                {
+                    return;
+                }
+                let unchecked = result
+                    .as_ref()
+                    .is_ok_and(|cached| !cached.unchecked.is_empty());
+                let result: FeedResult =
+                    result.map(|cached| Rc::from(cached.books)).map_err(|_| ());
+                if let Ok(books) = &result {
+                    let mut feeds = store.catalog.feeds.borrow_mut();
+                    if !matches!(feeds.get(&feed), Some(FeedState::Loading(_))) {
+                        feeds.insert(feed, FeedState::Ready(books.clone()));
+                    }
+                }
+                done(result);
+                if unchecked {
+                    store.check_rest(feed);
                 }
             },
         );
@@ -316,11 +560,13 @@ impl Store {
             };
             preview(self, &controller, &section, feed, artwork);
         }
-        for feed in [Feed::Popular, Feed::RecentlyAdded] {
+        // 和主页一样：每个分区的书单都到了（成功或失败）才整页一起出现，最多等 8 秒。
+        // 分区自己的监听先登记，所以这里收到回调时，分区已经摆好了。
+        let reveal: Rc<dyn Fn()> = {
             let indicator = Weak::from(&*indicator);
             let overview = Weak::from(&*overview);
             let content = Weak::from(&*content);
-            self.load_feed(feed, move |_| {
+            Rc::new(move || {
                 if let (Some(indicator), Some(overview), Some(content)) =
                     (indicator.load(), overview.load(), content.load())
                     && indicator.superview().is_some()
@@ -329,8 +575,21 @@ impl Store {
                     overview.setHidden(false);
                     content.addArrangedSubview(&overview);
                 }
-            });
+            })
+        };
+        let mut waiting: Vec<Feed> = PUBLIC_FEEDS.to_vec();
+        if self.session().is_some() {
+            waiting.push(Feed::Recommended);
         }
+        let remaining = Rc::new(Cell::new(waiting.len()));
+        let timer = self.background.timer(Duration::from_secs(8));
+        let late = reveal.clone();
+        self.foreground
+            .spawn(async move {
+                timer.await;
+                late();
+            })
+            .detach();
 
         let recommendations = vertical(12.0, mtm);
         overview.addArrangedSubview(&recommendations);
@@ -344,6 +603,16 @@ impl Store {
             }
         };
         update(self, &controller, &recommendations);
+        for feed in waiting {
+            let remaining = remaining.clone();
+            let reveal = reveal.clone();
+            self.load_feed(feed, move |_| {
+                remaining.set(remaining.get() - 1);
+                if remaining.get() == 0 {
+                    reveal();
+                }
+            });
+        }
         let revision = Cell::new(self.catalog.recommendation_revision.get());
         let owner = Weak::from(&*controller);
         let recommendations = Weak::from(&*recommendations);
@@ -362,126 +631,126 @@ impl Store {
         nav.into_super()
     }
 
-    pub(crate) fn home_shelves(
+    /// 主页的书架一次拿齐：每排都到了（成功或失败）再一起交出去，最多等 8 秒，没到的那排这次不摆。
+    /// `refresh` 为真时先联网重拉，拉不到就用手上的旧书单。
+    pub(crate) fn load_home(
         self: &Rc<Self>,
-        controller: &UIViewController,
-        relayout: impl Fn() + 'static,
-    ) -> Retained<UIStackView> {
-        let mtm = controller.mtm();
-        let shelves = vertical(49.0, mtm);
-        let relayout: Rc<dyn Fn()> = Rc::new(relayout);
-        for shelf in HOME_FEEDS {
-            let section = vertical(18.0, mtm);
-            shelves.addArrangedSubview(&section);
-            home_shelf(self, controller, &section, shelf, &relayout);
-            if shelf.feed != Feed::Recommended {
-                continue;
-            }
-            let revision = Cell::new(self.catalog.recommendation_revision.get());
-            let controller_ref = Weak::from(controller);
-            let section = Weak::from(&*section);
-            let store = Rc::downgrade(self);
-            let relayout = relayout.clone();
-            self.observe_account(controller, move || {
-                let (Some(store), Some(controller), Some(section)) =
-                    (store.upgrade(), controller_ref.load(), section.load())
-                else {
+        refresh: bool,
+        done: impl FnOnce(Rc<[HomeShelf]>) + 'static,
+    ) {
+        let signed_in = self.session().is_some();
+        let feeds: Rc<[HomeFeed]> = HOME_FEEDS
+            .into_iter()
+            .filter(|shelf| shelf.feed != Feed::Recommended || signed_in)
+            .collect();
+        let results = Rc::new(RefCell::new(vec![None; feeds.len()]));
+        let remaining = Rc::new(Cell::new(feeds.len()));
+        let done = RefCell::new(Some(done));
+        let finish: Rc<dyn Fn()> = {
+            let feeds = feeds.clone();
+            let results = results.clone();
+            Rc::new(move || {
+                let Some(done) = done.borrow_mut().take() else {
                     return;
                 };
-                let current = store.catalog.recommendation_revision.get();
-                if revision.replace(current) != current {
-                    home_shelf(&store, &controller, &section, shelf, &relayout);
-                }
-            });
-        }
-        shelves
-    }
-}
-
-fn home_shelf(
-    store: &Rc<Store>,
-    controller: &UIViewController,
-    section: &UIStackView,
-    shelf: HomeFeed,
-    relayout: &Rc<dyn Fn()>,
-) {
-    remove_content(section);
-    let available = shelf.feed != Feed::Recommended || store.session().is_some();
-    section.setHidden(!available);
-    if !available {
-        relayout();
-        return;
-    }
-    let mtm = controller.mtm();
-    let header = vertical(2.0, mtm);
-    let heading = feed_heading(store, controller, shelf.feed, shelf.title);
-    header.addArrangedSubview(&heading);
-    if let Some(subtitle) = shelf.subtitle {
-        header.addArrangedSubview(&secondary(&tr(subtitle), 15.0, mtm));
-    }
-    let right = if shelf.feed == Feed::Mysteries {
-        115.0
-    } else {
-        32.0
-    };
-    section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, right)));
-    let pending = padded(&loading(mtm), insets(16.0, 0.0, 16.0, 0.0));
-    section.addArrangedSubview(&pending);
-    relayout();
-    let owner = Weak::from(controller);
-    let target = Weak::from(section);
-    let pending = Weak::from(&*pending);
-    let screen_store = Rc::downgrade(store);
-    let relayout = relayout.clone();
-    store.load_feed(shelf.feed, move |result| {
-        let (Some(store), Some(controller), Some(section), Some(pending)) = (
-            screen_store.upgrade(),
-            owner.load(),
-            target.load(),
-            pending.load(),
-        ) else {
-            return;
-        };
-        pending.removeFromSuperview();
-        match result {
-            Ok(books) if !books.is_empty() => {
-                let width = shelf.cover_width;
-                let height = (width * 1.5).round();
-                let (rail, row) = cover_rail(height, 16.0, mtm);
-                rail.setClipsToBounds(true);
-                rail.setContentInsetAdjustmentBehavior(
-                    objc2_ui_kit::UIScrollViewContentInsetAdjustmentBehavior::Never,
-                );
-                rail.setScrollsToTop(false);
-                for book in books
+                let shelves: Rc<[HomeShelf]> = feeds
                     .iter()
-                    .filter(|book| book.cover_url.is_some())
-                    .take(12)
-                {
-                    let tile = vertical(0.0, mtm);
-                    let cover = cover_view(&store, book, width, height, mtm);
-                    tile.addArrangedSubview(&cover);
-                    book_hit_area(&store, &controller, book, &cover, &tile);
-                    row.addArrangedSubview(&tile);
+                    .zip(results.borrow().iter())
+                    .filter_map(|(feed, books): (_, &Option<Rc<[BookSummary]>>)| {
+                        let books = books.clone()?;
+                        (!books.is_empty()).then_some(HomeShelf { feed: *feed, books })
+                    })
+                    .collect();
+                done(shelves);
+            })
+        };
+        if feeds.is_empty() {
+            finish();
+            return;
+        }
+        for (index, shelf) in feeds.iter().enumerate() {
+            let results = results.clone();
+            let remaining = remaining.clone();
+            let finish = finish.clone();
+            let arrive = move |result: FeedResult| {
+                results.borrow_mut()[index] = result.ok();
+                remaining.set(remaining.get() - 1);
+                if remaining.get() == 0 {
+                    finish();
                 }
-                section.addArrangedSubview(&rail);
-            }
-            Ok(_) => section.setHidden(true),
-            Err(()) => {
-                let retry = relayout.clone();
-                feed_status(
-                    &section,
-                    &tr("This section couldn’t load."),
-                    Some(Box::new(move || {
-                        if let (Some(owner), Some(section)) = (owner.load(), target.load()) {
-                            home_shelf(&store, &owner, &section, shelf, &retry);
-                        }
-                    })),
-                );
+            };
+            let feed = shelf.feed;
+            if refresh {
+                let store = Rc::downgrade(self);
+                self.refresh_feed(feed, move |result| match (result, store.upgrade()) {
+                    (Err(()), Some(store)) => store.load_feed(feed, arrive),
+                    (result, _) => arrive(result),
+                });
+            } else {
+                self.load_feed(feed, arrive);
             }
         }
-        relayout();
-    });
+        let timer = self.background.timer(Duration::from_secs(8));
+        self.foreground
+            .spawn(async move {
+                timer.await;
+                finish();
+            })
+            .detach();
+    }
+
+    /// 主页上的一条书架色带，量自 Apple 图书主页（440pt 宽）：标题字形顶在 +30.7，副标题 +59，
+    /// 封面格子 +92。色带顶上白、往下压到约 240 灰，下一条又从白开始。
+    pub(crate) fn home_band(
+        self: &Rc<Self>,
+        controller: &UIViewController,
+        shelf: &HomeShelf,
+        frame: CGRect,
+    ) -> Retained<UIView> {
+        let mtm = controller.mtm();
+        let band = band_backdrop(frame, mtm);
+        let width = frame.size.width;
+
+        let heading = feed_heading(
+            self,
+            controller,
+            shelf.feed.feed,
+            shelf.feed.title,
+            &UIFont::systemFontOfSize_weight(22.0, unsafe { UIFontWeightBold }),
+        );
+        heading.setFrame(CGRect::new(
+            CGPoint::new(32.0, 23.0),
+            CGSize::new(width - 64.0, 30.0),
+        ));
+        band.addSubview(&heading);
+        let subtitle = secondary(&tr(shelf.feed.subtitle), 15.0, mtm);
+        subtitle.setFrame(CGRect::new(
+            CGPoint::new(32.0, 55.5),
+            CGSize::new(width - 64.0, 20.0),
+        ));
+        band.addSubview(&subtitle);
+
+        let (cover_width, cover_height) = shelf.feed.slot();
+        let (rail, row) = cover_rail(cover_height, 16.0, mtm);
+        rail.setFrame(CGRect::new(
+            CGPoint::new(0.0, 92.0),
+            CGSize::new(width, cover_height),
+        ));
+        rail.setContentInsetAdjustmentBehavior(
+            objc2_ui_kit::UIScrollViewContentInsetAdjustmentBehavior::Never,
+        );
+        rail.setScrollsToTop(false);
+        let siblings = Siblings::new();
+        for book in shelf.books.iter().take(12) {
+            let tile = vertical(0.0, mtm);
+            let cover = cover_view(self, book, cover_width, cover_height, mtm);
+            tile.addArrangedSubview(&cover);
+            book_hit_area(self, controller, &siblings, book, &cover, &tile);
+            row.addArrangedSubview(&tile);
+        }
+        band.addSubview(&rail);
+        band
+    }
 }
 
 fn sections_menu(store: &Rc<Store>, controller: &UIViewController, signed_in: bool) {
@@ -649,13 +918,14 @@ fn cover_grid(
 ) -> Retained<UIScrollView> {
     let mtm = controller.mtm();
     let (scroll, columns) = cover_rail(254.0, 14.0, mtm);
+    let siblings = Siblings::new();
     for pair in books.chunks(2) {
         let column = vertical(14.0, mtm);
         for book in pair {
             let tile = vertical(0.0, mtm);
             let cover = cover_view(store, book, 84.0, 120.0, mtm);
             tile.addArrangedSubview(&cover);
-            book_hit_area(store, controller, book, &cover, &tile);
+            book_hit_area(store, controller, &siblings, book, &cover, &tile);
             column.addArrangedSubview(&tile);
         }
         columns.addArrangedSubview(&column);
@@ -672,7 +942,13 @@ fn preview(
 ) {
     let mtm = controller.mtm();
     let header = vertical(2.0, mtm);
-    header.addArrangedSubview(&feed_heading(store, controller, feed, feed.title()));
+    header.addArrangedSubview(&feed_heading(
+        store,
+        controller,
+        feed,
+        feed.title(),
+        &serif_font(26.0, unsafe { UIFontWeightBold }),
+    ));
     header.addArrangedSubview(&secondary(&tr(feed.subtitle()), 15.0, mtm));
     section.addArrangedSubview(&padded(&header, insets(0.0, 32.0, 0.0, 32.0)));
     let books = vertical(0.0, mtm);
@@ -685,15 +961,12 @@ fn feed_heading(
     controller: &UIViewController,
     feed: Feed,
     name: &'static str,
+    font: &UIFont,
 ) -> Retained<UIButton> {
     let mtm = controller.mtm();
     let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
     let name_text = tr(name);
-    let title = styled(
-        &name_text,
-        &serif_font(26.0, unsafe { UIFontWeightBold }),
-        &UIColor::labelColor(),
-    );
+    let title = styled(&name_text, font, &UIColor::labelColor());
     config.setAttributedTitle(Some(&title));
     let chevron = symbol("chevron.right", 10.0).map(|image| {
         image.imageWithTintColor_renderingMode(
@@ -955,4 +1228,175 @@ impl FeedPage {
             ));
         }
     }
+}
+
+impl Store {
+    /// 主页"精选推荐"色带，量自 Apple 图书主页（440pt 宽）：标题和书架色带一样，没有副标题；
+    /// 278×370 的大卡片顶在 +68.7，卡片底到色带底 31，整条高 470。
+    pub(crate) fn home_hero(
+        self: &Rc<Self>,
+        controller: &UIViewController,
+        shelf: &HomeShelf,
+        frame: CGRect,
+    ) -> Retained<UIView> {
+        let mtm = controller.mtm();
+        let band = band_backdrop(frame, mtm);
+        let width = frame.size.width;
+        let heading = label(
+            &tr("Featured"),
+            22.0,
+            unsafe { UIFontWeightBold },
+            &UIColor::labelColor(),
+            mtm,
+        );
+        heading.setFrame(CGRect::new(
+            CGPoint::new(32.0, 23.0),
+            CGSize::new(width - 64.0, 30.0),
+        ));
+        band.addSubview(&heading);
+        let rail = UIScrollView::new(mtm);
+        rail.setFrame(CGRect::new(
+            CGPoint::new(0.0, 68.7),
+            CGSize::new(width, HERO_SIZE.height),
+        ));
+        rail.setShowsHorizontalScrollIndicator(false);
+        rail.setScrollsToTop(false);
+        rail.setClipsToBounds(false);
+        let books: Vec<&BookSummary> = shelf.books.iter().take(HERO_COUNT).collect();
+        let siblings = Siblings::new();
+        for (index, book) in books.iter().enumerate() {
+            let x = 32.0 + index as f64 * (HERO_SIZE.width + 16.0);
+            let card = self.hero_card(controller, &siblings, book, shelf.feed.subtitle, x);
+            rail.addSubview(&card);
+        }
+        rail.setContentSize(CGSize::new(
+            64.0 + books.len() as f64 * (HERO_SIZE.width + 16.0) - 16.0,
+            HERO_SIZE.height,
+        ));
+        band.addSubview(&rail);
+        band
+    }
+
+    /// 一张精选大卡片：封面居中靠上，底色取自封面（比继续阅读的卡片亮一些），
+    /// 下面是"图书推荐"、书名、作者，最底下一条压暗的说明栏。
+    fn hero_card(
+        self: &Rc<Self>,
+        controller: &UIViewController,
+        siblings: &Rc<Siblings>,
+        book: &BookSummary,
+        reason: &str,
+        x: f64,
+    ) -> Retained<UIView> {
+        let mtm = controller.mtm();
+        let card = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(x, 0.0), HERO_SIZE),
+        );
+        card.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(
+            0.36, 0.40, 0.45, 1.0,
+        )));
+        card.layer().setCornerRadius(18.0);
+        card.setClipsToBounds(true);
+        let place = |view: &UIView, x: f64, y: f64, width: f64, height: f64| {
+            view.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)));
+            card.addSubview(view);
+        };
+        let cover = cover_view(self, book, 145.0, 222.0, mtm);
+        place(&cover, 66.5, 34.7, 145.0, 222.0);
+        let text_width = HERO_SIZE.width - 32.0;
+        let white = |alpha: f64| UIColor::colorWithWhite_alpha(1.0, alpha);
+        let semibold = unsafe { UIFontWeightSemibold };
+        let regular = unsafe { UIFontWeightRegular };
+        let caption = label(&tr("Book Recommendation"), 13.0, semibold, &white(0.7), mtm);
+        place(&caption, 16.0, 284.0, text_width, 17.0);
+        let title = label(&book.title, 17.0, semibold, &white(1.0), mtm);
+        place(&title, 16.0, 298.5, text_width, 21.0);
+        if let Some(author) = book.author.as_deref().filter(|author| !author.is_empty()) {
+            let author = label(author, 15.0, regular, &white(0.7), mtm);
+            place(&author, 16.0, 319.0, text_width, 19.0);
+        }
+        let footer = UIView::new(mtm);
+        footer.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.12)));
+        place(&footer, 0.0, 342.0, HERO_SIZE.width, 28.0);
+        let note = label(&tr(reason), 13.0, regular, &white(0.85), mtm);
+        note.setFrame(CGRect::new(
+            CGPoint::new(16.0, 5.5),
+            CGSize::new(text_width, 17.0),
+        ));
+        footer.addSubview(&note);
+
+        let from = Weak::from(controller);
+        let index = siblings.add(book, Some(&cover));
+        let siblings = siblings.clone();
+        let store = self.clone();
+        let tap = book_button(
+            book,
+            move || {
+                if let Some(from) = from.load() {
+                    product::open(&store, &from, siblings.clone(), index);
+                }
+            },
+            mtm,
+        );
+        press_feedback(&tap, &card);
+        place(&tap, 0.0, 0.0, HERO_SIZE.width, HERO_SIZE.height);
+
+        // 封面在检查书单时已经下载过，取色放到后台：解码一张封面要几毫秒。
+        if let Some(url) = book.cover_url.clone() {
+            let dir = self.cache_dir.clone();
+            let target = Weak::from(&*card);
+            self.run(
+                move || {
+                    let bytes = cover_bytes(&dir, &url).ok()?;
+                    let art = UIImage::imageWithData(&NSData::with_bytes(&bytes))?;
+                    let cg = unsafe { art.CGImage() }?;
+                    cover_wash(&cg, 0.85, 0.28, 0.52)
+                },
+                move |pixels| {
+                    if let (Some(pixels), Some(card)) = (pixels, target.load()) {
+                        let wash = wash_view(&pixels, card.bounds(), card.mtm());
+                        card.insertSubview_atIndex(&wash, 0);
+                    }
+                },
+            );
+        }
+        card
+    }
+}
+
+const HERO_SIZE: CGSize = CGSize::new(278.0, 370.0);
+const HERO_COUNT: usize = 5;
+
+/// Apple 主页每个分区的底：一条从白渐到约 240 灰的色带，下一条又从白开始，交界是硬边。
+/// 黑色从全透明渐到 6%：浅色模式 255 压到 240，深色模式不用另配颜色。
+pub(crate) fn band_backdrop(frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+    let band = UIView::initWithFrame(UIView::alloc(mtm), frame);
+    let mut pixels = [0_u8; 32 * 4];
+    for (row, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel[3] = (row as f64 / 31.0 * 0.06 * 255.0).round() as u8;
+    }
+    // SAFETY: 缓冲区活得比上下文久。
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            1,
+            32,
+            8,
+            4,
+            CGColorSpace::new_device_rgb().as_deref(),
+            1,
+        )
+    };
+    if let Some(image) = context
+        .as_deref()
+        .and_then(|context| CGBitmapContextCreateImage(Some(context)))
+    {
+        let shade = UIImageView::initWithImage(
+            UIImageView::alloc(mtm),
+            Some(&UIImage::imageWithCGImage(&image)),
+        );
+        shade.setFrame(band.bounds());
+        band.addSubview(&shade);
+    }
+    band
 }

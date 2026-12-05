@@ -299,8 +299,14 @@ impl SearchScreen {
                     }
                     Ok(results) => {
                         let rows = vertical(13.0, mtm);
+                        let siblings = Siblings::new();
                         for book in &results.books {
-                            rows.addArrangedSubview(&book_row(&screen.store, &owner, book));
+                            rows.addArrangedSubview(&book_row(
+                                &screen.store,
+                                &owner,
+                                &siblings,
+                                book,
+                            ));
                         }
                         content.addArrangedSubview(&rows);
                         if let Some(next) = results.pagination.next_page.filter(|&next| next > page)
@@ -415,8 +421,14 @@ impl SearchScreen {
                     .setActive(true);
                 header.addArrangedSubview(&clear);
                 if viewed {
+                    let siblings = Siblings::new();
                     for book in &history.viewed {
-                        section.addArrangedSubview(&book_row(&self.store, &owner, &book.summary()));
+                        section.addArrangedSubview(&book_row(
+                            &self.store,
+                            &owner,
+                            &siblings,
+                            &book.summary(),
+                        ));
                     }
                 } else {
                     for query in &history.queries {
@@ -517,12 +529,13 @@ impl SearchScreen {
                 featured.addArrangedSubview(&heading(&tr("Most Popular"), 23.0, mtm));
                 let covers = horizontal(10.0, mtm);
                 covers.setDistribution(objc2_ui_kit::UIStackViewDistribution::FillEqually);
+                let siblings = Siblings::new();
                 for book in books.iter().take(3) {
                     let tile = vertical(0.0, mtm);
                     let cover = cover_view(&self.store, book, 99.0, 119.0, mtm);
                     tile.setAlignment(UIStackViewAlignment::Center);
                     tile.addArrangedSubview(&cover);
-                    book_hit_area(&self.store, &owner, book, &cover, &tile);
+                    book_hit_area(&self.store, &owner, &siblings, book, &cover, &tile);
                     covers.addArrangedSubview(&tile);
                 }
                 featured.addArrangedSubview(&covers);
@@ -530,8 +543,14 @@ impl SearchScreen {
                 if books.len() > 3 {
                     let discovery = vertical(13.0, mtm);
                     discovery.addArrangedSubview(&heading(&tr("Discover"), 26.0, mtm));
+                    let siblings = Siblings::new();
                     for book in books.iter().skip(3).take(3) {
-                        discovery.addArrangedSubview(&book_row(&self.store, &owner, book));
+                        discovery.addArrangedSubview(&book_row(
+                            &self.store,
+                            &owner,
+                            &siblings,
+                            book,
+                        ));
                     }
                     content.addArrangedSubview(&discovery);
                 }

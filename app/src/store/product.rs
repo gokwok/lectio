@@ -1,9 +1,15 @@
 use std::ptr::{NonNull, null_mut};
 
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadOnly};
+use objc2_foundation::NSNumber;
 use objc2_ui_kit::{
-    NSTextAlignment, UIModalPresentationStyle, UIViewControllerTransition,
-    UIZoomTransitionSourceViewProviderContext,
+    NSTextAlignment, UIButtonType, UIControlState, UIModalPresentationStyle, UIPageViewController,
+    UIPageViewControllerDataSource, UIPageViewControllerDelegate,
+    UIPageViewControllerNavigationDirection, UIPageViewControllerNavigationOrientation,
+    UIPageViewControllerOptionInterPageSpacingKey, UIPageViewControllerTransitionStyle,
+    UIViewAutoresizing, UIViewControllerTransition, UIZoomTransitionSourceViewProviderContext,
 };
 use quick_xml::{Reader, events::Event as XmlEvent};
 
@@ -16,21 +22,338 @@ define_class!(
     struct ProductController;
 );
 
+/// 同一排的书。点开一本时整排一起交给详情页，可以左右滑到同一排的上一本、下一本；
+/// 封面按顺序登记，关掉时缩回当前那本的封面，那一排也滚到它。
+pub(crate) struct Siblings {
+    books: RefCell<Vec<BookSummary>>,
+    covers: RefCell<Vec<Weak<UIImageView>>>,
+}
+
+impl Siblings {
+    pub(crate) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            books: RefCell::new(Vec::new()),
+            covers: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn add(&self, book: &BookSummary, cover: Option<&UIImageView>) -> usize {
+        let mut books = self.books.borrow_mut();
+        books.push(book.clone());
+        self.covers
+            .borrow_mut()
+            .push(cover.map(Weak::from).unwrap_or_default());
+        books.len() - 1
+    }
+}
+
+struct Page {
+    controller: Retained<ProductController>,
+    hero: Retained<UIStackView>,
+    description: Retained<UIStackView>,
+    related: Retained<UIStackView>,
+    opened: Cell<bool>,
+}
+
+struct Carousel {
+    store: Rc<Store>,
+    siblings: Rc<Siblings>,
+    pages: RefCell<Vec<Option<Rc<Page>>>>,
+    current: Cell<usize>,
+}
+
+define_class!(
+    #[unsafe(super(UIViewController))]
+    #[name = "LectioStoreCarouselController"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Carousel]
+    struct CarouselController;
+
+    unsafe impl NSObjectProtocol for CarouselController {}
+
+    unsafe impl UIPageViewControllerDataSource for CarouselController {
+        #[unsafe(method_id(pageViewController:viewControllerBeforeViewController:))]
+        fn before(
+            &self,
+            _pager: &UIPageViewController,
+            page: &UIViewController,
+        ) -> Option<Retained<UIViewController>> {
+            self.neighbour(page, -1)
+        }
+
+        #[unsafe(method_id(pageViewController:viewControllerAfterViewController:))]
+        fn after(
+            &self,
+            _pager: &UIPageViewController,
+            page: &UIViewController,
+        ) -> Option<Retained<UIViewController>> {
+            self.neighbour(page, 1)
+        }
+    }
+
+    unsafe impl UIPageViewControllerDelegate for CarouselController {
+        #[unsafe(method(pageViewController:didFinishAnimating:previousViewControllers:transitionCompleted:))]
+        fn settled(
+            &self,
+            pager: &UIPageViewController,
+            _finished: bool,
+            _previous: &NSArray<UIViewController>,
+            completed: bool,
+        ) {
+            if !completed {
+                return;
+            }
+            let Some(index) = pager
+                .viewControllers()
+                .and_then(|pages| pages.firstObject())
+                .and_then(|page| self.index_of(&page))
+            else {
+                return;
+            };
+            self.show(index);
+        }
+    }
+);
+
+impl CarouselController {
+    fn neighbour(
+        &self,
+        page: &UIViewController,
+        step: isize,
+    ) -> Option<Retained<UIViewController>> {
+        let index = self.index_of(page)?.checked_add_signed(step)?;
+        Some(self.page(index)?.controller.clone().into_super())
+    }
+
+    fn index_of(&self, page: &UIViewController) -> Option<usize> {
+        self.ivars().pages.borrow().iter().position(|built| {
+            built
+                .as_ref()
+                .is_some_and(|built| std::ptr::eq(built.controller.as_super(), page))
+        })
+    }
+
+    /// 只在用到时才做页面：一排十几本，打开时只做当前和左右两页。
+    fn page(&self, index: usize) -> Option<Rc<Page>> {
+        let state = self.ivars();
+        let book = state.siblings.books.borrow().get(index)?.clone();
+        if let Some(Some(page)) = state.pages.borrow().get(index) {
+            return Some(page.clone());
+        }
+        let page = Rc::new(build_page(&state.store, &book, self.mtm()));
+        let mut pages = state.pages.borrow_mut();
+        if pages.len() <= index {
+            pages.resize(index + 1, None);
+        }
+        pages[index] = Some(page.clone());
+        Some(page)
+    }
+
+    /// 停在某一本上：这时才记进"最近看过"、拉简介和相关图书，滑过去的书不发请求。
+    /// 来源那一排也跟着滚到这本，关掉时封面缩回看得见的位置。
+    fn show(&self, index: usize) {
+        let state = self.ivars();
+        state.current.set(index);
+        let Some(page) = self.page(index) else {
+            return;
+        };
+        if let Some(cover) = state
+            .siblings
+            .covers
+            .borrow()
+            .get(index)
+            .and_then(|cover| cover.load())
+        {
+            reveal_in_rail(&cover);
+        }
+        if page.opened.replace(true) {
+            return;
+        }
+        let book = state.siblings.books.borrow()[index].clone();
+        let _ = state.store.update_history(|history| {
+            history
+                .viewed
+                .retain(|item| item.id != book.id || item.hash != book.hash);
+            history.viewed.insert(
+                0,
+                RecentBook {
+                    id: book.id,
+                    hash: book.hash.clone(),
+                    title: book.title.clone(),
+                    author: book.author.clone(),
+                    cover_url: book.cover_url.clone(),
+                },
+            );
+            history.viewed.truncate(15);
+        });
+        load_description(
+            &state.store,
+            &page.controller,
+            &page.hero,
+            &page.description,
+            &page.related,
+            &book,
+        );
+    }
+}
+
+/// 来源封面所在的那一排横向滚动到能看见它。
+fn reveal_in_rail(cover: &UIView) {
+    let mut view = cover.superview();
+    while let Some(current) = view {
+        if let Some(rail) = current.downcast_ref::<UIScrollView>()
+            && rail.contentSize().width > rail.bounds().size.width + 1.0
+        {
+            let frame = cover.convertRect_toView(cover.bounds(), Some(rail));
+            let padded = CGRect::new(
+                CGPoint::new(frame.origin.x - 32.0, frame.origin.y),
+                CGSize::new(frame.size.width + 64.0, frame.size.height),
+            );
+            rail.scrollRectToVisible_animated(padded, false);
+            return;
+        }
+        view = current.superview();
+    }
+}
+
+/// 详情页做成 Apple 图书那样的卡片轮播（量自 Apple 图书 iPhone 版，440pt 宽）：卡片左右各缩进 16、顶在 68，
+/// 大圆角，上半截底色取自封面；左右滑动换到同一排的上一本、下一本，卡片之间隔 8。
 pub(super) fn open(
     store: &Rc<Store>,
     from: &UIViewController,
-    book: BookSummary,
-    source: Option<&UIImageView>,
+    siblings: Rc<Siblings>,
+    index: usize,
 ) -> Retained<UIViewController> {
     let mtm = from.mtm();
+    let carousel = CarouselController::alloc(mtm).set_ivars(Carousel {
+        store: store.clone(),
+        siblings: siblings.clone(),
+        pages: RefCell::new(Vec::new()),
+        current: Cell::new(index),
+    });
+    let carousel: Retained<CarouselController> = unsafe { msg_send![super(carousel), init] };
+    let root = carousel.view().expect("UIKit controller view");
+    root.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.0, 0.35)));
+    let bounds = root.bounds();
+    let card = CGRect::new(
+        CGPoint::new(16.0, 68.0),
+        CGSize::new(bounds.size.width - 32.0, bounds.size.height - 68.0),
+    );
+    // SAFETY: 选项字典的值是 NSNumber，正是这个键要的类型。
+    let pager = unsafe {
+        let spacing = NSNumber::numberWithDouble(8.0);
+        let options = NSDictionary::from_slices(
+            &[UIPageViewControllerOptionInterPageSpacingKey],
+            &[spacing.as_ref() as &AnyObject],
+        );
+        UIPageViewController::initWithTransitionStyle_navigationOrientation_options(
+            UIPageViewController::alloc(mtm),
+            UIPageViewControllerTransitionStyle::Scroll,
+            UIPageViewControllerNavigationOrientation::Horizontal,
+            Some(&options),
+        )
+    };
+    pager.setDataSource(Some(ProtocolObject::from_ref(&*carousel)));
+    pager.setDelegate(Some(ProtocolObject::from_ref(&*carousel)));
+    carousel.addChildViewController(&pager);
+    let pager_view = pager.view().expect("UIKit controller view");
+    pager_view.setFrame(card);
+    pager_view.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    // 滑动时相邻的卡片从两侧的空隙里露出来。
+    pager_view.setClipsToBounds(false);
+    for inner in pager_view.subviews().iter() {
+        inner.setClipsToBounds(false);
+    }
+    root.addSubview(&pager_view);
+    pager.didMoveToParentViewController(Some(&carousel));
+    let first = carousel.page(index).expect("tapped book is in its row");
+    pager.setViewControllers_direction_animated_completion(
+        Some(&NSArray::from_slice(&[first.controller.as_super()])),
+        UIPageViewControllerNavigationDirection::Forward,
+        false,
+        None,
+    );
+
+    let weak = Weak::from(&*carousel);
+    let close = UIButton::buttonWithType_primaryAction(
+        UIButtonType::System,
+        Some(&action(
+            move || {
+                if let Some(carousel) = weak.load() {
+                    carousel.dismissViewControllerAnimated_completion(true, None);
+                }
+            },
+            mtm,
+        )),
+        mtm,
+    );
+    close.setImage_forState(symbol("xmark", 15.0).as_deref(), UIControlState::Normal);
+    unsafe { close.setTintColor(Some(&UIColor::whiteColor())) };
+    close.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.2)));
+    close.layer().setCornerRadius(20.0);
+    close.setAccessibilityLabel(Some(&NSString::from_str(&tr("Close"))), mtm);
+    close.setFrame(CGRect::new(
+        CGPoint::new(card.origin.x + 18.0, card.origin.y + 18.0),
+        CGSize::new(40.0, 40.0),
+    ));
+    root.addSubview(&close);
+
+    let presented = if from.downcast_ref::<ProductController>().is_some()
+        && let Some(nav) = from.navigationController()
+    {
+        nav.setViewControllers_animated(&NSArray::from_slice(&[carousel.as_super()]), false);
+        true
+    } else {
+        let nav = navigation(&carousel, false);
+        nav.setNavigationBarHidden(true);
+        nav.setModalPresentationStyle(UIModalPresentationStyle::OverFullScreen);
+        if let Some(view) = nav.view() {
+            view.setBackgroundColor(Some(&UIColor::clearColor()));
+        }
+        let weak = Weak::from(&*carousel);
+        let provider = block2::RcBlock::new(
+            move |_: NonNull<UIZoomTransitionSourceViewProviderContext>| {
+                let Some(carousel) = weak.load() else {
+                    return null_mut();
+                };
+                let state = carousel.ivars();
+                state
+                    .siblings
+                    .covers
+                    .borrow()
+                    .get(state.current.get())
+                    .and_then(|cover| cover.load())
+                    .filter(|view| view.window().is_some())
+                    .map(|view| Retained::as_ptr(&view).cast_mut().cast::<UIView>())
+                    .unwrap_or(null_mut())
+            },
+        );
+        let zoom = unsafe {
+            UIViewControllerTransition::zoomWithOptions_sourceViewProvider(None, &provider)
+        };
+        nav.setPreferredTransition(Some(&zoom));
+        modal(from, &nav, None)
+    };
+    let owner: Retained<UIViewController> = first.controller.clone().into_super();
+    if presented {
+        carousel.show(index);
+    }
+    owner
+}
+
+/// 一本书的详情页，做成轮播里的一张卡片。简介和相关图书等停在这一页时才拉（见 `CarouselController::show`）。
+fn build_page(store: &Rc<Store>, book: &BookSummary, mtm: MainThreadMarker) -> Page {
     let controller: Retained<ProductController> =
         unsafe { msg_send![ProductController::alloc(mtm), init] };
     let (_, content) = page(&controller, "", 0.0, insets(0.0, 0.0, 32.0, 0.0));
-    controller
-        .navigationItem()
-        .setLeftBarButtonItem(Some(&close_item(&controller)));
+    if let Some(root) = controller.view() {
+        root.layer().setCornerRadius(38.0);
+        root.layer().setMasksToBounds(true);
+    }
     let hero = vertical(26.0, mtm);
-    hero.setDirectionalLayoutMargins(insets(9.0, 32.0, 28.0, 32.0));
+    hero.setDirectionalLayoutMargins(insets(74.0, 32.0, 28.0, 32.0));
     hero.setLayoutMarginsRelativeArrangement(true);
     content.addArrangedSubview(&hero);
     let backdrop = UIView::new(mtm);
@@ -38,13 +361,14 @@ pub(super) fn open(
         UIColor::colorWithWhite_alpha(0.25, 1.0),
         UIColor::colorWithWhite_alpha(0.10, 1.0),
     )));
+    backdrop.setClipsToBounds(true);
     backdrop.setTranslatesAutoresizingMaskIntoConstraints(false);
     content.insertSubview_atIndex(&backdrop, 0);
     activate(
         &[
             backdrop
                 .topAnchor()
-                .constraintEqualToAnchor_constant(&hero.topAnchor(), -160.0),
+                .constraintEqualToAnchor_constant(&hero.topAnchor(), -400.0),
             backdrop
                 .bottomAnchor()
                 .constraintEqualToAnchor(&hero.bottomAnchor()),
@@ -57,64 +381,55 @@ pub(super) fn open(
         ],
         mtm,
     );
-    product_header(store, &controller, &hero, &book);
+    // 底色取自封面，和主页精选卡片同一套算法，亮一些、留更多颜色。封面在列书单时已经下载过。
+    if let Some(url) = book.cover_url.clone() {
+        let dir = store.cache_dir.clone();
+        let target = Weak::from(&*backdrop);
+        store.run(
+            move || {
+                let bytes = cover_bytes(&dir, &url).ok()?;
+                let art = UIImage::imageWithData(&NSData::with_bytes(&bytes))?;
+                let cg = unsafe { art.CGImage() }?;
+                cover_wash(&cg, 0.85, 0.28, 0.5)
+            },
+            move |pixels| {
+                let (Some(pixels), Some(backdrop)) = (pixels, target.load()) else {
+                    return;
+                };
+                let mtm = backdrop.mtm();
+                let wash = wash_view(&pixels, backdrop.bounds(), mtm);
+                wash.setTranslatesAutoresizingMaskIntoConstraints(false);
+                backdrop.addSubview(&wash);
+                activate(
+                    &[
+                        wash.topAnchor()
+                            .constraintEqualToAnchor(&backdrop.topAnchor()),
+                        wash.bottomAnchor()
+                            .constraintEqualToAnchor(&backdrop.bottomAnchor()),
+                        wash.leadingAnchor()
+                            .constraintEqualToAnchor(&backdrop.leadingAnchor()),
+                        wash.trailingAnchor()
+                            .constraintEqualToAnchor(&backdrop.trailingAnchor()),
+                    ],
+                    mtm,
+                );
+            },
+        );
+    }
+    product_header(store, &controller, &hero, book);
     let description = vertical(8.0, mtm);
     description.setDirectionalLayoutMargins(insets(28.0, 32.0, 30.0, 32.0));
     description.setLayoutMarginsRelativeArrangement(true);
     content.addArrangedSubview(&description);
     let related = vertical(18.0, mtm);
     content.addArrangedSubview(&related);
-
-    let presented = if from.downcast_ref::<ProductController>().is_some()
-        && let Some(nav) = from.navigationController()
-    {
-        nav.setViewControllers_animated(&NSArray::from_slice(&[controller.as_super()]), false);
-        true
-    } else {
-        let nav = navigation(&controller, false);
-        nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
-        if let Some(source) = source {
-            let cover_source = Weak::from(source);
-            let provider = block2::RcBlock::new(
-                move |_: NonNull<UIZoomTransitionSourceViewProviderContext>| {
-                    cover_source
-                        .load()
-                        .filter(|view| view.window().is_some())
-                        .map(|view| Retained::as_ptr(&view).cast_mut().cast::<UIView>())
-                        .unwrap_or(null_mut())
-                },
-            );
-            let zoom = unsafe {
-                UIViewControllerTransition::zoomWithOptions_sourceViewProvider(None, &provider)
-            };
-            nav.setPreferredTransition(Some(&zoom));
-        }
-        modal(from, &nav, None)
-    };
-    let owner: Retained<UIViewController> = controller.into_super();
-    if !presented {
-        return owner;
+    Page {
+        controller,
+        hero,
+        description,
+        related,
+        opened: Cell::new(false),
     }
-
-    let _ = store.update_history(|history| {
-        history
-            .viewed
-            .retain(|item| item.id != book.id || item.hash != book.hash);
-        history.viewed.insert(
-            0,
-            RecentBook {
-                id: book.id,
-                hash: book.hash.clone(),
-                title: book.title.clone(),
-                author: book.author.clone(),
-                cover_url: book.cover_url.clone(),
-            },
-        );
-        history.viewed.truncate(15);
-    });
-    load_description(store, &owner, &hero, &description, &related, &book);
-
-    owner
 }
 
 fn product_header(

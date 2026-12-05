@@ -14,10 +14,6 @@ use objc2::{
     msg_send,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
-    CGInterpolationQuality,
-};
 use objc2_foundation::{
     NSArray, NSDate, NSDateComponents, NSError, NSNumber, NSOperationQueue, NSRange, NSString,
     NSURL,
@@ -28,15 +24,15 @@ use objc2_quartz_core::{
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSDirectionalRectEdge, NSLineBreakMode, NSMutableParagraphStyle,
     NSObjectUIAccessibility, NSParagraphStyleAttributeName, NSTextAlignment,
-    UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIBarButtonItem,
-    UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration, UIButtonType, UIColor,
-    UIControlContentHorizontalAlignment, UIControlEvents, UIControlState, UIFont, UIFontWeightBold,
-    UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageView, UILabel,
-    UILayoutPriorityFittingSizeLevel, UILayoutPriorityRequired, UIModalPresentationStyle,
-    UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate, UIScrollView,
+    UIAccessibilityIsReduceMotionEnabled, UIActivityIndicatorView, UIActivityIndicatorViewStyle,
+    UIAlertAction, UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIApplication,
+    UIApplicationOpenSettingsURLString, UIBarButtonItem, UIBarButtonSystemItem, UIBezierPath,
+    UIButton, UIButtonConfiguration, UIButtonType, UIColor, UIControlContentHorizontalAlignment,
+    UIControlEvents, UIControlState, UIFont, UIFontWeightBold, UIFontWeightMedium,
+    UIFontWeightRegular, UIFontWeightSemibold, UIImageView, UILabel, UIModalPresentationStyle,
+    UIPickerView, UIPickerViewDataSource, UIPickerViewDelegate, UIRefreshControl, UIScrollView,
     UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate,
-    UISheetPresentationControllerDetent, UIStackView, UITraitCollection, UITraitEnvironment,
+    UISheetPresentationControllerDetent, UITraitCollection, UITraitEnvironment,
     UITraitUserInterfaceStyle, UIView, UIViewAnimationOptions, UIViewAutoresizing,
     UIViewController,
 };
@@ -50,7 +46,7 @@ use crate::native::{action, label, serif_font, styled, symbol};
 use crate::reader::unix_now;
 use crate::shelf::{book_menu, cover_image, cover_view, press_feedback};
 use crate::shell::{Shelf, ShellEvent, appearance_color, local_calendar, localized_fields};
-use crate::store::Store;
+use crate::store::{HERO_BAND_HEIGHT, HomeShelf, Store, band_backdrop, cover_wash, wash_view};
 use crate::tabs::{collapse_inline_title, emit, navigation, open_book_from_cover, top_controller};
 
 // 量自 Apple 图书主页：卡片左缘 32pt，分区标题 22pt，卡片之间隔 16pt。
@@ -124,8 +120,8 @@ pub(crate) struct HomeState {
     rails: RefCell<Vec<Rail>>,
     covers: RefCell<Vec<(String, Weak<UIView>)>>,
     store: Rc<Store>,
-    catalog: RefCell<Option<Retained<UIStackView>>>,
-    catalog_y: Cell<f64>,
+    shelves: RefCell<Option<Rc<[HomeShelf]>>>,
+    shelves_requested: Cell<bool>,
 }
 
 define_class!(
@@ -229,11 +225,34 @@ impl HomeController {
             rails: RefCell::new(Vec::new()),
             covers: RefCell::new(Vec::new()),
             store,
-            catalog: RefCell::new(None),
-            catalog_y: Cell::new(0.0),
+            shelves: RefCell::new(None),
+            shelves_requested: Cell::new(false),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(allocated), init] };
         controller.setView(Some(&scroll));
+        let refresh = UIRefreshControl::new(mtm);
+        let owner = Weak::from_retained(&controller);
+        refresh.addAction_forControlEvents(
+            &action(
+                move || {
+                    if let Some(owner) = owner.load() {
+                        owner.load_shelves(true);
+                    }
+                },
+                mtm,
+            ),
+            UIControlEvents::ValueChanged,
+        );
+        scroll.setRefreshControl(Some(&refresh));
+        let owner = Weak::from_retained(&controller);
+        controller
+            .ivars()
+            .store
+            .observe_account(&controller, move || {
+                if let Some(owner) = owner.load() {
+                    owner.load_shelves(false);
+                }
+            });
         let owner = Weak::from_retained(&controller);
         badge.addAction_forControlEvents(
             &action(
@@ -332,6 +351,19 @@ impl HomeController {
         }
     }
 
+    fn load_shelves(&self, refresh: bool) {
+        self.ivars().shelves_requested.set(true);
+        let owner = Weak::from(self);
+        self.ivars().store.load_home(refresh, move |shelves| {
+            let Some(owner) = owner.load() else { return };
+            owner.ivars().shelves.replace(Some(shelves));
+            if let Some(control) = owner.ivars().scroll.refreshControl() {
+                control.endRefreshing();
+            }
+            owner.layout_home();
+        });
+    }
+
     fn layout_home(&self) {
         let mtm = self.mtm();
         let state = self.ivars();
@@ -344,14 +376,26 @@ impl HomeController {
         if width < 2.0 * INSET {
             return;
         }
+        if !state.shelves_requested.get() {
+            self.load_shelves(false);
+            // 缓存都在内存里时书架当场就到了，回调已经排好整页。
+            if state.shelves.borrow().is_some() {
+                return;
+            }
+        }
         let offset = scroll.contentOffset();
         let old_rails = state.rails.take();
         let was_visible = state.goal_visible.replace(false);
         state.goals_y.set(f64::INFINITY);
         state.clock.take();
         state.covers.borrow_mut().clear();
+        let refresh = scroll
+            .refreshControl()
+            .map(|control| Retained::into_super(Retained::into_super(control)));
         for view in scroll.subviews().iter() {
-            view.removeFromSuperview();
+            if refresh.as_deref() != Some(&*view) {
+                view.removeFromSuperview();
+            }
         }
         let inner = width - 2.0 * INSET;
         let goals = &home.goals;
@@ -366,6 +410,22 @@ impl HomeController {
         let semibold = unsafe { UIFontWeightSemibold };
         let bold = unsafe { UIFontWeightBold };
         let center = NSTextAlignment::Center;
+
+        let Some(shelves) = state.shelves.borrow().clone() else {
+            // 和 Apple 一样：书架到齐之前只留大标题和"正在加载…"，到齐后整页一起出现。
+            let spinner = UIActivityIndicatorView::initWithActivityIndicatorStyle(
+                UIActivityIndicatorView::alloc(mtm),
+                UIActivityIndicatorViewStyle::Medium,
+            );
+            spinner.startAnimating();
+            let middle = scroll.bounds().size.height * 0.36;
+            place(scroll, &spinner, rect(0.0, middle, width, 20.0));
+            let waiting = label(&tr("Loading…"), 15.0, regular, &secondary, mtm);
+            waiting.setTextAlignment(center);
+            place(scroll, &waiting, rect(0.0, middle + 26.0, width, 20.0));
+            scroll.setContentSize(CGSize::new(width, 0.0));
+            return;
+        };
 
         state.badge.progress.setStrokeEnd(fraction);
         state
@@ -402,11 +462,50 @@ impl HomeController {
             scroll.layer().addAnimation_forKey(&fade, None);
         }
         let mut y = 24.0;
+        let mut goals_top = 0.0;
+        let heading_font = UIFont::systemFontOfSize_weight(22.0, bold);
         for (index, (heading, books)) in
             [("Continue", &home.continuing), ("Previous", &home.previous)]
                 .into_iter()
                 .enumerate()
         {
+            let mut rail_y = y + 45.5;
+            if index == 1 {
+                // 第一条色带从继续阅读卡片底下约 3pt 开始，书店书架一条接一条，之前读过也是一条色带。
+                let mut band_y = if home.continuing.is_empty() {
+                    0.0
+                } else {
+                    y - 23.5
+                };
+                let (hero, rest) = HomeShelf::split_hero(&shelves);
+                if let Some(hero) = hero {
+                    let band = state.store.home_hero(
+                        self,
+                        &hero,
+                        rect(0.0, band_y, width, HERO_BAND_HEIGHT),
+                    );
+                    scroll.addSubview(&band);
+                    band_y += HERO_BAND_HEIGHT;
+                }
+                for shelf in rest.iter() {
+                    let band = state.store.home_band(
+                        self,
+                        shelf,
+                        rect(0.0, band_y, width, shelf.height()),
+                    );
+                    scroll.addSubview(&band);
+                    band_y += shelf.height();
+                }
+                if !books.is_empty() {
+                    // 之前读过的色带高 183：标题和书架色带一样，卡片顶在 +69，卡片底到色带底 34。
+                    scroll.addSubview(&band_backdrop(rect(0.0, band_y, width, 183.0), mtm));
+                    y = band_y + 23.4;
+                    rail_y = band_y + 69.0;
+                    band_y += 183.0;
+                }
+                // 阅读目标的标题字形落在上一条色带底下 31。
+                goals_top = band_y + 24.8;
+            }
             if books.is_empty() {
                 continue;
             }
@@ -414,7 +513,7 @@ impl HomeController {
                 let books = books.clone();
                 let previous = disclosure(
                     &tr("Previous"),
-                    &serif_font(22.0, bold),
+                    &heading_font,
                     &ink,
                     UIControlContentHorizontalAlignment::Leading,
                     move || show_previous(&books, mtm),
@@ -422,10 +521,10 @@ impl HomeController {
                 );
                 place(scroll, &previous, rect(INSET, y, inner, 36.0));
             } else {
-                let title = serif(&tr(heading), 22.0, bold, mtm);
+                let title = label(&tr(heading), 22.0, bold, &ink, mtm);
                 place(scroll, &title, rect(INSET, y, inner, 36.0));
             }
-            let rail = horizontal(rect(0.0, y + 45.5, width, RAIL_HEIGHT), mtm);
+            let rail = horizontal(rect(0.0, rail_y, width, RAIL_HEIGHT), mtm);
             let card_width = (width * 0.632).clamp(220.0, 300.0);
             let mut cards = Vec::new();
             for (index, book) in books.iter().enumerate() {
@@ -433,6 +532,7 @@ impl HomeController {
                 let (card, cover) = book_card(
                     book,
                     Some((&shelf, heading == "Continue")),
+                    heading == "Continue",
                     rect(x, 0.0, card_width, RAIL_HEIGHT),
                     mtm,
                 );
@@ -466,41 +566,40 @@ impl HomeController {
             });
             y += 152.0;
         }
+        let y = goals_top;
 
-        let goals_y = y;
-        let title = serif(&tr("Reading Goals"), 26.0, bold, mtm);
-        place(scroll, &title, rect(INSET, y, inner, 36.0));
+        // 阅读目标照 Apple：整段居中、没有面板。下面的偏移都量自 Apple 图书（440pt 宽），以标题字形顶为 0。
+        let goals_y = y - 8.0;
+        let top = y + 5.4;
+        let title = label(&tr("Reading Goals"), 22.0, bold, &ink, mtm);
+        title.setTextAlignment(center);
+        place(scroll, &title, rect(INSET, y, inner, 30.0));
         let intro = label(
             &tr("Read every day, see your stats soar, and finish more books."),
-            16.0,
+            15.0,
             regular,
             &secondary,
             mtm,
         );
+        intro.setTextAlignment(center);
         intro.setNumberOfLines(0);
         let intro_height = intro
             .sizeThatFits(CGSize::new(inner, f64::MAX))
             .height
-            .ceil()
-            .max(44.0);
-        place(scroll, &intro, rect(INSET, y + 37.0, inner, intro_height));
-        y += 58.0 + intro_height;
+            .ceil();
+        place(scroll, &intro, rect(INSET, top + 27.7, inner, intro_height));
+        let top = top + (intro_height - 20.0).max(0.0);
 
         let current = home.continuing.first();
-        let panel_height = if current.is_some() { 292.0 } else { 223.0 };
-        let panel = rounded(
-            rect(INSET, y, inner, panel_height),
-            25.0,
-            &UIColor::secondarySystemBackgroundColor(),
-            mtm,
-        );
-        scroll.addSubview(&panel);
+        let radius = (inner / 2.0 - 4.0).min(152.0);
+        let dial_width = 2.0 * radius + 8.0;
+        let dial_x = (width - dial_width) / 2.0;
+        let arc_top = top + 74.0;
         let timer = button(
-            rect(8.0, 7.0, inner - 16.0, 212.0),
+            rect(dial_x, arc_top, dial_width, 180.0),
             move || show_picker(settings, GoalField::Daily, mtm),
             mtm,
         );
-        let timer_width = inner - 16.0;
         let minutes = (today / 60) as usize;
         let seconds = (today % 60) as usize;
         let time_label = match (minutes == 1, seconds == 1) {
@@ -516,43 +615,58 @@ impl HomeController {
                 &[minutes, seconds, usize::from(settings.daily_minutes)],
             ),
         );
-        panel.addSubview(&timer);
-        let radius = (timer_width * 0.36).min(143.0);
+        scroll.addSubview(&timer);
         let path = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
-            CGPoint::new(timer_width / 2.0, 22.0 + radius),
+            CGPoint::new(dial_width / 2.0, 4.0 + radius),
             radius,
             PI,
             TAU,
             true,
         )
         .CGPath();
-        add_arc(&timer, &path, 7.0, &UIColor::systemFillColor(), 1.0);
-        let arc = add_arc(&timer, &path, 7.0, &accent, fraction);
-        let caption = serif(&tr("Today’s Reading"), 20.0, semibold, mtm);
+        add_arc(&timer, &path, 8.0, &UIColor::systemFillColor(), 1.0);
+        let arc = add_arc(&timer, &path, 8.0, &accent, fraction);
+        let caption = label(&tr("Today’s Reading"), 17.0, semibold, &ink, mtm);
         caption.setTextAlignment(center);
-        place(&timer, &caption, rect(0.0, 69.0, timer_width, 28.0));
+        place(&timer, &caption, rect(0.0, 52.5, dial_width, 24.0));
+        let digit_font = UIFont::monospacedDigitSystemFontOfSize_weight(72.0, regular);
+        let glyph_width = |text: &str| {
+            let probe = UILabel::new(mtm);
+            unsafe { probe.setFont(Some(&digit_font)) };
+            probe.setText(Some(&NSString::from_str(text)));
+            probe
+                .sizeThatFits(CGSize::new(f64::MAX, f64::MAX))
+                .width
+                .ceil()
+        };
+        let digit_width = glyph_width("0");
+        let colon_width = glyph_width(":");
         let display = format!("{}:{:02}", today / 3600, today / 60 % 60);
-        let digit_width: f64 = 38.0;
-        let colon_width = 19.0;
         let display_width = (display.len() - 1) as f64 * digit_width + colon_width;
-        let mut x = (timer_width - display_width) / 2.0;
+        let mut x = (dial_width - display_width) / 2.0;
         let mut digits = Vec::new();
+        let digit_label = |text: &str, cell_width: f64| {
+            let digit = label(text, 72.0, regular, &ink, mtm);
+            unsafe { digit.setFont(Some(&digit_font)) };
+            digit.setTextAlignment(center);
+            digit.setFrame(rect(0.0, 0.0, cell_width, 86.0));
+            digit
+        };
         for character in display.chars() {
             let cell_width = if character == ':' {
                 colon_width
             } else {
                 digit_width
             };
-            let cell = UIView::initWithFrame(UIView::alloc(mtm), rect(x, 95.0, cell_width, 70.0));
+            let cell = UIView::initWithFrame(UIView::alloc(mtm), rect(x, 68.3, cell_width, 86.0));
             cell.setClipsToBounds(true);
             cell.setUserInteractionEnabled(false);
-            let digit = serif(&character.to_string(), 62.0, regular, mtm);
-            digit.setTextAlignment(center);
-            place(&cell, &digit, rect(0.0, 0.0, cell_width, 70.0));
+            let digit = digit_label(&character.to_string(), cell_width);
+            cell.addSubview(&digit);
             if character != ':' && character != '0' {
-                let old = serif("0", 62.0, regular, mtm);
-                old.setTextAlignment(center);
-                place(&cell, &old, rect(0.0, -70.0, cell_width, 70.0));
+                let old = digit_label("0", cell_width);
+                old.setFrame(rect(0.0, -86.0, cell_width, 86.0));
+                cell.addSubview(&old);
                 digits.push((old, digit));
             }
             timer.addSubview(&cell);
@@ -563,44 +677,47 @@ impl HomeController {
                 "of your {0}-minute goal",
                 &[usize::from(settings.daily_minutes)],
             ),
-            &UIFont::systemFontOfSize_weight(16.0, semibold),
-            &accent,
+            &UIFont::systemFontOfSize_weight(16.0, regular),
+            &ink,
             UIControlContentHorizontalAlignment::Center,
             move || show_picker(settings, GoalField::Daily, mtm),
             mtm,
         );
         detail.setIsAccessibilityElement(false, mtm);
-        place(&timer, &detail, rect(0.0, 172.0, timer_width, 34.0));
+        place(&timer, &detail, rect(0.0, 138.0, dial_width, 34.0));
 
+        let mut top = top;
         if let Some(book) = current {
             let keep = button(
-                rect(20.0, 222.0, inner - 40.0, 50.0),
+                rect(dial_x, top + 267.7, dial_width, 50.0),
                 open_action(book),
                 mtm,
             );
             keep.setBackgroundColor(Some(&ink));
-            keep.layer().setCornerRadius(14.0);
+            keep.layer().setCornerRadius(25.0);
             let reverse = UIColor::systemBackgroundColor();
-            let title = label(&tr("Keep Reading"), 16.0, bold, &reverse, mtm);
+            let title = label(&tr("Keep Reading"), 16.0, semibold, &reverse, mtm);
             title.setTextAlignment(center);
-            place(&keep, &title, rect(0.0, 5.0, inner - 40.0, 22.0));
-            let name = label(&book.title, 12.0, medium(), &reverse, mtm);
+            place(&keep, &title, rect(0.0, 6.0, dial_width, 21.0));
+            let name = label(&book.title, 13.0, regular, &reverse, mtm);
             name.setTextAlignment(center);
-            place(&keep, &name, rect(9.0, 26.0, inner - 58.0, 18.0));
+            place(&keep, &name, rect(24.0, 26.5, dial_width - 48.0, 17.0));
             accessible(
                 &keep,
                 &localized_fields("Keep Reading, {0}", &[&book.title]),
             );
-            panel.addSubview(&keep);
+            scroll.addSubview(&keep);
+        } else {
+            top -= 82.0;
         }
-        y += panel_height + 28.0;
 
         let formatter: Retained<AnyObject> = unsafe { msg_send![class!(NSDateFormatter), new] };
         let names: Retained<NSArray<NSString>> = unsafe { msg_send![&*formatter, weekdaySymbols] };
         let short_names: Retained<NSArray<NSString>> =
-            unsafe { msg_send![&*formatter, veryShortStandaloneWeekdaySymbols] };
+            unsafe { msg_send![&*formatter, shortStandaloneWeekdaySymbols] };
         let (goal_fill, goal_ink) = goal_colors();
-        let spacing = (inner - 38.0) / 6.0;
+        let spacing = (inner / 7.0).min(45.0);
+        let muted = UIColor::tertiaryLabelColor();
         for (index, (name, short_name)) in names.iter().zip(short_names.iter()).enumerate() {
             let seconds = goals.week_seconds[index];
             let complete = seconds >= target;
@@ -610,22 +727,24 @@ impl HomeController {
             } else {
                 UIColor::secondarySystemFillColor()
             };
-            let dot = rounded(
-                rect(INSET + index as f64 * spacing, y, 38.0, 38.0),
-                19.0,
-                &fill,
-                mtm,
-            );
+            let x = width / 2.0 + (index as f64 - 3.0) * spacing - 14.5;
+            let dot = rounded(rect(x, top + 350.0, 29.0, 29.0), 14.5, &fill, mtm);
             scroll.addSubview(&dot);
-            let text_color = if complete { &goal_ink } else { &ink };
-            let letter = label(&short_name.to_string(), 15.0, semibold, text_color, mtm);
+            let text_color = match (complete, today) {
+                (true, _) => &goal_ink,
+                (false, true) => &ink,
+                (false, false) => &muted,
+            };
+            let letter = label(&short_name.to_string(), 10.0, medium(), text_color, mtm);
             letter.setTextAlignment(center);
-            place(&dot, &letter, rect(0.0, 0.0, 38.0, 38.0));
+            letter.setAdjustsFontSizeToFitWidth(true);
+            place(&dot, &letter, rect(2.0, 0.0, 25.0, 29.0));
             if today && !complete {
+                dot.setBackgroundColor(None);
                 let path =
                     UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
-                        CGPoint::new(19.0, 19.0),
-                        17.0,
+                        CGPoint::new(14.5, 14.5),
+                        13.5,
                         -PI / 2.0,
                         3.0 * PI / 2.0,
                         true,
@@ -655,19 +774,20 @@ impl HomeController {
         let stats = goals.clone();
         let streak = disclosure(
             &streak_text,
-            &UIFont::systemFontOfSize_weight(17.0, semibold),
+            &UIFont::systemFontOfSize_weight(15.0, medium()),
             &ink,
             UIControlContentHorizontalAlignment::Center,
             move || show_streak(&stats),
             mtm,
         );
-        place(scroll, &streak, rect(INSET, y + 41.0, inner, 36.0));
+        place(scroll, &streak, rect(INSET, top + 382.0, inner, 36.0));
         let record = label(&record, 15.0, regular, &secondary, mtm);
         record.setTextAlignment(center);
-        place(scroll, &record, rect(INSET, y + 73.0, inner, 22.0));
-        y += 121.0;
+        place(scroll, &record, rect(INSET, top + 407.5, inner, 21.0));
+        let mut y = top + 455.0;
 
         if !settings.coaching_dismissed {
+            y -= 8.0;
             let coaching = rounded(
                 rect(INSET, y, inner, 129.0),
                 20.0,
@@ -681,8 +801,8 @@ impl HomeController {
             );
             unsafe { mark.setTintColor(Some(&accent)) };
             place(&coaching, &mark, rect(17.0, 19.0, 29.0, 29.0));
-            let heading = serif(&tr("Coaching"), 19.0, bold, mtm);
-            place(&coaching, &heading, rect(59.0, 12.0, inner - 119.0, 26.0));
+            let heading = label(&tr("Coaching"), 17.0, semibold, &ink, mtm);
+            place(&coaching, &heading, rect(59.0, 13.0, inner - 119.0, 24.0));
             let detail = label(
                 &tr("Get reminders about your daily progress and streaks."),
                 14.0,
@@ -723,16 +843,22 @@ impl HomeController {
             configure.layer().setCornerRadius(11.0);
             configure.setBackgroundColor(Some(&UIColor::tertiarySystemFillColor()));
             place(&coaching, &configure, rect(13.0, 82.0, inner - 26.0, 36.0));
-            y += 158.0;
+            y += 129.0 + 24.0;
         }
 
-        let title = serif(&tr("Books Read This Year"), 23.0, bold, mtm);
-        place(scroll, &title, rect(INSET, y, inner, 36.0));
+        let scale = unsafe { scroll.traitCollection().displayScale() }.max(1.0);
+        let rule = UIView::initWithFrame(UIView::alloc(mtm), rect(INSET, y, inner, 1.0 / scale));
+        rule.setBackgroundColor(Some(&UIColor::separatorColor()));
+        scroll.addSubview(&rule);
+
+        let title = label(&tr("Books Read This Year"), 18.0, semibold, &ink, mtm);
+        title.setTextAlignment(center);
+        place(scroll, &title, rect(INSET, y + 27.2, inner, 24.0));
         let book_count = home.finished.len();
         let slots = usize::from(settings.yearly_books).max(book_count);
         let book_width = (inner - RAIL_GAP * 2.0) / 3.0;
-        let book_height = book_width * 1.48;
-        let rail = horizontal(rect(0.0, y + 48.0, width, book_height + 4.0), mtm);
+        let book_height = (book_width * 1.553).round();
+        let rail = horizontal(rect(0.0, y + 68.7, width, book_height + 4.0), mtm);
         for index in 0..slots {
             let x = INSET + index as f64 * (book_width + RAIL_GAP);
             let frame = rect(x, 0.0, book_width, book_height);
@@ -754,10 +880,9 @@ impl HomeController {
                     move || show_picker(settings, GoalField::Yearly, mtm),
                     mtm,
                 );
-                slot.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
-                slot.layer().setCornerRadius(7.0);
-                let number = serif(&(index + 1).to_string(), 33.0, regular, mtm);
-                unsafe { number.setTextColor(Some(&secondary)) };
+                slot.setBackgroundColor(Some(&UIColor::quaternarySystemFillColor()));
+                slot.layer().setCornerRadius(4.0);
+                let number = label(&(index + 1).to_string(), 44.0, regular, &muted, mtm);
                 number.setTextAlignment(center);
                 place(&slot, &number, rect(0.0, 0.0, book_width, book_height));
                 accessible(
@@ -773,7 +898,7 @@ impl HomeController {
             book_height + 4.0,
         ));
         scroll.addSubview(&rail);
-        y += 56.0 + book_height;
+        let y = y + 68.7 + book_height + 14.7;
         let remaining = usize::from(settings.yearly_books).saturating_sub(book_count);
         let progress = match remaining {
             0 => tr("You reached your goal!"),
@@ -782,17 +907,17 @@ impl HomeController {
         };
         let count = disclosure(
             &progress,
-            &UIFont::systemFontOfSize_weight(17.0, regular),
+            &UIFont::systemFontOfSize_weight(15.0, medium()),
             &ink,
             UIControlContentHorizontalAlignment::Center,
             move || show_picker(settings, GoalField::Yearly, mtm),
             mtm,
         );
-        place(scroll, &count, rect(INSET, y, inner, 40.0));
+        place(scroll, &count, rect(INSET, y, inner, 36.0));
         let encouragement = label(&tr("Keep reading!"), 15.0, regular, &secondary, mtm);
         encouragement.setTextAlignment(center);
         if remaining > 0 {
-            place(scroll, &encouragement, rect(INSET, y + 33.0, inner, 21.0));
+            place(scroll, &encouragement, rect(INSET, y + 30.0, inner, 21.0));
         }
         if settings.coaching_dismissed {
             let coaching = text_button(
@@ -803,27 +928,18 @@ impl HomeController {
             );
             place(scroll, &coaching, rect(INSET, y + 60.0, inner, 38.0));
         }
-        state.catalog_y.set(
-            y + if settings.coaching_dismissed {
-                124.0
-            } else {
-                92.0
-            },
-        );
-        if state.catalog.borrow().is_none() {
-            let owner = Weak::from(self);
-            let catalog = state.store.home_shelves(self, move || {
-                if let Some(owner) = owner.load() {
-                    owner.layout_catalog();
-                }
-            });
-            state.catalog.replace(Some(catalog));
-        }
-        if let Some(catalog) = state.catalog.borrow().as_ref() {
-            scroll.addSubview(catalog);
-        }
+        let end = y + if settings.coaching_dismissed {
+            124.0
+        } else {
+            92.0
+        };
         state.goals_y.set(goals_y);
-        self.layout_catalog();
+        let viewport = scroll.bounds().size;
+        let bottom = scroll.adjustedContentInset().bottom;
+        scroll.setContentSize(CGSize::new(
+            width,
+            (end + 25.0).max(self.goals_offset() + viewport.height - bottom),
+        ));
         let insets = scroll.adjustedContentInset();
         let max_offset = scroll.contentSize().height + insets.bottom - scroll.bounds().size.height;
         scroll.setContentOffset(CGPoint::new(
@@ -840,27 +956,6 @@ impl HomeController {
         } else {
             self.animate_goal_if_visible(scroll);
         }
-    }
-
-    fn layout_catalog(&self) {
-        let state = self.ivars();
-        let scroll = &state.scroll;
-        let Some(catalog) = state.catalog.borrow().clone() else {
-            return;
-        };
-        let viewport = scroll.bounds().size;
-        let y = state.catalog_y.get();
-        let fitting = catalog
-            .systemLayoutSizeFittingSize_withHorizontalFittingPriority_verticalFittingPriority(
-                CGSize::new(viewport.width, 0.0),
-                UILayoutPriorityRequired,
-                UILayoutPriorityFittingSizeLevel,
-            );
-        catalog.setFrame(rect(0.0, y, viewport.width, fitting.height));
-        let bottom = scroll.adjustedContentInset().bottom;
-        let height =
-            (y + fitting.height + 25.0).max(self.goals_offset() + viewport.height - bottom);
-        scroll.setContentSize(CGSize::new(viewport.width, height));
     }
 }
 
@@ -1115,6 +1210,7 @@ fn center_cover(cover: &UIView, width: f64) {
 fn book_card(
     book: &Book,
     menu_source: Option<(&Shelf, bool)>,
+    tinted: bool,
     frame: CGRect,
     mtm: MainThreadMarker,
 ) -> (Retained<UIView>, Retained<UIView>) {
@@ -1127,55 +1223,19 @@ fn book_card(
         mtm,
     );
     card.setClipsToBounds(true);
-    if let Some(image) = book.cover.as_ref().and_then(cover_image)
+    // 之前读过的卡片放在灰色色带上，Apple 用的是半透明白底、深色字，不取封面颜色。
+    if !tinted {
+        card.setBackgroundColor(Some(&appearance_color(
+            UIColor::colorWithWhite_alpha(1.0, 0.72),
+            UIColor::colorWithWhite_alpha(1.0, 0.08),
+        )));
+    }
+    if tinted
+        && let Some(image) = book.cover.as_ref().and_then(cover_image)
         && let Some(cg) = unsafe { image.CGImage() }
+        && let Some(pixels) = cover_wash(&cg, 0.62, 0.22, 0.46)
     {
-        // 封面缩成 4×2 个色块，拉伸铺满卡片：双线性插值把色块抹成平滑的渐变，代替模糊。
-        let mut rgba = [0_u8; 4 * 2 * 4];
-        let context = unsafe {
-            CGBitmapContextCreate(
-                rgba.as_mut_ptr().cast(),
-                4,
-                2,
-                8,
-                4 * 4,
-                CGColorSpace::new_device_rgb().as_deref(),
-                1,
-            )
-        };
-        if let Some(context) = context {
-            CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-            CGContext::draw_image(Some(&context), rect(0.0, 0.0, 4.0, 2.0), Some(&cg));
-            // 每块往封面平均色拉一半：只留轻微的明暗起伏，不出现一条条色带。
-            let mean = [0, 1, 2].map(|channel| {
-                rgba.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|pixel| f64::from(pixel[channel]))
-                    .sum::<f64>()
-                    / (8.0 * 255.0)
-            });
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                let [red, green, blue] = [0, 1, 2]
-                    .map(|channel| (f64::from(pixel[channel]) / 255.0 + mean[channel]) / 2.0);
-                let high = red.max(green).max(blue);
-                let low = red.min(green).min(blue);
-                let lightness = (high + low) / 2.0;
-                let target = (lightness * 0.62).clamp(0.22, 0.46);
-                // 鲜艳的封面也只留一点颜色，白字才压得住。
-                let keep = (0.22 / (high - low).max(1e-6)).min(1.0);
-                for (slot, value) in pixel[..3].iter_mut().zip([red, green, blue]) {
-                    let value = target + (value - lightness) * keep;
-                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            }
-            if let Some(wash) = CGBitmapContextCreateImage(Some(&context)) {
-                let wash = UIImage::imageWithCGImage(&wash);
-                let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&wash));
-                view.setFrame(card.bounds());
-                card.addSubview(&view);
-            }
-        }
+        card.addSubview(&wash_view(&pixels, card.bounds(), mtm));
     }
     let width = frame.size.width;
     let reserved = if menu_source.is_some() { 43.0 } else { 0.0 };
@@ -1184,9 +1244,21 @@ fn book_card(
     cover.setUserInteractionEnabled(false);
     // 深色底上阴影看不见，Apple 给封面描了一圈很淡的亮边。
     // SAFETY: 现做的颜色对象，取它的 CGColor 只是读。
-    let edge = unsafe { UIColor::colorWithWhite_alpha(1.0, 0.25).CGColor() };
-    cover.layer().setBorderColor(Some(&edge));
-    cover.layer().setBorderWidth(0.5);
+    if tinted {
+        let edge = unsafe { UIColor::colorWithWhite_alpha(1.0, 0.25).CGColor() };
+        cover.layer().setBorderColor(Some(&edge));
+        cover.layer().setBorderWidth(0.5);
+    }
+    let [primary, secondary_ink, tertiary_ink, more_ink] = if tinted {
+        [1.0, 0.75, 0.6, 0.85].map(|alpha| UIColor::colorWithWhite_alpha(1.0, alpha))
+    } else {
+        [
+            UIColor::labelColor(),
+            UIColor::secondaryLabelColor(),
+            UIColor::secondaryLabelColor(),
+            UIColor::secondaryLabelColor(),
+        ]
+    };
     let open = button(
         rect(0.0, 0.0, width - reserved, RAIL_HEIGHT),
         open_cover_action(book, &cover),
@@ -1213,7 +1285,7 @@ fn book_card(
     let title_text = styled(
         &book.title,
         &UIFont::systemFontOfSize_weight(13.0, unsafe { UIFontWeightSemibold }),
-        &UIColor::colorWithWhite_alpha(1.0, 1.0),
+        &primary,
     );
     // SAFETY: 段落属性的值是 NSParagraphStyle。
     unsafe {
@@ -1241,7 +1313,7 @@ fn book_card(
             byline,
             13.0,
             unsafe { UIFontWeightRegular },
-            &UIColor::colorWithWhite_alpha(1.0, 0.75),
+            &secondary_ink,
             mtm,
         );
         place(&open, &author, rect(text_x, y, text_width, 17.0));
@@ -1251,7 +1323,7 @@ fn book_card(
         &progress,
         13.0,
         unsafe { UIFontWeightRegular },
-        &UIColor::colorWithWhite_alpha(1.0, 0.6),
+        &tertiary_ink,
         mtm,
     );
     place(&open, &kind, rect(text_x, y, text_width, 17.0));
@@ -1272,7 +1344,7 @@ fn book_card(
     open.setShowsMenuAsPrimaryAction(false);
     let more = UIButton::buttonWithType(UIButtonType::System, mtm);
     more.setImage_forState(symbol("ellipsis", 15.0).as_deref(), UIControlState::Normal);
-    unsafe { more.setTintColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.85))) };
+    unsafe { more.setTintColor(Some(&more_ink)) };
     more.setMenu(Some(&menu));
     more.setShowsMenuAsPrimaryAction(true);
     accessible(&more, &localized_fields("More for {0}", &[&book.title]));
@@ -1301,6 +1373,7 @@ fn show_previous(books: &[Book], mtm: MainThreadMarker) {
         let (card, _) = book_card(
             book,
             None,
+            true,
             rect(
                 INSET,
                 12.0 + index as f64 * 92.0,

@@ -2,7 +2,7 @@ use std::{borrow::Cow, io::Read, path::Path, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::percent_decode_str;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use ureq::{
     Agent,
     http::{Method, Request, StatusCode, header},
@@ -15,7 +15,8 @@ pub struct Session {
     pub user_key: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+// Serialize 只为书店把书单缓存到磁盘；字段名和接口一致，读回时走同一套反序列化。
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct BookSummary {
     #[serde(deserialize_with = "book_id")]
     pub id: u64,

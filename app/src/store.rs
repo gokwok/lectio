@@ -11,6 +11,10 @@ use lectio_core::store::{self, BookSummary, Session};
 use objc2::rc::{Retained, Weak};
 use objc2::{MainThreadMarker, MainThreadOnly, Message};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGInterpolationQuality,
+};
 use objc2_foundation::{NSArray, NSCache, NSData, NSDictionary, NSString};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSLayoutConstraint, NSObjectUIAccessibility,
@@ -36,6 +40,9 @@ mod catalog;
 mod product;
 mod search;
 
+pub(crate) use catalog::{HERO_BAND_HEIGHT, HomeShelf, band_backdrop};
+use product::Siblings;
+
 #[cfg(debug_assertions)]
 pub(crate) mod debug;
 
@@ -50,6 +57,7 @@ pub(crate) struct Store {
     domain: String,
     library: PathBuf,
     cache_dir: PathBuf,
+    feed_dir: PathBuf,
     history_file: PathBuf,
     history: RefCell<History>,
     session: RefCell<anyhow::Result<Option<Session>>>,
@@ -107,7 +115,7 @@ impl Store {
             cache.setCountLimit(128);
             cache
         };
-        Rc::new(Self {
+        let store = Rc::new(Self {
             session: RefCell::new(if crate::simulator_guest() {
                 Ok(None)
             } else {
@@ -116,6 +124,7 @@ impl Store {
             domain,
             library,
             cache_dir: home.join("Library/Caches/Lectio/StoreCovers"),
+            feed_dir: home.join("Library/Caches/Lectio/StoreFeeds"),
             history_file,
             history: RefCell::new(history),
             signing_in: Cell::new(false),
@@ -131,7 +140,31 @@ impl Store {
             background: cx.background_executor().clone(),
             foreground: cx.foreground_executor().clone(),
             emit: Box::new(emit),
-        })
+        });
+        // 书单缓存 7 天、封面 30 天没用到就删掉；封面每次读到都会刷新修改时间。
+        let feeds = store.feed_dir.clone();
+        let covers = store.cache_dir.clone();
+        store.run(
+            move || {
+                for (dir, days) in [(feeds, 7), (covers, 30)] {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let limit = Duration::from_secs(days * 24 * 3600);
+                    for entry in entries.flatten() {
+                        let old = entry
+                            .metadata()
+                            .and_then(|metadata| metadata.modified())
+                            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > limit));
+                        if old {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            },
+            |()| {},
+        );
+        store
     }
 
     fn run<T: Send + 'static>(
@@ -155,11 +188,12 @@ impl Store {
         *self.session.borrow_mut() = result;
         if changed {
             self.catalog.forget_recommendations();
+            let _ = std::fs::remove_file(self.feed_dir.join("recommended.json"));
         }
         self.account_changed();
     }
 
-    fn observe_account(&self, owner: &UIViewController, refresh: impl Fn() + 'static) {
+    pub(crate) fn observe_account(&self, owner: &UIViewController, refresh: impl Fn() + 'static) {
         let mut observers = self.account_observers.borrow_mut();
         observers.retain(|observer| observer.owner.load().is_some());
         observers.push(AccountObserver {
@@ -505,6 +539,7 @@ fn cover_bytes(dir: &Path, url: &str) -> anyhow::Result<Vec<u8>> {
     {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        let _ = file.set_modified(std::time::SystemTime::now());
         return Ok(bytes);
     }
     let agent = ureq::Agent::config_builder()
@@ -531,6 +566,107 @@ fn cover_bytes(dir: &Path, url: &str) -> anyhow::Result<Vec<u8>> {
         let _ = temp.persist(cache_file);
     }
     Ok(bytes)
+}
+
+/// 书店和主页只摆封面像一本书的书：封面下载得到、比例在 0.58–0.78 之间（横版套装、方形图不要）、
+/// 不是一片纯色的占位图。按原顺序返回合格的书，封面顺带进了磁盘缓存，界面能一次摆齐。
+fn presentable(books: Vec<BookSummary>, covers: &Path) -> Vec<BookSummary> {
+    let workers = 12;
+    let per_worker = books.len().div_ceil(workers).max(1);
+    let verdicts: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = books
+            .chunks(per_worker)
+            .map(|chunk| {
+                let checks = scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|book| {
+                            book.cover_url.as_deref().is_some_and(|url| {
+                                cover_bytes(covers, url).is_ok_and(|bytes| book_like(&bytes))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (chunk.len(), checks)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(len, checks)| checks.join().unwrap_or_else(|_| vec![false; len]))
+            .collect()
+    });
+    books
+        .into_iter()
+        .zip(verdicts)
+        .filter_map(|(book, keep)| keep.then_some(book))
+        .collect()
+}
+
+fn book_like(bytes: &[u8]) -> bool {
+    let Some(art) = UIImage::imageWithData(&NSData::with_bytes(bytes)) else {
+        return false;
+    };
+    // SAFETY: 刚解码好的图片，尺寸和 CGImage 随时可读。
+    let size = unsafe { art.size() };
+    if size.height <= 0.0 || !(0.58..=0.78).contains(&(size.width / size.height)) {
+        return false;
+    }
+    let Some(cg) = (unsafe { art.CGImage() }) else {
+        return false;
+    };
+    const W: usize = 60;
+    const H: usize = 90;
+    let mut gray = [0_u8; W * H];
+    // SAFETY: 缓冲区活得比上下文久，上下文在读缓冲区之前就释放了。
+    let context = unsafe {
+        CGBitmapContextCreate(
+            gray.as_mut_ptr().cast(),
+            W,
+            H,
+            8,
+            W,
+            CGColorSpace::new_device_gray().as_deref(),
+            0,
+        )
+    };
+    let Some(context) = context else {
+        return false;
+    };
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(W as f64, H as f64)),
+        Some(&cg),
+    );
+    drop(context);
+    let (low, high) = gray.iter().fold((u8::MAX, 0), |(low, high), &value| {
+        (low.min(value), high.max(value))
+    });
+    if high - low <= 12 {
+        return false;
+    }
+    // 立体效果图、套装和实物照：书放在纯白底上，至少三个角是纯白，往里几格就是书。
+    // 只要两个角会把白底的漫画和带白边的平面封面也筛掉，602 张封面实测三个角误伤最少。
+    let pixel = |x: usize, y: usize| u32::from(gray[y * W + x]);
+    let background_corners = [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)]
+        .into_iter()
+        .filter(|&(cx, cy)| {
+            let step = |origin: usize, offset: usize| {
+                if origin == 0 { offset } else { origin - offset }
+            };
+            let corner: Vec<u32> = (0..2)
+                .flat_map(|i| (0..2).map(move |j| (i, j)))
+                .map(|(i, j)| pixel(step(cx, i), step(cy, j)))
+                .collect();
+            let inward: u32 = (6..9)
+                .flat_map(|i| (6..9).map(move |j| (i, j)))
+                .map(|(i, j)| pixel(step(cx, i), step(cy, j)))
+                .sum::<u32>()
+                / 9;
+            let mean = corner.iter().sum::<u32>() / 4;
+            corner.iter().all(|&value| value >= 244) && mean >= inward + 50
+        })
+        .count();
+    background_corners < 3
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1014,6 +1150,7 @@ fn rating_text(rating: f32) -> String {
 fn book_row(
     store: &Rc<Store>,
     controller: &UIViewController,
+    siblings: &Rc<Siblings>,
     book: &BookSummary,
 ) -> Retained<UIStackView> {
     let mtm = controller.mtm();
@@ -1049,7 +1186,7 @@ fn book_row(
     let info = horizontal(16.0, mtm);
     info.addArrangedSubview(&cover);
     info.addArrangedSubview(&text_block);
-    book_hit_area(store, controller, book, &cover, &info);
+    book_hit_area(store, controller, siblings, book, &cover, &info);
 
     let row = horizontal(16.0, mtm);
     row.addArrangedSubview(&info);
@@ -1064,20 +1201,21 @@ fn book_row(
 fn book_hit_area(
     store: &Rc<Store>,
     controller: &UIViewController,
+    siblings: &Rc<Siblings>,
     book: &BookSummary,
     cover: &UIImageView,
     tile: &UIStackView,
 ) {
     let mtm = controller.mtm();
     let from = Weak::from(controller);
-    let source = Weak::from(cover);
+    let index = siblings.add(book, Some(cover));
+    let siblings = siblings.clone();
     let store = store.clone();
-    let selected = book.clone();
     let tap = book_button(
         book,
         move || {
             if let Some(from) = from.load() {
-                product::open(&store, &from, selected.clone(), source.load().as_deref());
+                product::open(&store, &from, siblings.clone(), index);
             }
         },
         mtm,
@@ -1108,6 +1246,7 @@ fn shelf(
     let mtm = controller.mtm();
     let height = (width * 1.5).round();
     let (scroll, row) = cover_rail(height + 85.0, 16.0, mtm);
+    let siblings = Siblings::new();
     for book in books {
         let tile = vertical(5.0, mtm);
         tile.setAlignment(UIStackViewAlignment::Leading);
@@ -1124,7 +1263,7 @@ fn shelf(
             labels.addArrangedSubview(&author);
         }
         info.addArrangedSubview(&labels);
-        book_hit_area(store, controller, book, &cover, &info);
+        book_hit_area(store, controller, &siblings, book, &cover, &info);
         tile.addArrangedSubview(&info);
         tile.addArrangedSubview(&book_action(store, controller, book, true));
         row.addArrangedSubview(&tile);
@@ -1196,4 +1335,82 @@ fn download_error(owner: &UIViewController, failure: DownloadFailure) {
         DownloadFailure::DrmProtected => lectio_core::mobi::DRM_MESSAGE,
     };
     alert(owner, &tr("Couldn’t Download"), &tr(message));
+}
+
+/// 卡片的封面取色：封面缩成 4×2 个色块，每块往封面平均色拉一半，只留轻微的明暗起伏。
+/// 亮度压到封面的 `scale` 倍、夹在 `low..=high`；鲜艳的封面也只留 0.22 的彩度，白字才压得住。
+/// 只算像素不碰 UIKit，可以在后台线程算。
+pub(crate) fn cover_wash(cg: &CGImage, scale: f64, low: f64, high: f64) -> Option<[u8; 32]> {
+    let mut rgba = [0_u8; 4 * 2 * 4];
+    // SAFETY: 缓冲区活得比上下文久，上下文在读缓冲区之前就释放了。
+    let context = unsafe {
+        CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            4,
+            2,
+            8,
+            4 * 4,
+            CGColorSpace::new_device_rgb().as_deref(),
+            1,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(4.0, 2.0)),
+        Some(cg),
+    );
+    drop(context);
+    let mean = [0, 1, 2].map(|channel| {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| f64::from(pixel[channel]))
+            .sum::<f64>()
+            / (8.0 * 255.0)
+    });
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let [red, green, blue] =
+            [0, 1, 2].map(|channel| (f64::from(pixel[channel]) / 255.0 + mean[channel]) / 2.0);
+        let brightest = red.max(green).max(blue);
+        let darkest = red.min(green).min(blue);
+        let lightness = (brightest + darkest) / 2.0;
+        let target = (lightness * scale).clamp(low, high);
+        let keep = (0.22 / (brightest - darkest).max(1e-6)).min(1.0);
+        for (slot, value) in pixel[..3].iter_mut().zip([red, green, blue]) {
+            let value = target + (value - lightness) * keep;
+            *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        pixel[3] = 255;
+    }
+    Some(rgba)
+}
+
+/// 把 `cover_wash` 的色块拉伸铺满：双线性插值把色块抹成平滑的渐变，代替模糊。
+pub(crate) fn wash_view(
+    pixels: &[u8; 32],
+    frame: CGRect,
+    mtm: MainThreadMarker,
+) -> Retained<UIImageView> {
+    let mut pixels = *pixels;
+    let view = UIImageView::initWithFrame(UIImageView::alloc(mtm), frame);
+    // SAFETY: 缓冲区活得比上下文久。
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            4,
+            2,
+            8,
+            4 * 4,
+            CGColorSpace::new_device_rgb().as_deref(),
+            1,
+        )
+    };
+    if let Some(image) = context
+        .as_deref()
+        .and_then(|context| CGBitmapContextCreateImage(Some(context)))
+    {
+        view.setImage(Some(&UIImage::imageWithCGImage(&image)));
+    }
+    view
 }
