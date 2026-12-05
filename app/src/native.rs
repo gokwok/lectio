@@ -252,6 +252,8 @@ thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
     static VIEWS: RefCell<Option<Views>> = const { RefCell::new(None) };
     static SHEET: RefCell<Option<Sheet>> = const { RefCell::new(None) };
+    // 关书时盖在 Metal 视图上的最后一页（`hold_page_until_next_book`）。
+    static CLOSED_PAGE: RefCell<Option<PageSnapshot>> = const { RefCell::new(None) };
 }
 
 pub fn listen(cx: &mut Context<Reader>) {
@@ -295,6 +297,9 @@ pub fn chrome(window: &Window, chrome: Chrome) {
         let previous = views.chrome.replace(chrome);
         if previous == Some(chrome) {
             return;
+        }
+        if previous.is_none() {
+            CLOSED_PAGE.with(|slot| slot.borrow_mut().take());
         }
         views.overlay.ivars().scrub.set(chrome.scrub);
         views.back.setHidden(chrome.back.is_none());
@@ -377,6 +382,11 @@ pub fn restore_shell_appearance() {
         let mut slot = slot.borrow_mut();
         let views = slot.as_mut()?;
         views.chrome = None;
+        // 按钮浮层一直留在窗口上：关书时不收起，关书过渡和下一次开书的第一帧里都还看得见上一次的 ✕ 和书签。
+        for button in [&views.close, &views.bookmark, &views.more, &views.back] {
+            button.setAlpha(0.0);
+            button.setHidden(true);
+        }
         views.metal.window()
     });
     if let Some(window) = window {
@@ -412,7 +422,20 @@ impl Drop for PageSnapshot {
 }
 
 pub fn hold_current_page(window: &Window) -> Option<PageSnapshot> {
-    let metal = metal_view(window)?;
+    hold_page(metal_view(window)?)
+}
+
+/// 关书：阅读器一放下，GPUI 就把窗口画成空白，外壳关书过渡拍下的窗口和最初几帧都是白屏。
+/// 先用最后一页的像素盖住 Metal 视图，下一本书画第一帧时（`chrome` 第一次调用）撤掉。
+pub fn hold_page_until_next_book() {
+    let Some(metal) = VIEWS.with(|views| Some(views.borrow().as_ref()?.metal.clone())) else {
+        return;
+    };
+    let held = hold_page(metal);
+    CLOSED_PAGE.with(|slot| *slot.borrow_mut() = held);
+}
+
+fn hold_page(metal: Retained<UIView>) -> Option<PageSnapshot> {
     let parent = metal.superview()?;
     // 拷贝像素，避免视图快照在系统过渡期间仍采到新提交的 Metal 表面。
     let bounds = metal.bounds();

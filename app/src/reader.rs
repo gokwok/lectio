@@ -1,18 +1,20 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::ops::Range;
 use std::path::Path;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui::{
-    App, BoxShadow, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image, ImageFormat,
-    IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba, SharedString,
-    SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
-    WindowTextSystem, canvas, div, font, point, prelude::*, px,
+    App, BoxShadow, ContentMask, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image,
+    ImageFormat, IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba,
+    SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase,
+    Window, WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
@@ -85,6 +87,8 @@ const SCROLL_FADE: f32 = 14.0;
 const DECELERATION: f32 = 0.998;
 /// 按住不动这么久算长按（`long_press`）：之后的拖动不再翻页。
 const LONG_PRESS: Duration = Duration::from_millis(500);
+/// 预热字形（`warm_view`）在一帧里最晚做到 render 开始后多久：120Hz 一帧 8.3ms，正常的一帧主线程上约 1ms。
+const WARM_UNTIL: Duration = Duration::from_millis(4);
 
 /// 页面上面盖着什么。“…”菜单开着时还是 Chrome：菜单是 UIKit 的，开合由它自己管。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,6 +142,24 @@ enum Guide {
 struct Position {
     spine: usize,
     page: usize,
+}
+
+/// 刚点的主题或字号和点的时刻：旧样子的字淡出后（`RESTYLE_OUT`）才换上 `theme`、`font_step`，
+/// 空白一会儿再淡入新的（P7、P14）。
+#[derive(Clone, Copy)]
+struct Restyle {
+    since: Instant,
+    theme: usize,
+    font_step: usize,
+}
+
+/// 预热过的是哪一套字形：排版代次（字体、字号）、当前页、Scroll 时滚到第几屏，和主题（字的颜色）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Warm {
+    generation: usize,
+    at: Position,
+    screen: i32,
+    theme: usize,
 }
 
 /// 决定分页结果的全部设置；任何一项变了就重排。
@@ -256,8 +278,7 @@ pub struct Reader {
     scrub_page: Option<usize>,
     back: Option<(Locator, Task<()>)>,
     theme: usize,
-    /// 刚点的主题和点的时刻：旧主题的字淡出后才换上它（`RESTYLE_OUT`）。
-    restyle: Option<(Instant, usize)>,
+    restyle: Option<Restyle>,
     font_step: usize,
     page_turn: PageTurn,
     appearance: Appearance,
@@ -290,6 +311,8 @@ pub struct Reader {
     search: search::Search,
     /// 从搜索结果跳过来时标出的那处命中：spine 项和章内字符范围。翻页就去掉。
     mark: Option<(usize, Range<usize>)>,
+    /// 接下来可能翻到的几页（`warm_paint`）已经预热完的那一次。
+    warmed: Rc<Cell<Option<Warm>>>,
     #[cfg(target_os = "ios")]
     curl: curl::Curl,
 }
@@ -441,9 +464,33 @@ impl Reader {
                 task: Task::ready(()),
             },
             mark: None,
+            warmed: Rc::new(Cell::new(None)),
             #[cfg(target_os = "ios")]
             curl: curl::Curl::new(text_system, now),
         })
+    }
+
+    /// 换成 `theme`、`font_step`：正在淡出时接着淡出，已经换过、正空白或淡入时从空白接着走。
+    fn restyle_to(&mut self, theme: usize, font_step: usize) {
+        let now = Instant::now();
+        let since = match self.restyle {
+            Some(restyle) if now.duration_since(restyle.since) < RESTYLE_OUT => restyle.since,
+            Some(_) => now - RESTYLE_OUT,
+            None => now,
+        };
+        self.restyle = Some(Restyle {
+            since,
+            theme,
+            font_step,
+        });
+    }
+
+    /// 点过但还没换上的主题和字号，没有就是现在的。设置面板照它显示。
+    fn pending_style(&self) -> (usize, usize) {
+        self.restyle
+            .map_or((self.theme, self.font_step), |restyle| {
+                (restyle.theme, restyle.font_step)
+            })
     }
 
     fn theme(&self) -> &'static Theme {
@@ -2044,6 +2091,71 @@ impl Reader {
         paint
     }
 
+    /// 接下来最可能翻到的几页上的字和插图：翻页时是后一页、前一页、再后一页；Scroll 时是版心上下各一屏里的行。
+    /// 字形的横向亚像素位置和颜色都和真画时一样，纵向位置不影响 GPUI 的字形缓存。
+    /// 有插图还在后台解码时第二项是 false：解码好 GPUI 会再画一帧，那时再预热它。
+    fn warm_paint(&self, window: &mut Window, cx: &mut App) -> (Vec<Paint>, bool) {
+        let shown: Vec<(Position, Range<usize>)> = if self.scrolling {
+            let reach = self.page_height;
+            let top = CONTENT_TOP - SCROLL_FADE - reach;
+            let bottom = self.page_height - CONTENT_BOTTOM + SCROLL_FADE + reach;
+            let mut pages = self.scroll_pages();
+            if let Some(&(first, y)) = pages.first()
+                && let Some(previous) = self.step(first, false)
+            {
+                pages.insert(0, (previous, y - self.span(previous)));
+            }
+            if let Some(&(last, y)) = pages.last()
+                && let Some(next) = self.step(last, true)
+            {
+                pages.push((next, y + self.span(last)));
+            }
+            pages
+                .into_iter()
+                .filter_map(|(at, y)| {
+                    let lines = self.page(at)?.lines.iter();
+                    let near = lines.filter(|line| y + line.bottom > top && y + line.top < bottom);
+                    let start = near.clone().map(|line| line.start).min()?;
+                    let end = near.map(|line| line.end).max()?;
+                    Some((at, start..end))
+                })
+                .collect()
+        } else {
+            let next = self.step(self.at, true);
+            [
+                next,
+                self.step(self.at, false),
+                next.and_then(|next| self.step(next, true)),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|at| (at, 0..usize::MAX))
+            .collect()
+        };
+        let mut paint = Vec::new();
+        let mut decoded_all = true;
+        for (at, text) in shown {
+            let Some(page) = self.page(at) else {
+                continue;
+            };
+            // 插图还没解码时这一下就开始在后台解码；解码好的画一遍，传进 GPU 的图集。
+            for image in &page.images {
+                let Some(source) = self.images.get(&image.href) else {
+                    continue;
+                };
+                match source.clone().use_render_image(window, cx) {
+                    Some(decoded) => paint.push(Paint::Image {
+                        image: decoded,
+                        rect: image.rect,
+                    }),
+                    None => decoded_all = false,
+                }
+            }
+            paint.extend(self.glyph_paint(page, &text, 0.0));
+        }
+        (paint, decoded_all)
+    }
+
     /// Scroll 时的正文：露出来的各页叠在版心里，上下两头朝底色淡出；页眉、页码钉在原处，页码是估算的。
     /// `strength`、`guide` 是 Line Guide 的显现程度和引导位置，和翻页时一样。
     fn scroll_view(
@@ -2151,6 +2263,8 @@ impl Reader {
 
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        crate::ios::note_drawn();
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
         self.page_width = width;
@@ -2192,13 +2306,22 @@ impl Render for Reader {
             self.palette = palette;
             (false, None)
         };
-        // 换主题：旧主题的字淡出，到点换上新主题（这时才重排），空白一会儿后新的字淡入。
+        // 换主题、字号：旧的字淡出，到点换上新的（这时才重排），空白一会儿后新的字淡入。
+        // 新排版的第一章还没排好就一直空白着，排好了再淡入，不让旧排版先淡回来再跳。
         let mut text_opacity = 1.0;
-        if let Some((since, index)) = self.restyle {
-            let age = now.duration_since(since);
-            if age >= RESTYLE_OUT && self.theme != index {
-                self.theme = index;
+        if let Some(mut restyle) = self.restyle {
+            let mut age = now.duration_since(restyle.since);
+            if age >= RESTYLE_OUT
+                && (self.theme, self.font_step) != (restyle.theme, restyle.font_step)
+            {
+                (self.theme, self.font_step) = (restyle.theme, restyle.font_step);
                 self.save_settings();
+            }
+            let blank_until = RESTYLE_OUT + RESTYLE_GAP;
+            if age > blank_until && self.shown_generation != self.generation {
+                restyle.since = now - blank_until;
+                self.restyle = Some(restyle);
+                age = blank_until;
             }
             let share = |part: Duration, from: Duration| {
                 (age.saturating_sub(from).as_secs_f32() / part.as_secs_f32()).min(1.0)
@@ -2368,6 +2491,18 @@ impl Render for Reader {
         let scroll_view = self
             .scrolling
             .then(|| self.scroll_view(folio, strength, guide, window, cx));
+        let warm_key = Warm {
+            generation: self.generation,
+            at: self.at,
+            screen: if self.scrolling {
+                (self.scroll.y / height).floor() as i32
+            } else {
+                0
+            },
+            theme: std::ptr::from_ref(theme).addr(),
+        };
+        let warm = (self.layout_key.is_some() && self.warmed.get() != Some(warm_key))
+            .then(|| (warm_key, self.warm_paint(window, cx)));
         #[cfg(target_os = "ios")]
         let selection_paint = Some(self.selection_paint());
         #[cfg(not(target_os = "ios"))]
@@ -2408,6 +2543,15 @@ impl Render for Reader {
             .child(self.gesture_layer(cx))
             .when(chrome > 0.0, |root| {
                 root.child(self.render_chrome(chrome, now, height))
+            })
+            .when_some(warm, |root, (key, (paint, complete))| {
+                let warmed = self.warmed.clone();
+                root.child(warm_view(
+                    paint,
+                    complete.then_some(key),
+                    warmed,
+                    now + WARM_UNTIL,
+                ))
             })
     }
 }
@@ -2452,6 +2596,82 @@ fn page_view(dx: f32, dy: f32, width: f32, height: f32, paint: Vec<Paint>) -> im
     .left(px(dx))
     .w(px(width))
     .h(px(height))
+}
+
+/// 把 `paint` 里的字形和插图在一块空的裁剪区里画一遍，屏幕上什么都不出现。GPUI 第一次画一个字形时要在主线程上
+/// 量轮廓、光栅化（苹方一页新字几十毫秒），画过就留在图集里；翻到下一页前先在空闲的帧里做掉，翻页时就不卡。
+/// 每帧做到 `until` 为止，没做完就再要一帧；做完把 `key` 记进 `warmed`（`paint` 不全时 `key` 是 None）。
+fn warm_view(
+    paint: Vec<Paint>,
+    key: Option<Warm>,
+    warmed: Rc<Cell<Option<Warm>>>,
+    until: Instant,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let hidden = Some(ContentMask {
+                bounds: gpui::Bounds::default(),
+            });
+            let done = window.with_content_mask(hidden, |window| {
+                for paint in &paint {
+                    match paint {
+                        Paint::Image { image, rect } => {
+                            if Instant::now() > until {
+                                return false;
+                            }
+                            let bounds = gpui::Bounds::new(
+                                point(px(rect.x), px(rect.y)),
+                                gpui::size(px(rect.width), px(rect.height)),
+                            );
+                            window
+                                .paint_image(
+                                    bounds,
+                                    bounds,
+                                    gpui::Corners::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                )
+                                .ok();
+                        }
+                        Paint::Glyphs {
+                            font,
+                            size,
+                            color,
+                            glyphs,
+                        } => {
+                            for &(id, x, y) in glyphs {
+                                if Instant::now() > until {
+                                    return false;
+                                }
+                                window
+                                    .paint_glyph(
+                                        point(px(x), px(y)),
+                                        FontId(*font),
+                                        GlyphId(id),
+                                        px(*size),
+                                        (*color).into(),
+                                    )
+                                    .ok();
+                            }
+                        }
+                        Paint::Quad { .. } | Paint::Shadow { .. } => {}
+                    }
+                }
+                true
+            });
+            if done {
+                if key.is_some() {
+                    warmed.set(key);
+                }
+            } else {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// 一页上的一笔，页内逻辑坐标。GPUI 的画布（`paint_page`）和卷页用的整页图（`curl::draw`）照同一张单子画，

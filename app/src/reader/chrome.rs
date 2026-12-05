@@ -212,20 +212,20 @@ impl Reader {
                 self.set_overlay(Overlay::Settings);
             }
             Event::FontSmaller => {
-                if self.font_step > 0 {
-                    self.font_step -= 1;
+                let (theme, font_step) = self.pending_style();
+                if font_step > 0 {
+                    self.restyle_to(theme, font_step - 1);
                     self.font_changed = Some(Instant::now());
-                    self.save_settings();
                 }
             }
             Event::FontLarger => {
-                if self.font_step + 1 < FONT_SIZES.len() {
-                    self.font_step += 1;
+                let (theme, font_step) = self.pending_style();
+                if font_step + 1 < FONT_SIZES.len() {
+                    self.restyle_to(theme, font_step + 1);
                     self.font_changed = Some(Instant::now());
-                    self.save_settings();
                 }
             }
-            Event::Theme(index) => self.restyle = Some((Instant::now(), index)),
+            Event::Theme(index) => self.restyle_to(index, self.pending_style().1),
             Event::PageTurn(turn) => {
                 self.page_turn = turn;
                 self.save_settings();
@@ -368,6 +368,7 @@ impl Reader {
                 self.set_overlay(Overlay::Chrome);
             }
             Event::CloseBook => {
+                crate::native::hold_page_until_next_book();
                 crate::native::restore_shell_appearance();
                 cx.emit(super::CloseBook);
             }
@@ -449,12 +450,13 @@ impl Reader {
                 1.0 - ((age - NOTICE).as_secs_f32() / FADE.as_secs_f32()).min(1.0)
             }
         });
+        let (theme, font_step) = self.pending_style();
         crate::native::Settings {
-            font_step: self.font_step,
+            font_step,
             font_steps: FONT_SIZES.len(),
             page_turn: self.page_turn,
             dots,
-            theme: self.restyle.map_or(self.theme, |(_, index)| index),
+            theme,
             themes: self.palette,
             starred: std::array::from_fn(|index| {
                 self.customizations[index] != super::plain_customization()
