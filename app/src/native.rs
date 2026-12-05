@@ -535,15 +535,10 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         UIControlEvents::PrimaryActionTriggered,
     );
     let bookmark = glass_button("bookmark");
-    let haptic_view = metal.clone();
     bookmark.addAction_forControlEvents(
         &action(
-            move || {
-                let generator = UIImpactFeedbackGenerator::feedbackGeneratorWithStyle_forView(
-                    UIImpactFeedbackStyle::Light,
-                    &haptic_view,
-                );
-                generator.impactOccurred();
+            || {
+                light_impact();
                 emit(Event::ToggleBookmark);
             },
             mtm,
@@ -576,6 +571,17 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         back,
         chrome: None,
     })
+}
+
+pub fn light_impact() {
+    let Some(metal) = VIEWS.with(|views| Some(views.borrow().as_ref()?.metal.clone())) else {
+        return;
+    };
+    let generator = UIImpactFeedbackGenerator::feedbackGeneratorWithStyle_forView(
+        UIImpactFeedbackStyle::Light,
+        &metal,
+    );
+    generator.impactOccurred();
 }
 
 /// 和 GPUI 那边（`reader::LONG_PRESS`）一样，按住这么久才算长按。

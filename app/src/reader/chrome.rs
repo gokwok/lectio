@@ -11,7 +11,7 @@ use lectio_core::library::bookmark_date;
 
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
-use super::{FONT_SIZES, Overlay};
+use super::{FONT_SIZES, Guide, Overlay};
 #[cfg(target_os = "ios")]
 use crate::theme::{DARK_THEMES, THEMES};
 
@@ -266,10 +266,12 @@ impl Reader {
             Event::Brightness(brightness) => self.surroundings_dark = brightness < 0.3,
             // 开启时引导条停在版心里第一行（录屏第 18 秒）。
             Event::LineGuideOn => {
-                if let Some(start) = self.guided_at(usize::MAX).map(|(_, _, line)| line.start) {
-                    self.guide = Some(start);
-                    self.guide_toggled = (Instant::now(), start);
+                if let Some(start) = self.first_visible_line() {
+                    let guide = Guide::At(start);
+                    self.guide = Some(guide);
+                    self.guide_toggled = (Instant::now(), guide);
                     self.notice = Some(("Line Guide: On".into(), Instant::now()));
+                    crate::native::light_impact();
                     self.save_settings();
                 }
             }
@@ -281,6 +283,7 @@ impl Reader {
                 if let Some(guide) = self.guide.take() {
                     self.guide_toggled = (Instant::now(), guide);
                     self.notice = Some(("Line Guide: Off".into(), Instant::now()));
+                    crate::native::light_impact();
                     self.save_settings();
                 }
             }
