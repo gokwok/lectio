@@ -1022,7 +1022,7 @@ fn play_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
 }
 
 /// 列表里可选的一行：名字、下面一行灰字，选中的右边打勾。
-fn choice_row(
+pub(crate) fn choice_row(
     title: &str,
     detail: Option<&str>,
     selected: bool,
@@ -1055,6 +1055,8 @@ fn choice_row(
     );
     unsafe { check.setTintColor(Some(&UIColor::labelColor())) };
     check.setContentMode(UIViewContentMode::Center);
+    // 竖排的文字栈没有固有宽度，多出来的宽度会落到勾上，勾就跑到行中间去了。
+    check.setContentHuggingPriority_forAxis(1000.0, UILayoutConstraintAxis::Horizontal);
     check.setHidden(!selected);
     row.addArrangedSubview(&check);
 
@@ -1113,7 +1115,7 @@ fn choice_row(
 }
 
 /// 分组卡片下面的一段灰字说明。
-fn note(text: &str, mtm: MainThreadMarker) -> Retained<UIView> {
+pub(crate) fn note(text: &str, mtm: MainThreadMarker) -> Retained<UIView> {
     let text = label(text, 13.0, unsafe { UIFontWeightRegular }, &caption(), mtm);
     text.setNumberOfLines(0);
     padded(&text, insets(0.0, 36.0, 0.0, 36.0)).into_super()
@@ -1249,7 +1251,8 @@ fn ensure_player(mtm: MainThreadMarker) -> bool {
         CGRect::new(
             CGPoint::new(
                 (bounds.size.width - width) / 2.0,
-                bounds.size.height - safe.bottom - HEIGHT - 20.0,
+                // 停在阅读界面底栏（进度条、页码、右下角的「…」）上面，界面栏显示时不压住它们。
+                bounds.size.height - safe.bottom - HEIGHT - 76.0,
             ),
             CGSize::new(width, HEIGHT),
         ),

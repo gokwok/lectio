@@ -9,7 +9,7 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType,
 };
-use objc2_foundation::{NSNumber, NSRange, NSURL};
+use objc2_foundation::{NSNumber, NSRange};
 use objc2_security::{
     SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate, errSecDuplicateItem,
     errSecItemNotFound, errSecSuccess, kSecAttrAccessible,
@@ -18,18 +18,19 @@ use objc2_security::{
 };
 use objc2_ui_kit::{
     NSKernAttributeName, UIAction, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIApplicationOpenSettingsURLString, UIButtonType,
-    UIControlState, UIFontWeightBlack, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
-    UIGraphicsImageRendererFormat, UIImagePickerController, UIImagePickerControllerDelegate,
-    UIImagePickerControllerInfoKey, UIImagePickerControllerOriginalImage,
-    UIImagePickerControllerSourceType, UIKeyboardType, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIModalPresentationStyle, UINavigationControllerDelegate,
-    UIReturnKeyType, UIScrollViewDelegate, UITextAutocapitalizationType, UITextBorderStyle,
-    UITextContentTypePassword, UITextContentTypeUsername, UITextField, UITextFieldViewMode,
+    UIAlertControllerStyle, UIButtonType, UIControlState, UIFontWeightBlack,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIGraphicsImageRendererFormat,
+    UIImagePickerController, UIImagePickerControllerDelegate, UIImagePickerControllerInfoKey,
+    UIImagePickerControllerOriginalImage, UIImagePickerControllerSourceType, UIKeyboardType,
+    UIMenu, UIMenuElement, UIMenuElementAttributes, UIModalPresentationStyle,
+    UINavigationControllerDelegate, UIReturnKeyType, UIScrollViewDelegate,
+    UITextAutocapitalizationType, UITextBorderStyle, UITextContentTypePassword,
+    UITextContentTypeUsername, UITextField, UITextFieldViewMode,
 };
 
 use super::*;
 use crate::appearance::Interface;
+use crate::localization::Language;
 use crate::native::{field_text, set_text_input_trait};
 
 const SESSION_SERVICE: &str = "com.gokwok.lectio.store.session";
@@ -405,6 +406,8 @@ fn render(page: &AccountController) {
     };
     let store = &state.store;
     let mtm = page.mtm();
+    // 换了界面语言后，标题也跟着重画。
+    page.setTitle(Some(&NSString::from_str(&tr("Account"))));
     let session = store.session();
     let keychain_error = store.session.borrow().is_err();
     if *state.fetched_for.borrow() != session {
@@ -549,19 +552,24 @@ fn render(page: &AccountController) {
             }
         },
     );
-    let language = nav_row("globe", &tr("Language"), &app_language(), mtm, move || {
-        // 语言交给系统设置里本 App 的「语言」：系统会重启 App，相册、提示框这些系统给的字也一起换，
-        // 不会出现一半中文一半英文。
-        if let Some(url) = NSURL::URLWithString(unsafe { UIApplicationOpenSettingsURLString }) {
-            unsafe {
-                UIApplication::sharedApplication(mtm).openURL_options_completionHandler(
-                    &url,
-                    &NSDictionary::new(),
-                    None,
-                )
+    let owner = Weak::from(page);
+    let language = nav_row(
+        "globe",
+        &tr("Language"),
+        &Language::stored().name(),
+        mtm,
+        move || {
+            let Some(account) = owner.load() else {
+                return;
             };
-        }
-    });
+            let owner = owner.clone();
+            language_page(&account, move || {
+                if let Some(account) = owner.load() {
+                    render(&account);
+                }
+            });
+        },
+    );
     content.addArrangedSubview(&section(&tr("General"), &[appearance, language], mtm));
     let owner = Weak::from(page);
     let pages = Rc::new(crate::dubbing::Pages {
@@ -581,16 +589,61 @@ fn render(page: &AccountController) {
     content.addArrangedSubview(&footer(mtm));
 }
 
-fn app_language() -> String {
-    let language = objc2_foundation::NSBundle::mainBundle()
-        .preferredLocalizations()
-        .firstObject()
-        .map(|language| language.to_string())
-        .unwrap_or_default();
-    if language.starts_with("zh") {
-        "简体中文".to_owned()
-    } else {
-        "English".to_owned()
+/// 语言页：跟随系统或单选一种，选了 Lectio 自己的字马上换；改的就是 iOS 设置里本 App 的「语言」。
+fn language_page(owner: &UIViewController, changed: impl Fn() + 'static) {
+    let (controller, content) = subpage(owner, &tr("Language"));
+    let mtm = controller.mtm();
+    let changed = Rc::new(changed);
+    let render = Rc::new(RefCell::new(None::<Box<dyn Fn()>>));
+    let weak_content = Weak::from(&*content);
+    let weak_controller = Weak::from(&*controller);
+    let again = render.clone();
+    *render.borrow_mut() = Some(Box::new(move || {
+        let Some(content) = weak_content.load() else {
+            return;
+        };
+        remove_content(&content);
+        if let Some(controller) = weak_controller.load() {
+            controller
+                .navigationItem()
+                .setTitle(Some(&NSString::from_str(&tr("Language"))));
+        }
+        let current = Language::stored();
+        let rows: Vec<Retained<UIView>> = Language::ALL
+            .into_iter()
+            .map(|choice| {
+                // 单选了一种语言时读不到设备语言（读到的是选的那种），这时不写跟到了哪种。
+                let detail = (choice == Language::System && current == Language::System)
+                    .then(Language::current_name);
+                let again = again.clone();
+                let changed = changed.clone();
+                crate::dubbing::choice_row(
+                    &choice.name(),
+                    detail.as_deref(),
+                    choice == current,
+                    mtm,
+                    move || {
+                        if choice == Language::stored() {
+                            return;
+                        }
+                        choice.save();
+                        if let Some(render) = again.borrow().as_ref() {
+                            render();
+                        }
+                        changed();
+                    },
+                )
+            })
+            .collect();
+        let group = section(&tr("App Language"), &rows, mtm);
+        group.addArrangedSubview(&crate::dubbing::note(
+            &tr("Lectio’s own pages switch right away. Photos, the keyboard and other system screens switch the next time you open Lectio."),
+            mtm,
+        ));
+        content.addArrangedSubview(&group);
+    }));
+    if let Some(render) = render.borrow().as_ref() {
+        render();
     }
 }
 

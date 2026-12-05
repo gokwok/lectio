@@ -455,3 +455,5 @@
 "Set Up Dubbing" = "设置配音"; /* lectio-only */
 "Set Up" = "去设置"; /* lectio-only */
 "Add your ElevenLabs API key and choose a voice. You can also find this in Account › Dubbing." = "先添加 ElevenLabs 的 API Key 并选一个音色。也可以在“账户 › 配音”里设置。"; /* lectio-only */
+"App Language" = "界面语言"; /* lectio-only */
+"Lectio’s own pages switch right away. Photos, the keyboard and other system screens switch the next time you open Lectio." = "Lectio 自己的页面马上换。相册、键盘这些系统界面，下次打开 Lectio 时换。"; /* lectio-only */
