@@ -22,6 +22,7 @@ use lectio_core::library::{
     Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
     book_id,
 };
+use lectio_core::selection::Selection;
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
@@ -323,6 +324,8 @@ pub struct Reader {
     mark: Option<(usize, Range<usize>)>,
     /// 配音正在念的那一句：spine 项和章内字符范围。
     following: Option<(usize, Range<usize>)>,
+    /// 这本书配过音的地方，按章、按起点排：页上标出来，点了放。
+    clips: Vec<Selection>,
     /// 接下来可能翻到的几页（`warm_paint`）已经预热完的那一次。
     warmed: Rc<Cell<Option<Warm>>>,
     #[cfg(target_os = "ios")]
@@ -367,6 +370,7 @@ impl Reader {
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
         let bookmarks = library.bookmarks(&book_id)?;
         let highlights = highlights::load_annotations(&library, &book_id, &mut epub, &[])?;
+        let clips = library.clip_selections(&book_id)?;
         let settings = library.book_settings(&book_id, Self::default_settings())?;
         let theme = THEMES
             .iter()
@@ -484,6 +488,7 @@ impl Reader {
             },
             mark: None,
             following: None,
+            clips,
             warmed: Rc::new(Cell::new(None)),
             #[cfg(target_os = "ios")]
             curl: curl::Curl::new(text_system, now),
@@ -1853,7 +1858,7 @@ impl Reader {
             return;
         }
         #[cfg(target_os = "ios")]
-        if self.open_highlight_actions(x, y) {
+        if self.open_highlight_actions(x, y) || self.play_clip_at(x, y, cx) {
             return;
         }
         // 书内链接（目录页的章名、注释号）点了就跳过去，各种翻页方式都一样（Apple 图书也是）。
@@ -2066,6 +2071,7 @@ impl Reader {
             });
         }
         self.paint_highlights(at.spine, page, &text, &mut paint);
+        self.paint_clips(at.spine, page, &text, &mut paint);
         self.paint_following(at.spine, page, &text, &mut paint);
         // 搜索命中垫在字底下，像系统的查找高亮。
         if let Some(mark) = mark {

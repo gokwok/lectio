@@ -150,6 +150,83 @@ impl Reader {
         }
     }
 
+    fn page_clips<'a>(
+        &'a self,
+        spine: usize,
+        page: &'a Page,
+    ) -> impl Iterator<Item = Selection> + 'a {
+        self.clips.iter().copied().filter(move |clip| {
+            let range = clip.range();
+            clip.spine_index() == spine && range.start < page.end && range.end > page.start
+        })
+    }
+
+    /// 配过音的文字：平时下面一道淡淡的字色细线，开头那一行的左页边一个小声波，点了就放（quiet.md 的配音也是这样）。
+    /// 正在放的那段整段铺一层更淡的字色，念到的那一句由 `paint_following` 再深一档。
+    pub(super) fn paint_clips(
+        &self,
+        spine: usize,
+        page: &Page,
+        text: &Range<usize>,
+        paint: &mut Vec<Paint>,
+    ) {
+        let theme = self.theme();
+        #[cfg(target_os = "ios")]
+        let playing = self.dubbing.as_ref().map(|dubbing| dubbing.selection);
+        #[cfg(not(target_os = "ios"))]
+        let playing: Option<Selection> = None;
+        let ink = |alpha: f32| Rgba {
+            a: alpha,
+            ..theme.text()
+        };
+        for clip in self.page_clips(spine, page) {
+            let range = clip.range();
+            let visible = range.start.max(text.start)..range.end.min(text.end);
+            if visible.is_empty() {
+                continue;
+            }
+            let wash = playing == Some(clip);
+            let mut rects = highlight_rects(page, visible).peekable();
+            let first = rects.peek().copied();
+            for mut rect in rects {
+                if !wash {
+                    rect.y += rect.height - 1.5;
+                    rect.height = 1.0;
+                }
+                paint.push(Paint::Quad {
+                    rect,
+                    radius: if wash { 3.0 } else { 0.5 },
+                    fill: Fill::Solid(ink(match (wash, theme.dark) {
+                        (true, false) => 0.05,
+                        (true, true) => 0.08,
+                        (false, false) => 0.28,
+                        (false, true) => 0.36,
+                    })),
+                    border: None,
+                });
+            }
+            if let Some(first) = first
+                && page.start <= range.start
+                && text.contains(&range.start)
+            {
+                let marker = clip_marker(first);
+                for (offset, height) in [(1.0, 5.0), (5.0, 9.0), (9.0, 5.0)] {
+                    paint.push(Paint::Quad {
+                        rect: Rect {
+                            x: marker.x + offset,
+                            y: marker.y + (marker.height - height) / 2.0,
+                            width: 2.0,
+                            height,
+                        },
+                        radius: 1.0,
+                        fill: Fill::Solid(ink(if theme.dark { 0.6 } else { 0.5 })),
+                        border: None,
+                    });
+                }
+            }
+        }
+    }
+
     /// 配音念到的那一句铺一层淡淡的字色：每个主题里都不抢高亮的颜色。
     pub(super) fn paint_following(
         &self,
@@ -191,6 +268,16 @@ impl Reader {
             width: 12.0,
             height: 11.0,
         }
+    }
+}
+
+/// 左页边上的小声波，和右页边的笔记标记对称。
+fn clip_marker(first: Rect) -> Rect {
+    Rect {
+        x: 3.0,
+        y: first.y + (first.height - 11.0) / 2.0,
+        width: 12.0,
+        height: 11.0,
     }
 }
 
@@ -237,7 +324,10 @@ mod actions {
 
     use crate::native;
 
-    use super::{Highlight, HighlightStyle, Page, Reader, Rect, highlight_rects, load_annotations};
+    use super::{
+        Highlight, HighlightStyle, Page, Reader, Rect, clip_marker, highlight_rects,
+        load_annotations,
+    };
     use crate::reader::{CONTENT_BOTTOM, CONTENT_TOP, Overlay, SCROLL_FADE, extent, unix_now};
 
     #[derive(Clone, Copy, Debug)]
@@ -254,7 +344,7 @@ mod actions {
 
     /// 播放条上的那段配音。换一段、关掉播放条时整个换掉：`task` 跟着丢掉，没做完的生成结果不再用。
     pub struct Dubbing {
-        selection: Selection,
+        pub selection: Selection,
         _task: Task<()>,
     }
 
@@ -295,6 +385,41 @@ mod actions {
                     || rects.any(contains))
                 .then_some(selection)
             })
+        }
+
+        /// 点在配过音的文字或它的小声波上：放这段；正在放的就暂停或接着放。
+        pub fn play_clip_at(&mut self, x: f32, y: f32, cx: &mut Context<Self>) -> bool {
+            let Some((spine, page, dx, dy)) = self.highlight_page_at(x, y) else {
+                return false;
+            };
+            let (x, y) = (x - dx, y - dy);
+            let contains = |rect: Rect| {
+                (rect.x..=rect.x + rect.width).contains(&x)
+                    && (rect.y - 4.0..=rect.y + rect.height + 4.0).contains(&y)
+            };
+            let Some(clip) = self.page_clips(spine, page).find(|clip| {
+                let mut rects = highlight_rects(page, clip.range());
+                let Some(first) = rects.next() else {
+                    return false;
+                };
+                let starts_here = page.start <= clip.range().start;
+                contains(first)
+                    || (starts_here && contains(clip_marker(first)))
+                    || rects.any(contains)
+            }) else {
+                return false;
+            };
+            if self
+                .dubbing
+                .as_ref()
+                .is_some_and(|dubbing| dubbing.selection == clip)
+            {
+                crate::dubbing::toggle_playback();
+            } else if let Err(error) = self.dub(clip, None, cx) {
+                eprintln!("lectio: 配音放不了：{error:#}");
+            }
+            cx.notify();
+            true
         }
 
         pub fn open_highlight_actions(&self, x: f32, y: f32) -> bool {
@@ -429,6 +554,7 @@ mod actions {
                 }
                 // 音频没了（比如被清理掉）：这条记录放不出来，删掉重新生成。
                 self.library.remove_clip(&self.book_id, clip.selection)?;
+                self.reload_clips();
             }
             let settings = self.library.dubbing_settings()?;
             let scene_ready = crate::dubbing::scene_ready(&settings);
@@ -555,6 +681,7 @@ mod actions {
                     if let Err(error) = reader.library.save_clip(&reader.book_id, &clip) {
                         eprintln!("lectio: 保存配音失败：{error:#}");
                     }
+                    reader.reload_clips();
                     reader.play_clip(clip, cx);
                 });
             });
@@ -628,11 +755,20 @@ mod actions {
                 crate::dubbing::Command::Close => Ok(()),
                 crate::dubbing::Command::Regenerate(scene) => self.dub(selection, Some(scene), cx),
                 crate::dubbing::Command::Delete => {
-                    self.library.remove_clip(&self.book_id, selection)
+                    let removed = self.library.remove_clip(&self.book_id, selection);
+                    self.reload_clips();
+                    removed
                 }
             };
             if let Err(error) = result {
                 eprintln!("lectio: 配音操作失败：{error:#}");
+            }
+        }
+
+        fn reload_clips(&mut self) {
+            match self.library.clip_selections(&self.book_id) {
+                Ok(clips) => self.clips = clips,
+                Err(error) => eprintln!("lectio: 读不出配音：{error:#}"),
             }
         }
 

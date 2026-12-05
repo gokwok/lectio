@@ -1466,7 +1466,7 @@ pub(crate) fn play(voice_name: &str, scene: bool, audio: &Path) -> bool {
     true
 }
 
-fn toggle_playback() {
+pub(crate) fn toggle_playback() {
     with_player(|player| {
         let Some(audio) = &player.audio else {
             return;
