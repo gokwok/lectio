@@ -785,8 +785,8 @@ fn library_menu(
             Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
             Retained::into_super(inline_menu("", &views, mtm)),
             Retained::into_super(inline_menu("Sort by…", &sorts, mtm)),
-            Retained::into_super(downloads),
-            Retained::into_super(import),
+            Retained::into_super(inline_menu("", &[Retained::into_super(downloads)], mtm)),
+            Retained::into_super(inline_menu("", &[Retained::into_super(import)], mtm)),
         ],
         mtm,
     )

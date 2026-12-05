@@ -186,7 +186,9 @@ define_class!(
                         CollectionKind::WantToRead => ("arrow.right.circle", UIColor::labelColor()),
                         CollectionKind::Finished => ("checkmark.circle", UIColor::labelColor()),
                         CollectionKind::Books => ("book", UIColor::labelColor()),
-                        CollectionKind::Downloaded => ("arrow.down.circle", UIColor::labelColor()),
+                        CollectionKind::Downloaded => {
+                            ("icloud.and.arrow.down", UIColor::labelColor())
+                        }
                         CollectionKind::User => ("text.alignleft", UIColor::tertiaryLabelColor()),
                     };
                     cell.setShowsReorderControl(collection.kind == CollectionKind::User);
