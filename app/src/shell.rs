@@ -17,6 +17,7 @@ use lectio_core::library::{
     ReadingGoals, ShellState, Sort, Tab,
 };
 
+use crate::localization::tr;
 use crate::reader::{CloseBook, Reader, unix_now};
 
 /// 交给 UIKit 显示的书库快照。每次书库变了整份换掉，UIKit 那边按指针是否相同判断要不要刷新。
@@ -338,8 +339,8 @@ impl Shell {
                 eprintln!("lectio: 打不开 {}：{error:#}", book.title);
                 #[cfg(target_os = "ios")]
                 crate::tabs::alert(
-                    &format!("Can't Open \u{201c}{}\u{201d}", book.title),
-                    &format!("{error:#}"),
+                    &tr("Can't Open “{0}”").replace("{0}", &book.title),
+                    &tr("This book couldn’t be opened."),
                 );
                 return;
             }
@@ -504,7 +505,7 @@ impl Shell {
             Ok(shelf) => self.shelf = Rc::new(shelf),
             Err(error) => {
                 eprintln!("lectio: 读不出书库：{error:#}");
-                self.error = Some(format!("{error:#}").into());
+                self.error = Some(tr("The library couldn’t be loaded.").into());
             }
         }
     }
@@ -542,6 +543,67 @@ impl Shell {
             goals: self.library.reading_goals(now, local_reading_day)?,
         })
     }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn localized_fields(key: &str, fields: &[&str]) -> String {
+    let template = tr(key);
+    let mut parts = template.split('{');
+    let mut text = parts.next().unwrap_or("").to_owned();
+    for part in parts {
+        let field = part.split_once('}').and_then(|(index, rest)| {
+            let index = index.parse::<usize>().ok()?;
+            Some((fields.get(index)?, rest))
+        });
+        if let Some((value, rest)) = field {
+            text.push_str(value);
+            text.push_str(rest);
+        } else {
+            text.push('{');
+            text.push_str(part);
+        }
+    }
+    text
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn localized_decimal(value: f64, min_fraction: usize, max_fraction: usize) -> String {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSNumber, NSString};
+
+    unsafe {
+        let formatter: Retained<AnyObject> = msg_send![class!(NSNumberFormatter), new];
+        let _: () = msg_send![&*formatter, setNumberStyle: 1_usize];
+        let _: () = msg_send![&*formatter, setMinimumFractionDigits: min_fraction];
+        let _: () = msg_send![&*formatter, setMaximumFractionDigits: max_fraction];
+        let number = NSNumber::numberWithDouble(value);
+        let text: Option<Retained<NSString>> = msg_send![&*formatter, stringFromNumber: &*number];
+        text.map_or_else(|| value.to_string(), |text| text.to_string())
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn appearance_color(
+    light: objc2::rc::Retained<objc2_ui_kit::UIColor>,
+    dark: objc2::rc::Retained<objc2_ui_kit::UIColor>,
+) -> objc2::rc::Retained<objc2_ui_kit::UIColor> {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2_ui_kit::{UIColor, UITraitCollection, UIUserInterfaceStyle};
+
+    let resolve = RcBlock::new(move |traits: NonNull<UITraitCollection>| {
+        let color = if unsafe { traits.as_ref().userInterfaceStyle() } == UIUserInterfaceStyle::Dark
+        {
+            &dark
+        } else {
+            &light
+        };
+        NonNull::from(&**color)
+    });
+    unsafe { UIColor::colorWithDynamicProvider(&resolve) }
 }
 
 pub(crate) fn local_calendar(time: i64) -> libc::tm {
@@ -586,7 +648,7 @@ impl Render for Shell {
             if cfg!(target_os = "ios") {
                 SharedString::default()
             } else {
-                "书库里没有书：用 LECTIO_BOOK 指定一本 EPUB".into()
+                tr("The library is empty. Use LECTIO_BOOK to open an EPUB.").into()
             }
         });
         let background = match window.appearance() {

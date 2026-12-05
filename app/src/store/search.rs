@@ -109,8 +109,13 @@ fn search_controller(
             init
         ]
     };
-    let (scroll, content) = page(&controller, "Search", 23.0, insets(24.0, 32.0, 24.0, 32.0));
-    tab_title(&controller, "Search");
+    let (scroll, content) = page(
+        &controller,
+        &tr("Search"),
+        23.0,
+        insets(24.0, 32.0, 24.0, 32.0),
+    );
+    tab_title(&controller, &tr("Search"));
     controller.setDefinesPresentationContext(true);
     let search =
         UISearchController::initWithSearchResultsController(UISearchController::alloc(mtm), None);
@@ -120,7 +125,7 @@ fn search_controller(
     search.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     search
         .searchBar()
-        .setPlaceholder(Some(&NSString::from_str("Search Z-Library")));
+        .setPlaceholder(Some(&NSString::from_str(&tr("Search Z-Library"))));
     let bar = search.searchBar();
     bar.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     let field = bar.searchTextField();
@@ -285,9 +290,9 @@ impl SearchScreen {
                 }
                 match result {
                     Ok(results) if results.books.is_empty() && page == 1 => {
-                        content.addArrangedSubview(&heading("No Results", 25.0, mtm));
+                        content.addArrangedSubview(&heading(&tr("No Results"), 25.0, mtm));
                         content.addArrangedSubview(&secondary(
-                            "Try a different title or author.",
+                            &tr("Try a different title or author."),
                             16.0,
                             mtm,
                         ));
@@ -302,7 +307,7 @@ impl SearchScreen {
                         {
                             let weak = Rc::downgrade(&screen);
                             content.addArrangedSubview(&button(
-                                "Show More",
+                                &tr("Show More"),
                                 false,
                                 move || {
                                     if let Some(screen) = weak.upgrade() {
@@ -316,13 +321,13 @@ impl SearchScreen {
                     Err(_) => {
                         let error = vertical(10.0, mtm);
                         error.addArrangedSubview(&secondary(
-                            "Search couldn’t connect to the Book Store.",
+                            &tr("Search couldn’t connect to the Book Store."),
                             16.0,
                             mtm,
                         ));
                         let weak = Rc::downgrade(&screen);
                         error.addArrangedSubview(&button(
-                            "Try Again",
+                            &tr("Try Again"),
                             false,
                             move || {
                                 if let Some(screen) = weak.upgrade() {
@@ -351,7 +356,7 @@ impl SearchScreen {
         ] {
             let section = vertical(13.0, mtm);
             let header = horizontal(10.0, mtm);
-            header.addArrangedSubview(&heading(title, 24.0, mtm));
+            header.addArrangedSubview(&heading(&tr(title), 24.0, mtm));
             section.addArrangedSubview(&header);
             if empty {
                 let message = if viewed {
@@ -359,11 +364,11 @@ impl SearchScreen {
                 } else {
                     "No searches yet."
                 };
-                section.addArrangedSubview(&secondary(message, 15.0, mtm));
+                section.addArrangedSubview(&secondary(&tr(message), 15.0, mtm));
             } else {
                 let weak = Rc::downgrade(self);
                 let clear = button(
-                    "Clear",
+                    &tr("Clear"),
                     false,
                     move || {
                         let Some(screen) = weak.upgrade() else {
@@ -379,7 +384,11 @@ impl SearchScreen {
                         if result.is_ok() {
                             screen.show_history();
                         } else if let Some(owner) = screen.owner.load() {
-                            alert(&owner, "Couldn’t Clear History", "Please try again.");
+                            alert(
+                                &owner,
+                                &tr("Couldn’t Clear History"),
+                                &tr("Please try again."),
+                            );
                         }
                     },
                     mtm,
@@ -389,7 +398,7 @@ impl SearchScreen {
                     let font =
                         UIFont::systemFontOfSize_weight(15.0, unsafe { UIFontWeightRegular });
                     config.setAttributedTitle(Some(&styled(
-                        "Clear",
+                        &tr("Clear"),
                         &font,
                         &UIColor::labelColor(),
                     )));
@@ -479,13 +488,13 @@ impl SearchScreen {
             }
             Some(Err(_)) => {
                 content.addArrangedSubview(&secondary(
-                    "Discovery couldn’t load. You can still search for a book.",
+                    &tr("Discovery couldn’t load. You can still search for a book."),
                     15.0,
                     mtm,
                 ));
                 let weak = Rc::downgrade(self);
                 content.addArrangedSubview(&button(
-                    "Try Again",
+                    &tr("Try Again"),
                     false,
                     move || {
                         if let Some(screen) = weak.upgrade() {
@@ -497,7 +506,7 @@ impl SearchScreen {
             }
             Some(Ok(books)) => {
                 if books.is_empty() {
-                    content.addArrangedSubview(&secondary("No books available.", 15.0, mtm));
+                    content.addArrangedSubview(&secondary(&tr("No books available."), 15.0, mtm));
                     return;
                 }
                 let featured = vertical(10.0, mtm);
@@ -505,7 +514,7 @@ impl SearchScreen {
                 featured.setLayoutMarginsRelativeArrangement(true);
                 featured.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
                 featured.layer().setCornerRadius(18.0);
-                featured.addArrangedSubview(&heading("Most Popular", 23.0, mtm));
+                featured.addArrangedSubview(&heading(&tr("Most Popular"), 23.0, mtm));
                 let covers = horizontal(10.0, mtm);
                 covers.setDistribution(objc2_ui_kit::UIStackViewDistribution::FillEqually);
                 for book in books.iter().take(3) {
@@ -520,14 +529,14 @@ impl SearchScreen {
                 content.addArrangedSubview(&featured);
                 if books.len() > 3 {
                     let discovery = vertical(13.0, mtm);
-                    discovery.addArrangedSubview(&heading("Discover", 26.0, mtm));
+                    discovery.addArrangedSubview(&heading(&tr("Discover"), 26.0, mtm));
                     for book in books.iter().skip(3).take(3) {
                         discovery.addArrangedSubview(&book_row(&self.store, &owner, book));
                     }
                     content.addArrangedSubview(&discovery);
                 }
                 let authors = vertical(7.0, mtm);
-                authors.addArrangedSubview(&heading("Authors in Most Popular", 24.0, mtm));
+                authors.addArrangedSubview(&heading(&tr("Authors in Most Popular"), 24.0, mtm));
                 let mut seen = HashSet::new();
                 for author in books
                     .iter()

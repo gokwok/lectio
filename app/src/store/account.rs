@@ -78,7 +78,12 @@ impl Store {
     pub(crate) fn present_account(self: &Rc<Self>, presenter: &UIViewController) {
         let mtm = presenter.mtm();
         let account = UIViewController::new(mtm);
-        let (_, content) = page(&account, "Account", 23.0, insets(12.0, 17.0, 24.0, 17.0));
+        let (_, content) = page(
+            &account,
+            &tr("Account"),
+            23.0,
+            insets(12.0, 17.0, 24.0, 17.0),
+        );
         account
             .view()
             .expect("Account view")
@@ -112,23 +117,28 @@ impl Store {
     ) {
         let mtm = presenter.mtm();
         let controller = UIViewController::new(mtm);
-        let (_, stack) = page(&controller, "Sign In", 15.0, insets(20.0, 32.0, 22.0, 32.0));
+        let (_, stack) = page(
+            &controller,
+            &tr("Sign In"),
+            15.0,
+            insets(20.0, 32.0, 22.0, 32.0),
+        );
         controller
             .navigationItem()
             .setRightBarButtonItem(Some(&close_item(&controller)));
         let nav = navigation(&controller, false);
         nav.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
-        stack.addArrangedSubview(&heading("Sign in to Z-Library", 27.0, mtm));
+        stack.addArrangedSubview(&heading(&tr("Sign in to Z-Library"), 27.0, mtm));
         stack.addArrangedSubview(&secondary(
-            "Use your Z-Library account to get books and see your daily download quota.",
+            &tr("Use your Z-Library account to get books and see your daily download quota."),
             16.0,
             mtm,
         ));
 
         let email = UITextField::new(mtm);
         email.setBorderStyle(UITextBorderStyle::RoundedRect);
-        email.setPlaceholder(Some(&NSString::from_str("Email")));
-        email.setAccessibilityLabel(Some(&NSString::from_str("Email")), mtm);
+        email.setPlaceholder(Some(&NSString::from_str(&tr("Email"))));
+        email.setAccessibilityLabel(Some(&NSString::from_str(&tr("Email"))), mtm);
         unsafe {
             set_text_input_trait(
                 &email,
@@ -149,8 +159,8 @@ impl Store {
         }
         let password = UITextField::new(mtm);
         password.setBorderStyle(UITextBorderStyle::RoundedRect);
-        password.setPlaceholder(Some(&NSString::from_str("Password")));
-        password.setAccessibilityLabel(Some(&NSString::from_str("Password")), mtm);
+        password.setPlaceholder(Some(&NSString::from_str(&tr("Password"))));
+        password.setAccessibilityLabel(Some(&NSString::from_str(&tr("Password"))), mtm);
         unsafe {
             set_text_input_trait(
                 &password,
@@ -192,7 +202,9 @@ impl Store {
                 let entered_password = field_text(&password);
                 status.setHidden(false);
                 if entered_email.is_empty() || entered_password.is_empty() {
-                    status.setText(Some(&NSString::from_str("Enter your email and password.")));
+                    status.setText(Some(&NSString::from_str(&tr(
+                        "Enter your email and password.",
+                    ))));
                     return;
                 }
                 if store.signing_in.replace(true) {
@@ -201,7 +213,7 @@ impl Store {
                 email.resignFirstResponder();
                 password.resignFirstResponder();
                 password.setText(None);
-                status.setText(Some(&NSString::from_str("Signing in…")));
+                status.setText(Some(&NSString::from_str(&tr("Signing in…"))));
                 if let Some(nav) = owner.navigationController() {
                     nav.setModalInPresentation(true);
                 }
@@ -241,7 +253,7 @@ impl Store {
                         }
                     }
                     if let Some(status) = status.load() {
-                        status.setText(Some(&NSString::from_str(error)));
+                        status.setText(Some(&NSString::from_str(&tr(error))));
                     }
                 });
             })
@@ -263,7 +275,7 @@ impl Store {
             &action(move || submit_on_keyboard(), mtm),
             UIControlEvents::EditingDidEndOnExit,
         );
-        stack.addArrangedSubview(&button("Sign In", true, move || submit(), mtm));
+        stack.addArrangedSubview(&button(&tr("Sign In"), true, move || submit(), mtm));
         stack.addArrangedSubview(&status);
         modal(presenter, &nav, None);
     }
@@ -297,13 +309,13 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
     let session = store.session();
     let keychain_error = store.session.borrow().is_err();
     labels.addArrangedSubview(&secondary(
-        if keychain_error {
+        &tr(if keychain_error {
             "Account unavailable"
         } else if session.is_some() {
             "Signed in"
         } else {
             "Signed out"
-        },
+        }),
         15.0,
         mtm,
     ));
@@ -316,7 +328,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
     account_actions.setBackgroundColor(Some(&UIColor::secondarySystemGroupedBackgroundColor()));
     account_actions.layer().setCornerRadius(24.0);
     if let Some(session) = session {
-        let quota = secondary("Checking download quota…", 15.0, mtm);
+        let quota = secondary(&tr("Checking download quota…"), 15.0, mtm);
         identity.addArrangedSubview(&quota);
         let target = Weak::from(&*quota);
         let domain = store.domain.clone();
@@ -326,19 +338,24 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
                 if let Some(label) = target.load() {
                     let text = match result {
                         Ok(quota) => match (quota.daily_remaining(), quota.daily_limit) {
-                            (Some(remaining), Some(limit)) => {
-                                format!("{remaining} of {limit} downloads left today")
-                            }
-                            _ => "Daily download quota unavailable.".to_owned(),
+                            (Some(remaining), Some(limit)) => tr_numbers(
+                                if limit == 1 {
+                                    "{0} of {1} download left today"
+                                } else {
+                                    "{0} of {1} downloads left today"
+                                },
+                                &[remaining as usize, limit as usize],
+                            ),
+                            _ => tr("Daily download quota unavailable."),
                         },
-                        Err(_) => "Couldn’t check the download quota.".to_owned(),
+                        Err(_) => tr("Couldn’t check the download quota."),
                     };
                     label.setText(Some(&NSString::from_str(&text)));
                 }
             },
         );
         account_actions.addArrangedSubview(&button(
-            "Sign Out",
+            &tr("Sign Out"),
             false,
             move || {
                 let query = item_query(&account_store.domain);
@@ -348,8 +365,8 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
                 } else if let Some(owner) = owner.load() {
                     alert(
                         &owner,
-                        "Couldn’t Sign Out",
-                        "The session couldn’t be removed from Keychain.",
+                        &tr("Couldn’t Sign Out"),
+                        &tr("The session couldn’t be removed from Keychain."),
                     );
                 }
             },
@@ -357,7 +374,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
         ));
     } else if keychain_error {
         account_actions.addArrangedSubview(&button(
-            "Try Again",
+            &tr("Try Again"),
             false,
             move || {
                 account_store.update_session(read_session(&account_store.domain));
@@ -366,7 +383,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
         ));
     } else {
         account_actions.addArrangedSubview(&button(
-            "Sign In",
+            &tr("Sign In"),
             false,
             move || {
                 if let Some(owner) = owner.load() {
@@ -378,7 +395,7 @@ fn account_content(store: &Rc<Store>, controller: &UIViewController, content: &U
     }
     let preferences = vertical(7.0, mtm);
     preferences.addArrangedSubview(&padded(
-        &secondary("READING PREFERENCES", 13.0, mtm),
+        &secondary(&tr("READING PREFERENCES"), 13.0, mtm),
         insets(0.0, 12.0, 0.0, 12.0),
     ));
     let rows = vertical(0.0, mtm);
@@ -405,7 +422,7 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
         .and_then(|library| library.reader_settings(Reader::default_settings()))
     else {
         content.addArrangedSubview(&secondary(
-            "Couldn’t read the local preferences.",
+            &tr("Couldn’t read the local preferences."),
             15.0,
             mtm,
         ));
@@ -433,34 +450,31 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
         PageTurn::FastFade,
         PageTurn::Scroll,
     ];
+    let size_label =
+        |size: f32| localized_fields("{0} pt", &[&localized_decimal(size.into(), 0, 3)]);
     let groups = [
         (
             "Theme",
-            settings.theme.clone(),
+            tr(&settings.theme),
             THEMES
                 .iter()
-                .map(|theme| {
-                    (
-                        theme.name.to_owned(),
-                        Preference::Theme(theme.name.to_owned()),
-                    )
-                })
+                .map(|theme| (tr(theme.name), Preference::Theme(theme.name.to_owned())))
                 .collect::<Vec<_>>(),
         ),
         (
             "Text Size",
-            format!("{} pt", settings.font_size),
+            size_label(settings.font_size),
             FONT_SIZES
                 .iter()
-                .map(|&size| (format!("{size} pt"), Preference::FontSize(size)))
+                .map(|&size| (size_label(size), Preference::FontSize(size)))
                 .collect(),
         ),
         (
             "Page Turn",
-            page_turn_name(settings.page_turn).to_owned(),
+            tr(page_turn_name(settings.page_turn)),
             turns
                 .into_iter()
-                .map(|turn| (page_turn_name(turn).to_owned(), Preference::PageTurn(turn)))
+                .map(|turn| (tr(page_turn_name(turn)), Preference::PageTurn(turn)))
                 .collect(),
         ),
     ];
@@ -477,7 +491,10 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
         let row = horizontal(10.0, mtm);
         row.setDirectionalLayoutMargins(insets(5.0, 16.0, 5.0, 12.0));
         row.setLayoutMarginsRelativeArrangement(true);
-        row.addArrangedSubview(&text(title, 17.0, mtm));
+        let title = tr(title);
+        let name = text(&title, 17.0, mtm);
+        name.setIsAccessibilityElement(false, mtm);
+        row.addArrangedSubview(&name);
         let select = UIButton::new(mtm);
         let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
         config.setTitle(Some(&NSString::from_str(&current)));
@@ -492,13 +509,11 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
             .constraintEqualToConstant(42.0)
             .setActive(true);
         select.setConfiguration(Some(&config));
-        select.setAccessibilityLabel(
-            Some(&NSString::from_str(&format!("{title}, {current}"))),
-            mtm,
-        );
+        select.setAccessibilityLabel(Some(&NSString::from_str(&title)), mtm);
+        select.setAccessibilityValue(Some(&NSString::from_str(&current)), mtm);
         select
             .widthAnchor()
-            .constraintEqualToConstant(115.0)
+            .constraintGreaterThanOrEqualToConstant(115.0)
             .setActive(true);
         let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
         for (name, preference) in choices {
@@ -515,8 +530,8 @@ fn reading_preferences(store: &Rc<Store>, controller: &UIViewController, content
                 } else if let Some(owner) = owner.load() {
                     alert(
                         &owner,
-                        "Couldn’t Save",
-                        "Your reading preferences couldn’t be saved.",
+                        &tr("Couldn’t Save"),
+                        &tr("Your reading preferences couldn’t be saved."),
                     );
                 }
             });

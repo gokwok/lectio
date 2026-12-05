@@ -92,7 +92,7 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
                         Err(_) => RecentBook {
                             id,
                             hash,
-                            title: "Book Details".to_owned(),
+                            title: tr("Book Details"),
                             author: None,
                             cover_url: None,
                         }
