@@ -655,6 +655,11 @@ impl Render for Shell {
                 .open_book
                 .as_deref()
                 .filter(|_| self.reader.is_some()),
+            self.reader
+                .as_ref()
+                .map_or(crate::tabs::CoverLanding::Elsewhere, |(reader, _)| {
+                    reader.read(_cx).cover_landing()
+                }),
             &self.shelf,
         );
         #[cfg(target_os = "ios")]

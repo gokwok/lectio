@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 
@@ -80,13 +81,27 @@ struct Views {
     presented: bool,
     shelf: Rc<Shelf>,
     cover: Option<CoverOrigin>,
+    /// 读书时阅读页上封面图的位置：关书时封面从这里缩回书架。
+    reading_cover: Option<CGRect>,
 }
 
 struct CoverOrigin {
     book: String,
     frame: CGRect,
     snapshot: Option<Retained<UIView>>,
+    tapped: Instant,
 }
+
+/// 开书的封面过渡落在哪里。阅读器排好第一页之前是 `Pending`；停在封面页（只有一张图）时是那张图在窗口里的位置，
+/// 停在别处是 `Elsewhere`，这时封面照旧放大到屏幕中间再淡出。
+pub enum CoverLanding {
+    Pending,
+    Page(CGRect),
+    Elsewhere,
+}
+
+/// 点开封面后最多等阅读器这么久排好第一页，再晚就不等了，照旧放大到屏幕中间。
+const LANDING_WAIT: Duration = Duration::from_millis(150);
 
 thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
@@ -184,6 +199,7 @@ pub(crate) fn open_book_from_cover(book: &str, cover: &UIView) {
                 book: book.to_owned(),
                 frame,
                 snapshot: Some(snapshot),
+                tapped: Instant::now(),
             })
         })
     };
@@ -204,7 +220,7 @@ pub(crate) fn cancel_cover_open() {
 }
 
 /// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
-pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
+pub fn sync(window: &mut Window, reading: Option<&str>, landing: CoverLanding, shelf: &Rc<Shelf>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -223,17 +239,40 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
     }
     // 只短暂借用 VIEWS：下面调 UIKit 时它可能回调进来。
-    let Some((root, tabs, presented, changed)) = VIEWS.with(|views| {
+    let Some((root, tabs, presented, changed, waiting)) = VIEWS.with(|views| {
         let mut views = views.borrow_mut();
         let views = views.as_mut()?;
         let changed = !Rc::ptr_eq(&views.shelf, shelf);
         views.shelf = shelf.clone();
         let presented = views.presented;
-        views.presented = reading.is_none();
-        Some((views.root.clone(), views.tabs.clone(), presented, changed))
+        // 从书架点开一本书：书架先留着，等阅读器排好第一页，封面才知道落在哪里。
+        let waiting = presented
+            && matches!(landing, CoverLanding::Pending)
+            && views.cover.as_ref().is_some_and(|origin| {
+                Some(origin.book.as_str()) == reading
+                    && origin.snapshot.is_some()
+                    && origin.tapped.elapsed() < LANDING_WAIT
+            });
+        views.presented = reading.is_none() || waiting;
+        if reading.is_some() {
+            views.reading_cover = match landing {
+                CoverLanding::Page(rect) => Some(rect),
+                _ => None,
+            };
+        }
+        Some((
+            views.root.clone(),
+            views.tabs.clone(),
+            presented && !waiting,
+            changed,
+            waiting,
+        ))
     }) else {
         return;
     };
+    if waiting {
+        window.request_animation_frame();
+    }
     if changed {
         if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
             store.update_library(&shelf.books);
@@ -277,15 +316,23 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
                 return;
             };
             let zoom = cover.map(|cover| {
-                let destination = screen_cover_rect(&window, cover.bounds().size);
+                let destination = match landing {
+                    CoverLanding::Page(rect) => rect,
+                    _ => screen_cover_rect(&window, cover.bounds().size),
+                };
                 (cover, destination)
             });
             animate_cover(&window, snapshot, zoom, None);
         }
         (None, false) => {
-            let origin = VIEWS
-                .with(|views| views.borrow_mut().as_mut()?.cover.take())
-                .filter(|_| !UIAccessibilityIsReduceMotionEnabled());
+            let (origin, reading_cover) = VIEWS
+                .with(|views| {
+                    let mut views = views.borrow_mut();
+                    let views = views.as_mut()?;
+                    Some((views.cover.take(), views.reading_cover.take()))
+                })
+                .unwrap_or((None, None));
+            let origin = origin.filter(|_| !UIAccessibilityIsReduceMotionEnabled());
             let window = root.view().and_then(|view| view.window());
             let Some((origin, window)) = origin.zip(window) else {
                 root.presentViewController_animated_completion(&tabs, built, None);
@@ -345,7 +392,10 @@ pub fn sync(window: &mut Window, reading: Option<&str>, shelf: &Rc<Shelf>) {
                 // 压扁整页快照塞进封面框会变形，所以缩回去的是封面自己的快照。
                 let moving = destination.and_then(|(cover, frame)| {
                     let moving = cover.snapshotViewAfterScreenUpdates(true)?;
-                    moving.setFrame(screen_cover_rect(&window, frame.size));
+                    // 停在封面页上关书：从阅读页上那张封面的位置缩回去。
+                    moving.setFrame(
+                        reading_cover.unwrap_or_else(|| screen_cover_rect(&window, frame.size)),
+                    );
                     Some((moving, frame, cover))
                 });
                 let backdrop = Retained::into_super(snapshot.clone());
@@ -572,6 +622,7 @@ fn build(
         presented: false,
         shelf: shelf.clone(),
         cover: None,
+        reading_cover: None,
     }
 }
 
