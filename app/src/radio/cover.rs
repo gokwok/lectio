@@ -63,6 +63,22 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
     });
     if first {
         std::thread::spawn(move || {
+            if station.cover.art == CoverArt::Painted {
+                let painted = std::env::current_exe().ok().and_then(|exe| {
+                    std::fs::read(exe.with_file_name(format!("RadioCovers/{}.jpg", station.id)))
+                        .ok()
+                });
+                DispatchQueue::main().exec_async(move || {
+                    let views = WAITING.with(|waiting| waiting.borrow_mut().remove(station.id));
+                    let Some(image) = painted.and_then(|painted| typeset(station, &painted)) else {
+                        return;
+                    };
+                    for view in views.into_iter().flatten().filter_map(|view| view.load()) {
+                        view.setImage(Some(&image));
+                    }
+                });
+                return;
+            }
             let art = radio::fetch_art(&station.cover);
             let backdrop =
                 radio::cover_backdrop(art.as_deref(), &station.cover, station.id, PIXELS);
@@ -111,7 +127,7 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
 }
 
 /// 封面不带字的底图：CD 机的书脊只露出封面中间一条，排好的小字会被切成半截。
-/// 自带插图的台字是印在图上的，只能给整张。没画过时先铺墨色，等 `cover_image` 触发的后台绘制画好再换上。
+/// `Bundled` 的插图字是印在图上的，只能给整张；`Painted` 的插图本来就不带字。没画过时先铺墨色，等 `cover_image` 触发的后台绘制画好再换上。
 pub(super) fn cover_art(
     station: &'static Station,
     mtm: MainThreadMarker,
@@ -123,6 +139,16 @@ pub(super) fn cover_art(
     view.setContentMode(UIViewContentMode::ScaleAspectFill);
     view.setClipsToBounds(true);
     view.setBackgroundColor(Some(&color(station.cover.ink)));
+    if station.cover.art == CoverArt::Painted {
+        view.setImage(
+            UIImage::imageNamed(&NSString::from_str(&format!(
+                "RadioCovers/{}.jpg",
+                station.id
+            )))
+            .as_deref(),
+        );
+        return Some(view);
+    }
     if let Some(image) =
         UIImage::imageWithContentsOfFile(&NSString::from_str(&art_path(station).to_string_lossy()))
     {

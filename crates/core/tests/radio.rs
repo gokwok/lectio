@@ -97,7 +97,7 @@ fn bundled_station_sleeves_open_from_the_catalog() {
             "Duplicate sleeve number for {}",
             station.id
         );
-        if station.cover.art == CoverArt::Bundled {
+        if matches!(station.cover.art, CoverArt::Bundled | CoverArt::Painted) {
             let path = folder.join(format!("{}.jpg", station.id));
             let cover =
                 image::open(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

@@ -47,6 +47,8 @@ pub(super) fn group_name(group: Group) -> &'static str {
         Group::Beats => "Electronic",
         Group::Roots => "Roots",
         Group::Scores => "Soundtracks",
+        Group::Vintage => "Vintage",
+        Group::Independent => "Independent",
     }
 }
 
