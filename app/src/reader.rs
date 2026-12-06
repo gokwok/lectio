@@ -26,6 +26,7 @@ use lectio_core::selection::Selection;
 use lectio_core::typeset::{
     Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::localization::{tr, tr_numbers};
 use crate::theme::{DARK_THEMES, THEMES, Theme};
@@ -2186,6 +2187,7 @@ impl Reader {
                 title,
                 HEADER_Y,
                 width,
+                chrome::HEADER_INSET,
                 Rgba { a: alpha, ..muted },
                 window,
             ));
@@ -2205,6 +2207,7 @@ impl Reader {
                 &status,
                 HEADER_Y,
                 width,
+                chrome::HEADER_INSET,
                 Rgba { a: chrome, ..muted },
                 window,
             ));
@@ -2215,6 +2218,7 @@ impl Reader {
                     &number.to_string(),
                     bottom,
                     width,
+                    MARGIN_X,
                     Rgba {
                         a: 1.0 - chrome,
                         ..muted
@@ -2230,6 +2234,7 @@ impl Reader {
                     &position,
                     bottom,
                     width,
+                    MARGIN_X,
                     Rgba { a: chrome, ..muted },
                     window,
                 ));
@@ -2247,12 +2252,13 @@ impl Reader {
             .notice
             .as_ref()
             .map_or(&self.title, |(notice, _)| notice);
-        let mut paint = centered_glyphs(header, HEADER_Y, self.page_width, muted, window);
+        let mut paint = centered_glyphs(header, HEADER_Y, self.page_width, MARGIN_X, muted, window);
         if let Some(number) = number {
             paint.extend(centered_glyphs(
                 &number.to_string(),
                 FOLIO_Y.max(self.page_height - 50.0),
                 self.page_width,
+                MARGIN_X,
                 muted,
                 window,
             ));
@@ -3075,21 +3081,56 @@ fn centered_glyphs(
     text: &str,
     center_y: f32,
     page_width: f32,
+    inset: f32,
     color: Rgba,
     window: &Window,
 ) -> Vec<Paint> {
     let size = 14.0;
+    let text_system = window.text_system();
     let run = TextRun {
-        len: text.len(),
+        len: 0,
         font: window.text_style().font(),
         color: gpui::black(),
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let line = window
-        .text_system()
-        .layout_line(text, px(size), &[run], None);
+    let layout = |text: &str| {
+        text_system.layout_line(
+            text,
+            px(size),
+            &[TextRun {
+                len: text.len(),
+                ..run.clone()
+            }],
+            None,
+        )
+    };
+    let available = px((page_width - 2.0 * inset).floor());
+    let mut line = layout(text);
+    if line.width > available {
+        line = layout("…");
+        if line.width > available {
+            return Vec::new();
+        }
+        let boundaries: Vec<_> = text.grapheme_indices(true).map(|(byte, _)| byte).collect();
+        let mut first = 1;
+        let mut end = boundaries.len();
+        let mut prefix = String::new();
+        while first < end {
+            let middle = first.midpoint(end);
+            prefix.clear();
+            prefix.push_str(&text[..boundaries[middle]]);
+            prefix.push('…');
+            let candidate = layout(&prefix);
+            if candidate.width <= available {
+                line = candidate;
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+    }
     // GPUI 的文字元素把宽度向上取整到整点，居中后左边对齐到设备像素。
     let scale = window.scale_factor();
     let left =

@@ -16,10 +16,9 @@ use super::{FONT_SIZES, Guide, Overlay};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
-#[cfg(target_os = "ios")]
 const BUTTON: f32 = 44.0;
-#[cfg(target_os = "ios")]
 const BUTTON_CENTER_X: f32 = 42.0;
+pub(super) const HEADER_INSET: f32 = BUTTON_CENTER_X + BUTTON / 2.0 + 16.0;
 #[cfg(target_os = "ios")]
 const MORE_BUTTON: f32 = 48.0;
 #[cfg(target_os = "ios")]
@@ -155,17 +154,19 @@ impl Reader {
                 chrome
                     .child(
                         centered_line(HEADER_Y, 15.0)
+                            .px(px(HEADER_INSET))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted())
                             .opacity(1.0 - notice_opacity)
-                            .child(status),
+                            .child(div().min_w_0().truncate().child(status)),
                     )
                     .child(
                         centered_line(HEADER_Y, 15.0)
+                            .px(px(HEADER_INSET))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted())
                             .opacity(notice_opacity)
-                            .child(notice),
+                            .child(div().min_w_0().truncate().child(notice)),
                     )
             })
             .child(

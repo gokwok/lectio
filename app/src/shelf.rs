@@ -27,11 +27,11 @@ use objc2_ui_kit::{
     UIContentUnavailableView, UIContextMenuConfiguration, UIControl, UIControlEvents, UIEdgeInsets,
     UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
-    UIGraphicsImageRendererFormat, UIImage, UIImageView, UILabel, UILongPressGestureRecognizer,
-    UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState,
-    UIMenuOptions, UIPreviewParameters, UIPreviewTarget, UIScrollView, UIScrollViewDelegate,
-    UITargetedPreview, UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode,
-    UIViewController,
+    UIGraphicsImageRendererFormat, UIImage, UIImageOrientation, UIImageView, UILabel,
+    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementAttributes,
+    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIPreviewTarget,
+    UIScrollView, UIScrollViewDelegate, UITargetedPreview, UIView, UIViewAnimationOptions,
+    UIViewAutoresizing, UIViewContentMode, UIViewController,
 };
 
 use crate::collections::collection_title;
@@ -1307,6 +1307,23 @@ pub(crate) fn cover_image(path: &PathBuf) -> Option<Retained<UIImage>> {
             return Some(image.clone());
         }
         let image = UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))?;
+        // SAFETY: 新读出的 UIImage 只在这里访问。
+        let (orientation, scale, cg) =
+            unsafe { (image.imageOrientation(), image.scale(), image.CGImage()) };
+        let image = if matches!(
+            orientation,
+            UIImageOrientation::Up
+                | UIImageOrientation::UpMirrored
+                | UIImageOrientation::Down
+                | UIImageOrientation::DownMirrored
+        ) && let Some(trimmed) = cg
+            .as_deref()
+            .and_then(crate::cover::trim_white_side_padding)
+        {
+            UIImage::imageWithCGImage_scale_orientation(&trimmed, scale, orientation)
+        } else {
+            image
+        };
         covers.borrow_mut().insert(path.clone(), image.clone());
         Some(image)
     })

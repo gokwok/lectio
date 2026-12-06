@@ -2643,6 +2643,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-ios",
  "gpui-pre-platform",
+ "image",
  "lectio_core",
  "libc",
  "objc2 0.6.5",
@@ -2661,6 +2662,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-segmentation",
  "ureq",
  "url",
 ]
