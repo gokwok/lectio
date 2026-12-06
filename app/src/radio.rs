@@ -12,7 +12,7 @@ use dispatch2::DispatchQueue;
 use gpui::{Context, Task};
 use lectio_core::radio::{self, Broadcast, Source, Station};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_av_foundation::{
     AVMetadataIdentifierIcyMetadataStreamTitle, AVPlayer, AVPlayerItem,
@@ -22,15 +22,18 @@ use objc2_av_foundation::{
     AVPlayerTimeControlStatus, AVTimedMetadataGroup,
 };
 use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
+use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue,
     NSString, NSURL,
 };
 use objc2_media_player::{
-    MPMediaItemPropertyTitle, MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyIsLiveStream,
+    MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork, MPMediaItemPropertyTitle,
+    MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyIsLiveStream,
     MPNowPlayingInfoPropertyPlaybackRate, MPRemoteCommand, MPRemoteCommandCenter,
     MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
 };
+use objc2_ui_kit::UIImage;
 use rand::seq::SliceRandom;
 use url::Url;
 
@@ -571,15 +574,38 @@ impl Radio {
                 0.0
             });
             let live = NSNumber::new_bool(!self.is_archive());
-            let values: [&AnyObject; 3] = [&title, &rate, &live];
-            center.setNowPlayingInfo(Some(&NSDictionary::from_slices(
-                &[
-                    MPMediaItemPropertyTitle,
-                    MPNowPlayingInfoPropertyPlaybackRate,
-                    MPNowPlayingInfoPropertyIsLiveStream,
-                ],
-                &values,
-            )));
+            let mut keys = vec![
+                MPMediaItemPropertyTitle,
+                MPNowPlayingInfoPropertyPlaybackRate,
+                MPNowPlayingInfoPropertyIsLiveStream,
+            ];
+            let mut values: Vec<Retained<AnyObject>> = vec![title.into(), rate.into(), live.into()];
+            if let Some(song) = &snapshot.title {
+                keys.push(MPMediaItemPropertyArtist);
+                values.push(NSString::from_str(song).into());
+            }
+            // MPMediaItemArtwork 的 iOS 构造在 objc2 里只给了 macOS，按类名发消息。
+            // 系统可能在别的线程按尺寸要图，块里一直持有这张图，返回的指针就一直有效。
+            if let Some(image) = cover::cover_still(snapshot.station)
+                && let Some(class) = AnyClass::get(c"MPMediaItemArtwork")
+            {
+                let size = image.size();
+                let hand = image.clone();
+                let request = RcBlock::new(move |_: CGSize| -> *mut UIImage {
+                    Retained::as_ptr(&hand).cast_mut()
+                });
+                let artwork: Option<Retained<AnyObject>> = msg_send![
+                    msg_send![class, alloc],
+                    initWithBoundsSize: size,
+                    requestHandler: &*request
+                ];
+                if let Some(artwork) = artwork {
+                    keys.push(MPMediaItemPropertyArtwork);
+                    values.push(artwork);
+                }
+            }
+            let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
+            center.setNowPlayingInfo(Some(&NSDictionary::from_slices(&keys, &values)));
         }
     }
 }

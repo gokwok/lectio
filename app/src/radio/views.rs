@@ -456,6 +456,7 @@ struct NowPlaying {
     output: Retained<UILabel>,
     volume_view: Retained<UIView>,
     volume_height: Retained<NSLayoutConstraint>,
+    speakers: [Retained<UIImageView>; 2],
     route_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     station: Cell<&'static Station>,
     presented: Cell<bool>,
@@ -580,9 +581,10 @@ impl NowPlaying {
         volume_view.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
         let volume_height = volume_view.heightAnchor().constraintEqualToConstant(34.0);
         let volume = horizontal(10.0, mtm);
-        volume.addArrangedSubview(&speaker("speaker.fill"));
+        let speakers = [speaker("speaker.fill"), speaker("speaker.wave.3.fill")];
+        volume.addArrangedSubview(&speakers[0]);
         volume.addArrangedSubview(&volume_view);
-        volume.addArrangedSubview(&speaker("speaker.wave.3.fill"));
+        volume.addArrangedSubview(&speakers[1]);
 
         let picker = system_view(c"AVRoutePickerView");
         unsafe {
@@ -712,6 +714,7 @@ impl NowPlaying {
             output,
             volume_view,
             volume_height,
+            speakers,
             route_observer,
             station: Cell::new(station),
             presented: Cell::new(false),
@@ -747,6 +750,26 @@ impl NowPlaying {
             let height = slider.frame().size.height;
             if height > 0.0 && self.volume_height.constant() != height {
                 self.volume_height.setConstant(height);
+                self.volume_view.layoutIfNeeded();
+            }
+            // 真机上 iOS 27 的音量条不在滑块中线上，喇叭对着轨道的中线摆，不对着整块。
+            if let Some(slider) = slider.downcast_ref::<UISlider>() {
+                let track = slider.trackRectForBounds(slider.bounds());
+                let middle = slider.convertPoint_toView(
+                    CGPoint::new(0.0, track.origin.y + track.size.height / 2.0),
+                    Some(&self.volume_view),
+                );
+                let offset = middle.y - self.volume_view.bounds().size.height / 2.0;
+                for speaker in &self.speakers {
+                    speaker.setTransform(CGAffineTransform {
+                        a: 1.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 1.0,
+                        tx: 0.0,
+                        ty: offset,
+                    });
+                }
             }
         }
 

@@ -126,6 +126,17 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
     view
 }
 
+/// 已经排好字的整张封面，给锁屏和灵动岛用。还没画好时返回 `None`，下一次更新播放信息时再给。
+pub(super) fn cover_still(station: &Station) -> Option<Retained<UIImage>> {
+    if station.cover.art == CoverArt::Bundled {
+        return UIImage::imageNamed(&NSString::from_str(&format!(
+            "RadioCovers/{}.jpg",
+            station.id
+        )));
+    }
+    UIImage::imageWithContentsOfFile(&NSString::from_str(&cache_path(station).to_string_lossy()))
+}
+
 /// 封面不带字的底图：CD 机的书脊只露出封面中间一条，排好的小字会被切成半截。
 /// `Bundled` 的插图字是印在图上的，只能给整张；`Painted` 的插图本来就不带字。没画过时先铺墨色，等 `cover_image` 触发的后台绘制画好再换上。
 pub(super) fn cover_art(
