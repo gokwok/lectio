@@ -36,12 +36,10 @@ use crate::localization::tr;
 use crate::native::action;
 
 use super::cover::{attributed, color, cover_image};
-use super::views::{group_name, spring, status_message};
+use super::views::{spring, status_message};
 use super::{Event, Snapshot, Status, emit};
 
 const GAP: f64 = 6.0;
-/// 三组之间的间距，代替组标题。
-const GROUP_GAP: f64 = 14.0;
 const LAST_STATION: &str = "LectioRadioLastStation";
 
 /// 焦点弹簧：(刚度, 阻尼)，质量 1。response 0.38、ζ 0.82 和 response 0.42、ζ 0.80 换算来的。
@@ -57,7 +55,6 @@ const OPENING: (f64, f64) = (157.9, 19.6);
 
 /// 版面：按窗口算，不按机型。`vertical` 时横条从上往下排，主轴是 y。
 /// 放得下时缩条厚、再缩方盘，一屏排完；放不下（`scrolls`）就用最薄的书脊和最大的方盘排成长条，镜头跟着焦点走。
-/// 超过 20 个台的长条（`indexed`）松手按速度甩出去，旁边有分组索引。
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
     vertical: bool,
@@ -66,10 +63,7 @@ struct Geometry {
     start: f64,
     length: f64,
     middle: f64,
-    /// 副轴可用范围的尾端：竖排是右边缘，横排是下边缘。索引贴着它放。
-    trailing: f64,
     scrolls: bool,
-    indexed: bool,
 }
 
 fn geometry(
@@ -89,9 +83,7 @@ fn geometry(
         (width, height, left, top + height / 2.0)
     };
     let spines = (stations.len() - 1) as f64;
-    let gaps: f64 = (0..stations.len() - 1)
-        .map(|index| gap_after(stations, index))
-        .sum();
+    let gaps = spines * GAP;
     let largest = (cross - 88.0).min(480.0);
     let fitted = largest.min(length - spines * 30.0 - gaps);
     let scrolls = fitted < 0.78 * largest;
@@ -108,40 +100,8 @@ fn geometry(
         start,
         length,
         middle,
-        trailing: middle + cross / 2.0,
         scrolls,
-        indexed: scrolls && stations.len() > 20,
     }
-}
-
-/// 相邻两台不同组时用组间距，代替组标题。
-fn gap_after(stations: &[&Station], index: usize) -> f64 {
-    match stations.get(index + 1) {
-        Some(next) if next.group != stations[index].group => GROUP_GAP,
-        _ => GAP,
-    }
-}
-
-/// E(i)：第 i 张前面全是书脊时它的起点。拖动时手指的位移按它换算成焦点，不看此刻的实际位置。
-fn spine_offset(stations: &[&Station], index: usize, thickness: f64) -> f64 {
-    (0..index).map(|i| thickness + gap_after(stations, i)).sum()
-}
-
-fn offset_of(stations: &[&Station], focus: f64, thickness: f64) -> f64 {
-    let index = (focus.floor().max(0.0) as usize).min(stations.len() - 2);
-    let from = spine_offset(stations, index, thickness);
-    let to = spine_offset(stations, index + 1, thickness);
-    from + (to - from) * (focus - index as f64)
-}
-
-fn focus_at(stations: &[&Station], offset: f64, thickness: f64) -> f64 {
-    let mut index = 0;
-    while index < stations.len() - 2 && offset >= spine_offset(stations, index + 1, thickness) {
-        index += 1;
-    }
-    let from = spine_offset(stations, index, thickness);
-    let to = spine_offset(stations, index + 1, thickness);
-    index as f64 + (offset - from) / (to - from)
 }
 
 /// 越过首尾的橡皮筋：越拉越紧，最多出去 0.35 张。
@@ -189,22 +149,20 @@ fn stack(
         .iter()
         .map(|open| thickness + (side - thickness) * open)
         .collect();
-    let total: f64 = sizes.iter().sum::<f64>()
-        + (0..count - 1)
-            .map(|index| gap_after(stations, index))
-            .sum::<f64>();
+    let total: f64 = sizes.iter().sum::<f64>() + (count - 1) as f64 * GAP;
     let (mut cursor, before, after) = if total <= length {
         (start + (length - total) / 2.0, 0.0, 0.0)
     } else {
         let open = thickness + (side - thickness) * opening;
-        let camera = (offset_of(stations, focus, thickness) + open / 2.0 - 0.42 * length)
-            .clamp(0.0, total - length);
+        // E(f) = f·(t+g)：焦点前面全是书脊时它的起点。
+        let camera =
+            (focus * (thickness + GAP) + open / 2.0 - 0.42 * length).clamp(0.0, total - length);
         (start - camera, camera, total - length - camera)
     };
     let slots = (0..count)
         .map(|index| {
             let along = cursor + sizes[index] / 2.0;
-            cursor += sizes[index] + gap_after(stations, index);
+            cursor += sizes[index] + GAP;
             Slot {
                 open: opens[index],
                 size: sizes[index],
@@ -421,10 +379,8 @@ struct Disc {
     dots: [Retained<CALayer>; 3],
     status: Retained<UILabel>,
     spine: Retained<UIView>,
-    number: Retained<UILabel>,
     name: Retained<UILabel>,
     bars: Retained<UIView>,
-    dim: Retained<UIView>,
 }
 
 impl Disc {
@@ -499,18 +455,10 @@ impl Disc {
 
         let spine = UIView::new(mtm);
         spine.setUserInteractionEnabled(false);
-        let number = UILabel::new(mtm);
         let name = UILabel::new(mtm);
         let white = UIColor::whiteColor();
-        set_text(
-            &number,
-            &format!("N°{:02}", station.cover.number),
-            10.0,
-            &white,
-        );
         set_text(&name, &tr(station.name).to_uppercase(), 10.0, &white);
         name.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingTail);
-        number.setAlpha(0.85);
         name.setAlpha(0.85);
         let bars = UIView::new(mtm);
         bars.setBounds(rect(0.0, 0.0, 14.0, 10.0));
@@ -523,15 +471,9 @@ impl Disc {
             bar.setAlpha(0.85);
             bars.addSubview(&bar);
         }
-        spine.addSubview(&number);
         spine.addSubview(&name);
         spine.addSubview(&bars);
         button.addSubview(&spine);
-
-        let dim = UIView::new(mtm);
-        dim.setUserInteractionEnabled(false);
-        dim.setBackgroundColor(Some(&UIColor::blackColor()));
-        button.addSubview(&dim);
         Self {
             station,
             button,
@@ -546,10 +488,8 @@ impl Disc {
             dots,
             status,
             spine,
-            number,
             name,
             bars,
-            dim,
         }
     }
 
@@ -617,25 +557,8 @@ struct Touch {
     drag: Option<(f64, f64)>,
     last: (f64, f64),
     velocity: f64,
-    /// 按在分组索引上：此刻手指下的那组。
-    group: Option<usize>,
     /// 按下时截住了正在甩的焦点。
     caught: bool,
-}
-
-/// 超过 20 个台时贴着尾侧的分组索引。按钮只给 VoiceOver 用，触摸由舞台的手势处理。
-struct Index {
-    strip: Retained<UIView>,
-    groups: Vec<Section>,
-}
-
-/// 索引上的一组：从第 `first` 个台起的 `count` 个台。
-struct Section {
-    first: usize,
-    count: usize,
-    name: String,
-    button: Retained<UIButton>,
-    label: Retained<UILabel>,
 }
 
 struct Model {
@@ -660,7 +583,6 @@ pub struct StageState {
     shelf: Retained<UIView>,
     /// 长条两端的渐隐遮罩，只在放不下时挂到 shelf 上。
     fade: Retained<CAGradientLayer>,
-    index: Option<Index>,
     discs: Vec<Disc>,
     geometry: Cell<Option<Geometry>>,
     model: RefCell<Model>,
@@ -737,36 +659,6 @@ pub fn page(
         .map(|station| Disc::new(station, mtm))
         .collect();
     let fade = CAGradientLayer::new();
-    let index = (stations.len() > 20).then(|| {
-        let strip = UIView::new(mtm);
-        let mut groups = Vec::new();
-        for (index, station) in stations.iter().enumerate() {
-            if index > 0 && stations[index - 1].group == station.group {
-                continue;
-            }
-            let count = stations[index..]
-                .iter()
-                .take_while(|next| next.group == station.group)
-                .count();
-            let name = tr(group_name(station.group));
-            let button = UIButton::new(mtm);
-            button.setAccessibilityLabel(Some(&NSString::from_str(&name)), mtm);
-            let label = UILabel::new(mtm);
-            label.setNumberOfLines(0);
-            label.setTextAlignment(objc2_ui_kit::NSTextAlignment::Center);
-            label.setUserInteractionEnabled(false);
-            button.addSubview(&label);
-            strip.addSubview(&button);
-            groups.push(Section {
-                first: index,
-                count,
-                name: name.to_uppercase(),
-                button,
-                label,
-            });
-        }
-        Index { strip, groups }
-    });
     for disc in &discs {
         shelf.addSubview(&disc.shadow);
         shelf.addSubview(&disc.button);
@@ -787,7 +679,6 @@ pub fn page(
         stations,
         shelf,
         fade,
-        index,
         discs,
         geometry: Cell::new(None),
         model: RefCell::new(Model {
@@ -813,27 +704,6 @@ pub fn page(
     let stage: Retained<DiscStage> = unsafe { msg_send![super(stage), init] };
     stage.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
     stage.addSubview(&stage.ivars().shelf);
-    if let Some(index) = &stage.ivars().index {
-        stage.addSubview(&index.strip);
-        for &Section {
-            first, ref button, ..
-        } in &index.groups
-        {
-            let weak = Weak::from(&*stage);
-            button.addAction_forControlEvents(
-                &action(
-                    move || {
-                        if let Some(stage) = weak.load() {
-                            stage.spring_to(first as f64, PRESS);
-                        }
-                    },
-                    mtm,
-                ),
-                UIControlEvents::PrimaryActionTriggered,
-            );
-        }
-    }
-
     let press = unsafe {
         UILongPressGestureRecognizer::initWithTarget_action(
             UILongPressGestureRecognizer::alloc(mtm),
@@ -975,51 +845,6 @@ impl DiscStage {
                     .layer()
                     .setMask(geometry.scrolls.then_some(&**fade))
             };
-        }
-        if let Some(index) = &self.ivars().index {
-            index.strip.setHidden(!geometry.indexed);
-            if reshaped {
-                // 竖排时索引是一条竖栏：中文一字一行竖着写，拉丁字母转 90° 顺着栏写。
-                let font =
-                    UIFont::monospacedSystemFontOfSize_weight(9.0, unsafe { UIFontWeightMedium });
-                for Section { name, label, .. } in &index.groups {
-                    let upright = geometry.vertical && !name.chars().any(|c| c.is_ascii());
-                    let text = if upright {
-                        name.chars()
-                            .map(String::from)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        name.clone()
-                    };
-                    let kern = if upright { 0.0 } else { 0.6 };
-                    label.setAttributedText(Some(&attributed(
-                        &text,
-                        &font,
-                        &UIColor::labelColor(),
-                        kern,
-                    )));
-                    label.setTransform(objc2_core_foundation::CGAffineTransform {
-                        a: 1.0,
-                        b: 0.0,
-                        c: 0.0,
-                        d: 1.0,
-                        tx: 0.0,
-                        ty: 0.0,
-                    });
-                    label.sizeToFit();
-                    if geometry.vertical && !upright {
-                        label.setTransform(objc2_core_foundation::CGAffineTransform {
-                            a: 0.0,
-                            b: 1.0,
-                            c: -1.0,
-                            d: 0.0,
-                            tx: 0.0,
-                            ty: 0.0,
-                        });
-                    }
-                }
-            }
         }
         if reshaped {
             let shell = shell_image(geometry.side, geometry.vertical);
@@ -1169,32 +994,6 @@ impl DiscStage {
         animating
     }
 
-    /// 主轴上这一点落在分组索引的哪一组：索引沿主轴按台数等比例分段。
-    fn group_at(&self, geometry: Geometry, main: f64) -> usize {
-        let Some(index) = &self.ivars().index else {
-            return 0;
-        };
-        let count = self.ivars().stations.len() as f64;
-        let station = ((main - geometry.start) / geometry.length * count).clamp(0.0, count - 1.0);
-        index
-            .groups
-            .iter()
-            .rposition(|section| section.first as f64 <= station)
-            .unwrap_or(0)
-    }
-
-    fn jump_to_group(&self, group: usize) {
-        let Some(index) = &self.ivars().index else {
-            return;
-        };
-        let first = index.groups[group].first;
-        if let Some(selection) = self.ivars().selection.borrow().as_ref() {
-            selection.selectionChanged();
-        }
-        self.ivars().model.borrow_mut().detent = first as i64;
-        self.spring_to(first as f64, PRESS);
-    }
-
     fn finish_intro(&self) {
         let mut model = self.ivars().model.borrow_mut();
         if model.intro.take().is_some() {
@@ -1223,26 +1022,8 @@ impl DiscStage {
                     drag: None,
                     last: (now, main),
                     velocity: 0.0,
-                    group: None,
                     caught: false,
                 };
-                let on_index = self.ivars().index.as_ref().is_some_and(|index| {
-                    let frame = index.strip.frame();
-                    !index.strip.isHidden()
-                        && point.x >= frame.origin.x - 12.0
-                        && point.x <= frame.origin.x + frame.size.width + 12.0
-                        && point.y >= frame.origin.y - 12.0
-                        && point.y <= frame.origin.y + frame.size.height + 12.0
-                });
-                if on_index {
-                    let group = self.group_at(geometry, main);
-                    self.ivars().model.borrow_mut().touch = Some(Touch {
-                        group: Some(group),
-                        ..touch
-                    });
-                    self.jump_to_group(group);
-                    return;
-                }
                 // 按住正在甩的焦点就停在原处，像按住在减速的列表；这一下不算点按。
                 // 甩的弹簧收尾很长，离目标不到半张时已经停在那张上了，照常按。
                 let caught = {
@@ -1260,7 +1041,7 @@ impl DiscStage {
                 // 长条里被遮住的那些不接受按压。
                 let within = !geometry.scrolls
                     || (main >= geometry.start && main <= geometry.start + geometry.length);
-                // 按在缝里也算按中最近的那张：缝最宽 14pt，落空会显得没反应。
+                // 按在缝里也算按中最近的那张，落空会显得没反应。
                 let hit = self
                     .ivars()
                     .discs
@@ -1290,7 +1071,7 @@ impl DiscStage {
                             };
                         let inside = across >= cross_from && across <= cross_from + cross_size;
                         let distance = (from - along).max(along - (from + size)).max(0.0);
-                        (inside && distance <= GROUP_GAP / 2.0).then_some((index, distance))
+                        (inside && distance <= GAP / 2.0).then_some((index, distance))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(index, _)| index)
@@ -1326,22 +1107,6 @@ impl DiscStage {
                 self.lay_out();
             }
             UIGestureRecognizerState::Changed => {
-                let scrubbed = self
-                    .ivars()
-                    .model
-                    .borrow()
-                    .touch
-                    .and_then(|touch| touch.group);
-                if let Some(previous) = scrubbed {
-                    let group = self.group_at(geometry, main);
-                    if group != previous {
-                        if let Some(touch) = self.ivars().model.borrow_mut().touch.as_mut() {
-                            touch.group = Some(group);
-                        }
-                        self.jump_to_group(group);
-                    }
-                    return;
-                }
                 let (crossed, release_press) = {
                     let mut model = self.ivars().model.borrow_mut();
                     let current = model.focus;
@@ -1366,11 +1131,7 @@ impl DiscStage {
                         return;
                     };
                     let stations = &self.ivars().stations;
-                    let raw = focus_at(
-                        stations,
-                        offset_of(stations, base, geometry.thickness) + (main - origin),
-                        geometry.thickness,
-                    );
+                    let raw = base + (main - origin) / (geometry.thickness + GAP);
                     let focus = rubber_band(raw, (stations.len() - 1) as f64);
                     model.spring = None;
                     model.velocity = 0.0;
@@ -1397,9 +1158,6 @@ impl DiscStage {
                 let Some(touch) = self.ivars().model.borrow_mut().touch.take() else {
                     return;
                 };
-                if touch.group.is_some() {
-                    return;
-                }
                 if touch.pressed_open
                     && touch.drag.is_none()
                     && !reduce
@@ -1422,7 +1180,7 @@ impl DiscStage {
                     };
                     let last = (self.ivars().stations.len() - 1) as f64;
                     let nearest = focus.round().clamp(0.0, last);
-                    if !geometry.indexed {
+                    if self.ivars().stations.len() <= 20 {
                         let target = (focus + velocity * 0.15)
                             .round()
                             .clamp(nearest - 2.0, nearest + 2.0)
@@ -1588,7 +1346,6 @@ impl DiscStage {
             start,
             length,
             middle,
-            trailing,
             ..
         } = geometry;
         let stations = &self.ivars().stations;
@@ -1633,42 +1390,6 @@ impl DiscStage {
                 fade.setLocations(Some(&NSArray::from_retained_slice(&locations)));
             }
         }
-        if let Some(index) = &self.ivars().index
-            && geometry.indexed
-        {
-            // 竖排贴右边缘、横排贴下边缘一条 20pt 宽的索引，每组按台数等比例占一段，标签顺着主轴写。
-            let count = stations.len() as f64;
-            let breadth = 20.0;
-            let edge = trailing - 6.0 - breadth;
-            index.strip.setFrame(if vertical {
-                rect(edge, start, breadth, length)
-            } else {
-                rect(start, edge, length, breadth)
-            });
-            for &Section {
-                first,
-                count: members,
-                ref button,
-                ref label,
-                ..
-            } in &index.groups
-            {
-                let from = length * first as f64 / count;
-                let size = length * members as f64 / count;
-                let frame = if vertical {
-                    rect(0.0, from, breadth, size)
-                } else {
-                    rect(from, 0.0, size, breadth)
-                };
-                button.setFrame(frame);
-                label.setCenter(CGPoint::new(
-                    frame.size.width / 2.0,
-                    frame.size.height / 2.0,
-                ));
-                let current = (first..first + members).contains(&nearest);
-                label.setAlpha(if current { 0.85 } else { 0.35 });
-            }
-        }
         if front != Some(nearest) {
             let disc = &self.ivars().discs[nearest];
             self.ivars().shelf.bringSubviewToFront(&disc.shadow);
@@ -1681,8 +1402,7 @@ impl DiscStage {
                 size: main,
                 mut along,
             } = slots[index];
-            let distance = index.abs_diff(nearest) as f64;
-            let spine = side - 16.0 - 4.0 * (distance - 1.0).clamp(0.0, 2.0);
+            let spine = side - 16.0;
             let cross = spine + (side - spine) * open;
 
             // 入场：先是以看得见的那几张中间为轴的桶形，再压平成一排，最后开盘。桶形不跟焦点走，否则焦点在首尾时只往一边长。
@@ -1786,24 +1506,12 @@ impl DiscStage {
             });
             disc.spine.setAlpha(1.0 - smoothstep(0.0, 0.4, open));
             let playing = on_air == Some(index);
-            let number = disc.number.bounds().size;
-            disc.number
-                .setCenter(CGPoint::new(14.0 + number.width / 2.0, short / 2.0));
-            disc.number.setHidden(playing);
             disc.bars.setCenter(CGPoint::new(14.0 + 7.0, short / 2.0));
             disc.bars.setHidden(!playing);
             let name = disc.name.bounds().size;
             disc.name
                 .setCenter(CGPoint::new(long - 14.0 - name.width / 2.0, short / 2.0));
             disc.status.setAlpha(open);
-
-            disc.dim.setFrame(bounds);
-            let dim = if playing {
-                0.0
-            } else {
-                0.06 * (distance - 1.0).clamp(0.0, 3.0)
-            };
-            disc.dim.setAlpha(dim);
         }
         CATransaction::commit();
     }
