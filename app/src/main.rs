@@ -7,6 +7,8 @@ use gpui::{App, AppContext as _, PlatformTextSystem, WindowBounds, WindowOptions
 mod appearance;
 #[cfg(target_os = "ios")]
 mod collections;
+#[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+mod cover;
 #[cfg(target_os = "ios")]
 mod dubbing;
 #[cfg(target_os = "ios")]
