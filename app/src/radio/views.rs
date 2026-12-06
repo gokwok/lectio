@@ -18,14 +18,14 @@ use objc2_quartz_core::{
     CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
 };
 use objc2_ui_kit::{
-    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
+    NSLayoutConstraint, NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
     UIAccessibilityIsReduceMotionEnabled, UIAction, UIBezierPath, UIButton, UIColor,
     UIControlEvents, UIControlState, UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold,
     UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel,
     UILayoutConstraintAxis, UILayoutPriorityDefaultHigh, UIMenu, UIModalPresentationStyle,
-    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIStackViewAlignment, UITabAccessory,
-    UITabBarController, UIUserInterfaceStyle, UIView, UIViewAnimationOptions, UIViewContentMode,
-    UIViewController,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UISlider, UIStackViewAlignment,
+    UITabAccessory, UITabBarController, UIUserInterfaceStyle, UIView, UIViewAnimationOptions,
+    UIViewContentMode, UIViewController,
 };
 
 use crate::appearance::RadioMotion;
@@ -440,6 +440,8 @@ struct NowPlaying {
     live: Retained<UILabel>,
     toggle: Retained<UIButton>,
     output: Retained<UILabel>,
+    volume_view: Retained<UIView>,
+    volume_height: Retained<NSLayoutConstraint>,
     route_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     station: Cell<&'static Station>,
     presented: Cell<bool>,
@@ -562,6 +564,7 @@ impl NowPlaying {
         let volume_view = system_view(c"MPVolumeView");
         unsafe { volume_view.setTintColor(Some(&white(1.0))) };
         volume_view.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
+        let volume_height = volume_view.heightAnchor().constraintEqualToConstant(34.0);
         let volume = horizontal(10.0, mtm);
         volume.addArrangedSubview(&speaker("speaker.fill"));
         volume.addArrangedSubview(&volume_view);
@@ -671,7 +674,7 @@ impl NowPlaying {
                 .constraintEqualToAnchor(&above.heightAnchor()),
             toggle.widthAnchor().constraintEqualToConstant(80.0),
             toggle.heightAnchor().constraintEqualToConstant(80.0),
-            volume_view.heightAnchor().constraintEqualToConstant(34.0),
+            volume_height.clone(),
             picker.widthAnchor().constraintEqualToConstant(44.0),
             picker.heightAnchor().constraintEqualToConstant(44.0),
         ];
@@ -693,6 +696,8 @@ impl NowPlaying {
             live,
             toggle,
             output,
+            volume_view,
+            volume_height,
             route_observer,
             station: Cell::new(station),
             presented: Cell::new(false),
@@ -716,6 +721,20 @@ impl NowPlaying {
         self.live.setText(Some(&NSString::from_str(&tr(live))));
         update_toggle(&self.toggle, snapshot.wants_play, 42.0);
         show_output(&self.output);
+        // MPVolumeView 把滑块贴着自己的顶边排，比滑块高出的部分全在下面，
+        // 喇叭图标按整块居中就会比滑块低。把整块的高度收到滑块的高度。
+        self.volume_view.layoutIfNeeded();
+        if let Some(slider) = self
+            .volume_view
+            .subviews()
+            .iter()
+            .find(|view| view.isKindOfClass(<UISlider as objc2::ClassType>::class()))
+        {
+            let height = slider.frame().size.height;
+            if height > 0.0 && self.volume_height.constant() != height {
+                self.volume_height.setConstant(height);
+            }
+        }
 
         let paused = !snapshot.wants_play;
         let reduce_motion = UIAccessibilityIsReduceMotionEnabled();

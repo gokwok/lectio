@@ -832,7 +832,7 @@ fn tab_title(controller: &UIViewController, title: &str) {
     controller.setTitle(Some(&NSString::from_str(title)));
     controller
         .navigationItem()
-        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Always);
+        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
 }
 
 pub(crate) fn remove_content(stack: &UIStackView) {
