@@ -340,16 +340,11 @@ fn shell_image(side: f64, vertical: bool) -> Retained<UIImage> {
     unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) }
 }
 
-/// 书脊上盘心一侧能放字的长度：从盘心边上到端头之间，两头各留一点空。
-fn spine_room(side: f64) -> f64 {
-    SPINE * side / 2.0 - HUB * side / 2.0 - 0.065 * side - 12.0
-}
-
-fn set_text(label: &UILabel, text: &str, size: f64, paper: &UIColor) {
+fn set_text(label: &UILabel, text: &str, size: f64, kern: f64, paper: &UIColor) {
     let font = UIFont::monospacedSystemFontOfSize_weight(size, unsafe { UIFontWeightMedium });
     // 书脊横跨封面的亮处和暗处，paper 色正是封面最亮的那层，在亮处会糊掉；书脊改用白字加阴影。阴影烘进文字位图，拖动时不另算。
     let text = objc2_foundation::NSMutableAttributedString::from_attributed_nsstring(&attributed(
-        text, &font, paper, 0.6,
+        text, &font, paper, kern,
     ));
     let shadow = objc2_ui_kit::NSShadow::new();
     shadow.setShadowOffset(CGSize::new(0.0, 0.5));
@@ -461,14 +456,17 @@ impl Disc {
         spine.setUserInteractionEnabled(false);
         let name = UILabel::new(mtm);
         let white = UIColor::whiteColor();
-        // 书脊上写封面的标题，按封面的断行分两行：书脊够厚，一行放不下台名。
+        // 书脊上写封面的标题，分两行，断在让较长一行最短的空格处：一行放不下。
         let title = station.cover.title.to_uppercase();
-        let title = match title.rsplit_once(' ') {
-            Some((head, tail)) => format!("{head}\n{tail}"),
-            None => title,
-        };
+        let title = title
+            .match_indices(' ')
+            .map(|(at, _)| (at.max(title.len() - at - 1), at))
+            .min()
+            .map_or(title.clone(), |(_, at)| {
+                format!("{}\n{}", &title[..at], &title[at + 1..])
+            });
         name.setNumberOfLines(2);
-        set_text(&name, &title, 9.0, &white);
+        set_text(&name, &title, 8.0, 0.3, &white);
         name.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingTail);
         name.setAlpha(0.6);
         let bars = UIView::new(mtm);
@@ -530,8 +528,8 @@ impl Disc {
             );
         }
         self.place_status(side);
-        // 台名只占盘心一侧那一段，放不下就截断。
-        let room = spine_room(side);
+        // 标题只占盘心边上到端头之间那一段，两头各留一点空，放不下就截断。
+        let room = SPINE * side / 2.0 - HUB * side / 2.0 - 0.065 * side - 12.0;
         let natural = self.name.intrinsicContentSize();
         self.name
             .setBounds(rect(0.0, 0.0, natural.width.min(room), natural.height));
@@ -814,7 +812,13 @@ impl DiscStage {
                 }
                 None => String::new(),
             };
-            set_text(&disc.status, &text, 9.0, &color(disc.station.cover.paper));
+            set_text(
+                &disc.status,
+                &text,
+                9.0,
+                0.6,
+                &color(disc.station.cover.paper),
+            );
             disc.status.setHidden(current.is_none());
             if let Some(geometry) = self.ivars().geometry.get() {
                 disc.place_status(geometry.side);
@@ -1008,16 +1012,17 @@ impl DiscStage {
         }
         if let Some((target, constants)) = model.spring {
             let (focus, velocity) = spring_step(model.focus, model.velocity, target, constants, dt);
+            // 看起来已经停在那张上就打触感，不等弹簧的长尾巴收完（甩出去的弹簧最后 0.02 张还要走近一秒）。
+            if model.settle && (focus - target).abs() < 0.02 {
+                model.settle = false;
+                if let Some((_, light)) = self.ivars().impact.borrow().as_ref() {
+                    light.impactOccurredWithIntensity(0.4);
+                }
+            }
             if settled(focus, velocity, target) {
                 model.focus = target;
                 model.velocity = 0.0;
                 model.spring = None;
-                if model.settle
-                    && let Some((_, light)) = self.ivars().impact.borrow().as_ref()
-                {
-                    light.impactOccurredWithIntensity(0.4);
-                }
-                model.settle = false;
             } else {
                 model.focus = focus;
                 model.velocity = velocity;
@@ -1150,8 +1155,10 @@ impl DiscStage {
                     touch.last = (now, main);
                     let moved = (point.x - touch.point.x).hypot(point.y - touch.point.y);
                     let mut release_press = None;
+                    let mut began_drag = false;
                     if touch.drag.is_none() && moved > 4.0 {
                         touch.drag = Some((current, main));
+                        began_drag = true;
                         if touch.pressed_open {
                             release_press = touch.hit;
                         }
@@ -1168,6 +1175,10 @@ impl DiscStage {
                     model.velocity = 0.0;
                     model.focus = focus;
                     let detent = focus.round() as i64;
+                    // 截住甩动后开始拖时，从手下这张算起，不补响上一次的落点。
+                    if began_drag {
+                        model.detent = current.round() as i64;
+                    }
                     let crossed = detent != model.detent && slow;
                     model.detent = detent;
                     (crossed, release_press)
