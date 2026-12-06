@@ -2752,6 +2752,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "icu_locale",
+ "image",
  "imagesize",
  "objc2-core-foundation",
  "percent-encoding",

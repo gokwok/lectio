@@ -761,5 +761,7 @@ fn relay_audio(
     Ok(())
 }
 
+#[path = "radio/cover.rs"]
+mod cover;
 #[path = "radio/views.rs"]
 pub mod views;

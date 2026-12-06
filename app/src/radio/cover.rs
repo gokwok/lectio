@@ -1,0 +1,191 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::ptr::NonNull;
+
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use lectio_core::radio::{self, Station};
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSData, NSDictionary, NSNumber, NSString};
+use objc2_ui_kit::{
+    NSAttributedStringNSStringDrawing, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSKernAttributeName, UIBezierPath, UIColor, UIFont, UIFontWeightRegular,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage, UIImageView,
+    UIViewContentMode,
+};
+
+use crate::native::serif_font;
+
+/// 改了版式或配色就换版本号，旧缓存自然作废。
+const VERSION: &str = "a2";
+/// 封面按 342pt 排字：3 倍屏上约 1024 像素，迷你条和播放页的大封面都够清楚。
+const SIDE: f64 = 342.0;
+const PIXELS: u32 = 1024;
+
+thread_local! {
+    /// 正在后台画的台，和画好以后要换上封面的视图。
+    static WAITING: RefCell<HashMap<&'static str, Vec<Weak<UIImageView>>>> = RefCell::new(HashMap::new());
+}
+
+/// 一张封面：画过的直接从缓存读；没画过先铺墨色，后台画好再换上。
+pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained<UIImageView> {
+    let view = UIImageView::new(mtm);
+    view.setContentMode(UIViewContentMode::ScaleAspectFill);
+    view.setClipsToBounds(true);
+    view.setBackgroundColor(Some(&color(station.cover.ink)));
+    let path = cache_path(station);
+    if let Some(image) =
+        UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))
+    {
+        view.setImage(Some(&image));
+        return view;
+    }
+    let first = WAITING.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        let views = waiting.entry(station.id).or_default();
+        views.push(Weak::from_retained(&view));
+        views.len() == 1
+    });
+    if first {
+        std::thread::spawn(move || {
+            let art = radio::fetch_art(&station.cover);
+            let backdrop =
+                radio::cover_backdrop(art.as_deref(), &station.cover, station.id, PIXELS);
+            let mut png = Vec::new();
+            let encoded = image::codecs::png::PngEncoder::new(&mut png);
+            let ok = image::ImageEncoder::write_image(
+                encoded,
+                &backdrop,
+                PIXELS,
+                PIXELS,
+                image::ExtendedColorType::Rgba8,
+            )
+            .is_ok();
+            DispatchQueue::main().exec_async(move || {
+                let views = WAITING.with(|waiting| waiting.borrow_mut().remove(station.id));
+                let Some(image) = ok.then(|| typeset(station, &png)).flatten() else {
+                    return;
+                };
+                for view in views.into_iter().flatten().filter_map(|view| view.load()) {
+                    view.setImage(Some(&image));
+                }
+            });
+        });
+    }
+    view
+}
+
+/// 在底图上排字，存进缓存。
+fn typeset(station: &'static Station, backdrop: &[u8]) -> Option<Retained<UIImage>> {
+    let backdrop = UIImage::imageWithData(&NSData::with_bytes(backdrop))?;
+    let cover = station.cover;
+    let paper = color(cover.paper);
+    let renderer = UIGraphicsImageRenderer::initWithSize(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(SIDE, SIDE),
+    );
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        backdrop.drawInRect(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDE, SIDE)));
+        let margin = 21.0;
+        let mono = UIFont::monospacedSystemFontOfSize_weight(10.0, unsafe { UIFontWeightRegular });
+        let small = |text: &str, x: f64, y: f64, right: bool| {
+            let text = attributed(text, &mono, &paper, 0.6);
+            let width = text.size().width;
+            text.drawAtPoint(CGPoint::new(if right { x - width } else { x }, y));
+        };
+        small(cover.eyebrow, margin, 18.0, false);
+        small(&format!("N°{:02}", cover.number), SIDE - margin, 18.0, true);
+        paper.setFill();
+        UIBezierPath::bezierPathWithRect(CGRect::new(
+            CGPoint::new(margin, 36.0),
+            CGSize::new(SIDE - margin * 2.0, 0.7),
+        ))
+        .fill();
+
+        // 标题一行放得下就一行，太小就把最后一个词折到第二行。
+        let width = SIDE - margin * 2.0 + 2.0;
+        let white = UIColor::whiteColor();
+        let fits = |lines: &[&str], size: f64| {
+            let font = serif_font(size, unsafe { UIFontWeightRegular });
+            lines
+                .iter()
+                .all(|line| attributed(line, &font, &white, -0.02 * size).size().width <= width)
+        };
+        let single = [cover.title];
+        let mut lines: Vec<&str> = single.to_vec();
+        let mut size = 76.0;
+        while !fits(&lines, size) && size > 50.0 {
+            size -= 1.0;
+        }
+        if !fits(&lines, size) {
+            if let Some((head, tail)) = cover.title.rsplit_once(' ') {
+                lines = vec![head, tail];
+            }
+            size = 66.0;
+            while !fits(&lines, size) && size > 20.0 {
+                size -= 1.0;
+            }
+        }
+        let font = serif_font(size, unsafe { UIFontWeightRegular });
+        let leading = size * 0.92;
+        // 最后一行的基线离底 23pt；New York 的升部约是字号的 0.78。
+        let baseline = SIDE - 23.0;
+        for (index, line) in lines.iter().rev().enumerate() {
+            let text = attributed(line, &font, &white, -0.02 * size);
+            let top = baseline - index as f64 * leading - unsafe { font.ascender() };
+            text.drawAtPoint(CGPoint::new(margin - 2.0, top));
+        }
+        let first_top = baseline - (lines.len() - 1) as f64 * leading - size * 0.78;
+        let tag = UIFont::monospacedSystemFontOfSize_weight(9.0, unsafe { UIFontWeightRegular });
+        attributed(cover.tag, &tag, &paper, 0.6)
+            .drawAtPoint(CGPoint::new(margin, first_top - 20.0));
+    });
+    // SAFETY: 画图的块在这次调用里同步跑完。
+    let png = unsafe { renderer.PNGDataWithActions(RcBlock::as_ptr(&draw)) };
+    let path = cache_path(station);
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let _ = std::fs::write(&path, png.to_vec());
+    UIImage::imageWithData(&png)
+}
+
+fn attributed(
+    text: &str,
+    font: &UIFont,
+    color: &UIColor,
+    kern: f64,
+) -> Retained<objc2_foundation::NSAttributedString> {
+    let kern = NSNumber::new_f64(kern);
+    let values: [&AnyObject; 3] = [font, color, &kern];
+    // SAFETY: 三个属性的值分别是 UIFont、UIColor 和 NSNumber。
+    unsafe {
+        let attributes = NSDictionary::from_slices(
+            &[
+                NSFontAttributeName,
+                NSForegroundColorAttributeName,
+                NSKernAttributeName,
+            ],
+            &values,
+        );
+        objc2_foundation::NSAttributedString::new_with_attributes(
+            &NSString::from_str(text),
+            &attributes,
+        )
+    }
+}
+
+fn color(rgb: u32) -> Retained<UIColor> {
+    let channel = |shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
+    UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+}
+
+fn cache_path(station: &Station) -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    home.join("Library/Caches/Lectio/FMCovers")
+        .join(format!("{}-{VERSION}.png", station.id))
+}

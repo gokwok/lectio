@@ -46,3 +46,38 @@ fn tune_to_a_recent_or_upcoming_analog_broadcast() -> anyhow::Result<()> {
     assert!(pick_broadcast(contents, now)?.is_none());
     Ok(())
 }
+
+#[test]
+fn draw_cover_backdrops_in_each_station_palette() {
+    use lectio_core::radio::{STATIONS, cover_backdrop};
+    // 自己画一张横向的明暗渐变当原生封面，裁切、模糊、配色都要走一遍。
+    let art = image::GrayImage::from_fn(300, 200, |x, _| image::Luma([(x * 255 / 299) as u8]));
+    let mut png = Vec::new();
+    art.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    for (station, art) in [(&STATIONS[0], Some(png.as_slice())), (&STATIONS[3], None)] {
+        let size = 64;
+        let pixels = cover_backdrop(art, &station.cover, station.id, size);
+        assert_eq!(pixels.len(), (size * size * 4) as usize);
+        assert_eq!(
+            pixels,
+            cover_backdrop(art, &station.cover, station.id, size)
+        );
+        // 最底下一行压成墨色，托住白色标题。
+        let ink = station.cover.ink.to_be_bytes();
+        let bottom = &pixels[((size - 1) * size * 4) as usize..][..4];
+        for channel in 0..3 {
+            assert!(
+                bottom[channel].abs_diff(ink[channel + 1]) <= 4,
+                "{}",
+                station.id
+            );
+        }
+        // 中间有光：不是一片死黑。
+        let brightest = pixels
+            .chunks(4)
+            .map(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]))
+            .max();
+        assert!(brightest.unwrap() > 300, "{}", station.id);
+    }
+}
