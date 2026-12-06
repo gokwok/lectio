@@ -2,9 +2,7 @@
 "Home" = "主页";
 "Library" = "书库";
 "Book Store" = "书店";
-"Audiobooks" = "有声书";
 "Search" = "搜索";
-"Audiobooks are coming in a later version of Lectio." = "Lectio将在后续版本中支持有声书。"; /* lectio-only */
 "OK" = "好";
 
 /* app/src/collections.rs */
@@ -459,3 +457,20 @@
 "Add your ElevenLabs API key and choose a voice. You can also find this in Account › Dubbing." = "先添加 ElevenLabs 的 API Key 并选一个音色。也可以在“账户 › 配音”里设置。"; /* lectio-only */
 "App Language" = "界面语言"; /* lectio-only */
 "Lectio’s own pages switch right away. Photos, the keyboard and other system screens switch the next time you open Lectio." = "Lectio 自己的页面马上换。相册、键盘这些系统界面，下次打开 Lectio 时换。"; /* lectio-only */
+
+"FM" = "FM";
+"Atmosphere" = "氛围";
+"Night" = "暗夜";
+"Signals" = "信号";
+"Dark ambient and industrial" = "黑暗氛围与工业音乐";
+"Ambient with San Francisco radio traffic" = "旧金山无线电通话与氛围音乐";
+"Ambient with NASA mission audio" = "NASA 任务通话与氛围音乐";
+"Dark electro and industrial" = "暗黑电子与工业音乐";
+"Horror film scores and dark soundscapes" = "恐怖片配乐与黑暗声景";
+"Industrial, dark and ritual ambient" = "工业、黑暗与仪式氛围";
+"Shortwave numbers station recordings" = "短波数字电台录音";
+"Connecting…" = "正在连接…";
+"Signal interrupted" = "信号中断";
+"FM Motion" = "FM 动效";
+"Still" = "静止";
+"Breathing" = "呼吸";

@@ -113,7 +113,7 @@ pub enum Tab {
     Home,
     Library,
     BookStore,
-    Audiobooks,
+    Radio,
     Search,
 }
 
@@ -309,7 +309,7 @@ impl Tab {
             Tab::Home => "home",
             Tab::Library => "library",
             Tab::BookStore => "book_store",
-            Tab::Audiobooks => "audiobooks",
+            Tab::Radio => "radio",
             Tab::Search => "search",
         }
     }
@@ -319,7 +319,7 @@ impl Tab {
             "home" => Some(Tab::Home),
             "library" => Some(Tab::Library),
             "book_store" => Some(Tab::BookStore),
-            "audiobooks" => Some(Tab::Audiobooks),
+            "radio" | "audiobooks" => Some(Tab::Radio),
             "search" => Some(Tab::Search),
             _ => None,
         }

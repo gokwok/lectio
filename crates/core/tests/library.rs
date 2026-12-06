@@ -231,14 +231,20 @@ fn import_sort_collect_and_remove_books() {
     };
     assert_eq!(library.shell_state(defaults.clone()).unwrap(), defaults);
     let chosen = ShellState {
-        tab: Tab::Audiobooks,
+        tab: Tab::Radio,
         view: LibraryView::List,
         sort: Sort::Title,
         open_book: Some(lantern.clone()),
     };
     library.save_shell_state(&chosen).unwrap();
     drop(library);
-    let library = Library::open(&dir.join("library.sqlite")).unwrap();
+    let path = dir.join("library.sqlite");
+    let library = Library::open(&path).unwrap();
+    assert_eq!(library.shell_state(defaults.clone()).unwrap(), chosen);
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE shell SET tab = 'audiobooks' WHERE id = 0", [])
+        .unwrap();
     assert_eq!(library.shell_state(defaults).unwrap(), chosen);
     drop(library);
     std::fs::remove_dir_all(&dir).unwrap();

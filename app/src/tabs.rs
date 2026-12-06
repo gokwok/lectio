@@ -25,13 +25,12 @@ use objc2_ui_kit::{
     UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
     UIAlertControllerStyle, UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationSignificantTimeChangeNotification, UIApplicationState,
-    UIApplicationWillResignActiveNotification, UIColor, UIContentUnavailableConfiguration,
-    UIContentUnavailableView, UIDocumentPickerDelegate, UIDocumentPickerViewController,
-    UIFontWeightBold, UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView,
-    UIModalPresentationStyle, UIModalTransitionStyle, UINavigationController,
-    UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode, UIScrollView,
-    UITabBarController, UITabBarControllerDelegate, UITabBarItem, UIView, UIViewAnimationOptions,
-    UIViewAutoresizing, UIViewController, UIViewControllerTransition, UIWindow,
+    UIApplicationWillResignActiveNotification, UIColor, UIDocumentPickerDelegate,
+    UIDocumentPickerViewController, UIFontWeightBold, UIGraphicsImageRenderer,
+    UIGraphicsImageRendererContext, UIImageView, UIModalPresentationStyle, UIModalTransitionStyle,
+    UINavigationController, UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode,
+    UIScrollView, UITabBarController, UITabBarControllerDelegate, UITabBarItem, UIView,
+    UIViewAnimationOptions, UIViewController, UIViewControllerTransition, UIWindow,
     UIZoomTransitionSourceViewProviderContext,
 };
 use objc2_uniform_type_identifiers::UTType;
@@ -41,6 +40,7 @@ use crate::collections::{CollectionsSheet, collection_title};
 use crate::home::HomeController;
 use crate::localization::tr;
 use crate::native::{serif_font, symbol};
+use crate::radio::{Snapshot as RadioSnapshot, views as fm};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
 use crate::store::Store;
@@ -50,7 +50,7 @@ const TABS: [(&str, &str, Tab); 5] = [
     ("Home", "house.fill", Tab::Home),
     ("Library", "books.vertical.fill", Tab::Library),
     ("Book Store", "bag.fill", Tab::BookStore),
-    ("Audiobooks", "headphones", Tab::Audiobooks),
+    ("FM", "dot.radiowaves.left.and.right", Tab::Radio),
     ("Search", "magnifyingglass", Tab::Search),
 ];
 
@@ -68,6 +68,7 @@ struct Sink {
 struct Views {
     root: Retained<UIViewController>,
     tabs: Retained<UITabBarController>,
+    radio: Rc<fm::Views>,
     _delegate: Retained<TabsDelegate>,
     library: LibraryList,
     home: Retained<HomeController>,
@@ -220,7 +221,13 @@ pub(crate) fn cancel_cover_open() {
 }
 
 /// 每帧调用。第一次调用时建好标签栏；书库变了刷新列表；在读书时收起标签栏，没在读时弹出来。
-pub fn sync(window: &mut Window, reading: Option<&str>, landing: CoverLanding, shelf: &Rc<Shelf>) {
+pub fn sync(
+    window: &mut Window,
+    reading: Option<&str>,
+    landing: CoverLanding,
+    shelf: &Rc<Shelf>,
+    radio: Option<&RadioSnapshot>,
+) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -237,6 +244,9 @@ pub fn sync(window: &mut Window, reading: Option<&str>, landing: CoverLanding, s
         store.update_library(&shelf.books);
         let views = build(root, shelf, &store, mtm);
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
+        if let Some(radio) = radio {
+            update_radio(radio);
+        }
     }
     // 只短暂借用 VIEWS：下面调 UIKit 时它可能回调进来。
     let Some((root, tabs, presented, changed, waiting)) = VIEWS.with(|views| {
@@ -561,18 +571,15 @@ fn build(
             let content = match tab {
                 Tab::Home => Retained::into_super(home.clone()),
                 Tab::Library => library.controller.clone(),
-                Tab::Audiobooks => unavailable(
-                    "headphones",
-                    &tr("Audiobooks"),
-                    &tr("Audiobooks are coming in a later version of Lectio."),
-                    mtm,
-                ),
+                Tab::Radio => fm::station_list(mtm),
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&title));
-            content
-                .navigationItem()
-                .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
+            if tab != Tab::Radio {
+                content
+                    .navigationItem()
+                    .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
+            }
             let navigation = navigation(&content, mtm);
             let item = UITabBarItem::initWithTitle_image_tag(
                 UITabBarItem::alloc(mtm),
@@ -612,6 +619,7 @@ fn build(
     Views {
         root,
         tabs,
+        radio: Rc::new(fm::Views::new()),
         _delegate: delegate,
         library,
         home,
@@ -680,30 +688,26 @@ pub(crate) fn navigation(
     navigation
 }
 
-/// 只有一段说明的页面：图标、标题、灰色说明，居中。
-fn unavailable(
-    image: &str,
-    title: &str,
-    detail: &str,
-    mtm: MainThreadMarker,
-) -> Retained<UIViewController> {
-    let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
-    configuration.setImage(symbol(image, 0.0).as_deref());
-    configuration.setText(Some(&NSString::from_str(title)));
-    configuration.setSecondaryText(Some(&NSString::from_str(detail)));
-    let view = UIContentUnavailableView::initWithConfiguration(
-        UIContentUnavailableView::alloc(mtm),
-        &configuration,
-    );
-    view.setAutoresizingMask(
-        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
-    );
-    let controller = UIViewController::new(mtm);
-    if let Some(root) = controller.view() {
-        view.setFrame(root.bounds());
-        root.addSubview(&view);
+pub(crate) fn update_radio(snapshot: &RadioSnapshot) {
+    let views = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.tabs.clone(), views.radio.clone()))
+    });
+    if let Some((tabs, radio)) = views {
+        radio.update(&tabs, snapshot);
     }
-    controller
+}
+
+pub(crate) fn show_radio(snapshot: &RadioSnapshot) {
+    let radio = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        views.presented.then(|| views.radio.clone())
+    });
+    if let Some((owner, radio)) = top_controller().zip(radio) {
+        radio.show_sheet(&owner, snapshot);
+    }
 }
 
 /// 书库右上 ≡ 钮：Collections 面板从钮的位置放大出来，关的时候缩回去（O1、O7）。

@@ -99,6 +99,12 @@ pub enum ShellEvent {
     Foreground(bool),
     ReadingActivity,
     ReadingDateChanged,
+    #[cfg(target_os = "ios")]
+    Radio(crate::radio::Event),
+    #[cfg(target_os = "ios")]
+    PlayDub(objc2::rc::Retained<objc2_avf_audio::AVAudioPlayer>),
+    #[cfg(target_os = "ios")]
+    DubChanged,
 }
 
 const READING_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -147,6 +153,8 @@ pub struct Shell {
     error: Option<SharedString>,
     #[cfg(target_os = "ios")]
     protected_import: Option<String>,
+    #[cfg(target_os = "ios")]
+    radio: crate::radio::Radio,
 }
 
 impl Shell {
@@ -189,6 +197,10 @@ impl Shell {
             error: None,
             #[cfg(target_os = "ios")]
             protected_import: None,
+            #[cfg(target_os = "ios")]
+            radio: crate::radio::Radio::new(
+                objc2::MainThreadMarker::new().expect("UIKit main thread"),
+            ),
         };
         shell.import(imports, cx);
         shell.refresh();
@@ -211,6 +223,39 @@ impl Shell {
                 | ShellEvent::ReadingDateChanged
         );
         let result = match event {
+            #[cfg(target_os = "ios")]
+            ShellEvent::Radio(event) => {
+                use crate::radio::Event;
+                let show = matches!(event, Event::Select(_) | Event::ShowPlayer);
+                let motion = matches!(event, Event::MotionChanged);
+                let before = self.radio.snapshot().cloned();
+                self.radio.handle(event, cx);
+                self.radio_updated(before.as_ref());
+                if let Some(snapshot) = self.radio.snapshot() {
+                    if show {
+                        crate::tabs::show_radio(snapshot);
+                    }
+                    if motion {
+                        crate::tabs::update_radio(snapshot);
+                    }
+                }
+                return;
+            }
+            #[cfg(target_os = "ios")]
+            ShellEvent::PlayDub(audio) => {
+                let before = self.radio.snapshot().cloned();
+                crate::dubbing::start_if_current(&audio, || self.radio.set_dubbing(true));
+                self.radio.set_dubbing(crate::dubbing::is_playing());
+                self.radio_updated(before.as_ref());
+                return;
+            }
+            #[cfg(target_os = "ios")]
+            ShellEvent::DubChanged => {
+                let before = self.radio.snapshot().cloned();
+                self.radio.set_dubbing(crate::dubbing::is_playing());
+                self.radio_updated(before.as_ref());
+                return;
+            }
             ShellEvent::SelectTab(tab) => {
                 self.state.tab = tab;
                 self.save_state()
@@ -336,6 +381,52 @@ impl Shell {
             self.schedule_coaching();
         }
         cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn radio_resolved(
+        &mut self,
+        selection: u64,
+        urls: Result<Vec<url::Url>>,
+        _: &mut Context<Self>,
+    ) {
+        let before = self.radio.snapshot().cloned();
+        self.radio.resolved(selection, urls);
+        self.radio_updated(before.as_ref());
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn radio_tick(&mut self, _: &mut Context<Self>) {
+        let before = self.radio.snapshot().cloned();
+        #[cfg(debug_assertions)]
+        let location = {
+            let mut location = match &self.reader {
+                Some(OpenReader::Epub { .. }) => "EPUB".to_owned(),
+                Some(OpenReader::Pdf { .. }) => "PDF".to_owned(),
+                None => format!("{:?}", self.state.tab),
+            };
+            if !self.foreground {
+                location.push_str("/background");
+            }
+            location
+        };
+        self.radio.tick(
+            #[cfg(debug_assertions)]
+            &location,
+        );
+        self.radio_updated(before.as_ref());
+    }
+
+    #[cfg(target_os = "ios")]
+    fn radio_updated(&self, before: Option<&crate::radio::Snapshot>) {
+        if let Some(snapshot) = self
+            .radio
+            .snapshot()
+            .filter(|snapshot| Some(*snapshot) != before)
+        {
+            self.radio.update_now_playing();
+            crate::tabs::update_radio(snapshot);
+        }
     }
 
     /// 导入失败的文件跳过，其余照常导入。系统交来的副本导入后删掉：文件选择器拷到 tmp/<包名>-Inbox，
@@ -810,6 +901,7 @@ impl Render for Shell {
                 },
             ),
             &self.shelf,
+            self.radio.snapshot(),
         );
         #[cfg(target_os = "ios")]
         if self.protected_import.is_some() {

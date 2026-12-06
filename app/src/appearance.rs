@@ -83,3 +83,37 @@ pub fn apply(mtm: MainThreadMarker) {
         gpui_ios::StatusBarContentStyle::Dark
     });
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RadioMotion {
+    Still,
+    Breathe,
+}
+
+impl RadioMotion {
+    pub const ALL: [Self; 2] = [Self::Still, Self::Breathe];
+    const KEY: &str = "LectioRadioMotion";
+
+    pub fn stored() -> Self {
+        match NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str(Self::KEY)) {
+            1 => Self::Breathe,
+            _ => Self::Still,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Still => "Still",
+            Self::Breathe => "Breathing",
+        }
+    }
+
+    pub fn save(self) {
+        let value = match self {
+            Self::Still => 0,
+            Self::Breathe => 1,
+        };
+        NSUserDefaults::standardUserDefaults()
+            .setInteger_forKey(value, &NSString::from_str(Self::KEY));
+    }
+}

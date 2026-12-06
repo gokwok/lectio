@@ -22,6 +22,7 @@ rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
 sha2 = "0.10.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rand = "0.9"
 url = "2.5"
 percent-encoding = "2.3"
 # 商店用阻塞 HTTPS 客户端，rustls 让 iOS 和 macOS 都无需 OpenSSL。
@@ -34,11 +35,21 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVAudioPlayer", "AVAudioSession", "AVAudioSessionTypes"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVPlayerItemTrack",
+    "AVMediaFormat", "AVMetadataIdentifiers", "AVMetadataItem",
+    "AVTimedMetadataGroup", "objc2-core-media", "dispatch2",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMTime"] }
+objc2-media-player = { version = "0.3.2", default-features = false, features = [
+    "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter",
+    "MPRemoteCommandEvent", "block2",
+] }
 block2 = "0.6.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPath"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSAttributedString", "NSCalendar", "NSDictionary", "NSIndexPath", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSRange", "NSString", "NSURL"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CAAnimation", "CALayer", "CAShapeLayer", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CAAnimation", "CAMediaTimingFunction", "CALayer", "CAShapeLayer", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 # 版本和 gpui-pre-ios 用的一致；它从 iOS 26 SDK 生成，玻璃按钮、浮动 sheet 都有类型化的绑定。
@@ -120,6 +131,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UISheetPresentationController",
     "UISlider",
     "UISwitch",
+    "UITabAccessory",
     "UITabBar",
     "UITabBarController",
     "UITabBarItem",

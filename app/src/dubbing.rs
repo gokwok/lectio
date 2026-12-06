@@ -4,16 +4,20 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use gpui::{BackgroundExecutor, ForegroundExecutor};
 use lectio_core::dubbing::{
     self, DEFAULT_VOICE_MODEL, DubbingSettings, Failure, TEXT_PROVIDERS, Voice,
 };
 use lectio_core::library::Library;
 use objc2::rc::{Retained, Weak};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
-use objc2_avf_audio::{AVAudioPlayer, AVAudioSession, AVAudioSessionCategoryPlayback};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_avf_audio::{
+    AVAudioPlayer, AVAudioPlayerDelegate, AVAudioSession, AVAudioSessionCategoryPlayback,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSError, NSString};
 use objc2_ui_kit::{
     NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment, UIActivityIndicatorView,
     UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle, UIAlertController,
@@ -79,7 +83,14 @@ const VOICE_MODELS: [(&str, &str, &str, &str, &str); 5] = [
 ];
 
 thread_local! {
-    static PREVIEW: RefCell<Option<(String, Retained<AVAudioPlayer>)>> = const { RefCell::new(None) };
+    static AUDIO_DELEGATE: Retained<AudioDelegate> = unsafe { msg_send![AudioDelegate::alloc(), init] };
+    static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
+}
+
+struct Preview {
+    id: String,
+    audio: Retained<AVAudioPlayer>,
+    page: std::rc::Weak<Page>,
 }
 
 /// 配音设置页要的东西：书库在哪、跑网络请求的执行器、改了设置后让打开它的页面重画。
@@ -888,8 +899,8 @@ fn draw_voices(page: &Rc<Page>, content: &UIStackView) {
     let previewing = PREVIEW.with(|slot| {
         slot.borrow()
             .as_ref()
-            .filter(|(_, player)| unsafe { player.isPlaying() })
-            .map(|(id, _)| id.clone())
+            .filter(|preview| unsafe { preview.audio.isPlaying() })
+            .map(|preview| preview.id.clone())
     });
     let rows: Vec<Retained<UIView>> = match &*page.listed.borrow() {
         Listed::Voices(Ok(voices)) if voices.is_empty() => {
@@ -992,22 +1003,112 @@ fn preview(page: &Rc<Page>, id: String, url: String, playing: bool) {
                 });
                 return;
             };
-            if let Some(player) = play_audio(&bytes) {
-                PREVIEW.with(|slot| *slot.borrow_mut() = Some((id, player)));
+            if let Some(player) = prepare_audio(&bytes) {
+                stop_preview();
+                request_play(&player);
+                PREVIEW.with(|slot| {
+                    *slot.borrow_mut() = Some(Preview {
+                        id,
+                        audio: player,
+                        page: Rc::downgrade(&done),
+                    });
+                });
+            } else {
+                redraw(&done);
             }
-            redraw(&done);
         },
     );
 }
 
 fn stop_preview() {
-    if let Some((_, player)) = PREVIEW.with(|slot| slot.borrow_mut().take()) {
-        unsafe { player.stop() };
+    if let Some(preview) = PREVIEW.with(|slot| slot.borrow_mut().take()) {
+        unsafe { preview.audio.stop() };
+        playback_changed();
     }
 }
 
+define_class!(
+    #[unsafe(super(NSObject))]
+    struct AudioDelegate;
+
+    unsafe impl NSObjectProtocol for AudioDelegate {}
+
+    unsafe impl AVAudioPlayerDelegate for AudioDelegate {
+        #[unsafe(method(audioPlayerDidFinishPlaying:successfully:))]
+        fn finished(&self, _: &AVAudioPlayer, _: bool) {
+            DispatchQueue::main().exec_async(audio_finished);
+        }
+
+        #[unsafe(method(audioPlayerDecodeErrorDidOccur:error:))]
+        fn decode_error(&self, _: &AVAudioPlayer, _: Option<&NSError>) {
+            DispatchQueue::main().exec_async(audio_finished);
+        }
+    }
+);
+
+fn audio_finished() {
+    playback_changed();
+    let page = PREVIEW.with(|slot| {
+        let slot = slot.borrow();
+        let preview = slot.as_ref()?;
+        if unsafe { preview.audio.isPlaying() } {
+            return None;
+        }
+        preview.page.upgrade()
+    });
+    if let Some(page) = page {
+        redraw(&page);
+    }
+}
+
+fn playback_changed() {
+    crate::tabs::emit(crate::shell::ShellEvent::DubChanged);
+}
+
+fn request_play(audio: &Retained<AVAudioPlayer>) {
+    crate::tabs::emit(crate::shell::ShellEvent::PlayDub(audio.clone()));
+}
+
+pub(crate) fn start_if_current(audio: &AVAudioPlayer, suspend_radio: impl FnOnce()) {
+    let preview = PREVIEW.with(|slot| {
+        let slot = slot.borrow();
+        let preview = slot.as_ref()?;
+        std::ptr::eq(&*preview.audio, audio).then(|| preview.page.clone())
+    });
+    let in_reader = with_player(|bar| {
+        bar.audio
+            .as_ref()
+            .is_some_and(|player| std::ptr::eq(&**player, audio))
+    })
+    .unwrap_or(false);
+    if preview.is_none() && !in_reader {
+        return;
+    }
+    suspend_radio();
+    let _ = unsafe { audio.play() };
+    if in_reader {
+        with_player(|bar| show_time(bar));
+    }
+    if let Some(page) = preview.and_then(|page| page.upgrade()) {
+        redraw(&page);
+    }
+}
+
+pub(crate) fn is_playing() -> bool {
+    PREVIEW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|preview| unsafe { preview.audio.isPlaying() })
+    }) || with_player(|bar| {
+        bar.audio
+            .as_ref()
+            .is_some_and(|audio| unsafe { audio.isPlaying() })
+    })
+    .unwrap_or(false)
+}
+
 /// 播放类别：静音开关打开时也有声音，配音是用户自己点的。
-fn play_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
+fn prepare_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
     unsafe {
         let session = AVAudioSession::sharedInstance();
         if let Some(category) = AVAudioSessionCategoryPlayback {
@@ -1016,8 +1117,9 @@ fn play_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
         let _ = session.setActive_error(true);
         let data = NSData::with_bytes(bytes);
         let player = AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &data).ok()?;
-        player.prepareToPlay();
-        player.play().then_some(player)
+        AUDIO_DELEGATE
+            .with(|delegate| player.setDelegate(Some(ProtocolObject::from_ref(&**delegate))));
+        player.prepareToPlay().then_some(player)
     }
 }
 
@@ -1371,6 +1473,7 @@ pub(crate) fn show_progress(voice_name: &str, scene: bool, stage: Stage) {
     with_player(|player| {
         if let Some(audio) = player.audio.take() {
             unsafe { audio.stop() };
+            playback_changed();
         }
         player
             .title
@@ -1438,7 +1541,7 @@ pub(crate) fn play(voice_name: &str, scene: bool, audio: &Path) -> bool {
     stop_preview();
     let Some(player) = std::fs::read(audio)
         .ok()
-        .and_then(|bytes| play_audio(&bytes))
+        .and_then(|bytes| prepare_audio(&bytes))
     else {
         close();
         if let Some(root) = crate::native::root_controller() {
@@ -1454,6 +1557,7 @@ pub(crate) fn play(voice_name: &str, scene: bool, audio: &Path) -> bool {
         unsafe { player.stop() };
         return false;
     }
+    request_play(&player);
     with_player(|bar| {
         if let Some(previous) = bar.audio.replace(player) {
             unsafe { previous.stop() };
@@ -1477,9 +1581,10 @@ pub(crate) fn toggle_playback() {
         unsafe {
             if audio.isPlaying() {
                 audio.pause();
+                playback_changed();
             } else {
                 stop_preview();
-                audio.play();
+                request_play(audio);
             }
         }
         show_time(player);
@@ -1548,6 +1653,7 @@ pub(crate) fn close() {
     };
     if let Some(audio) = &player.audio {
         unsafe { audio.stop() };
+        playback_changed();
     }
     player.bar.removeFromSuperview();
 }

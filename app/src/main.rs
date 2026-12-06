@@ -21,6 +21,8 @@ mod native;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod pdf;
 #[cfg(target_os = "ios")]
+mod radio;
+#[cfg(target_os = "ios")]
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod store;
 // 阅读界面的按钮、菜单、面板都是 UIKit 视图（native.rs），Mac 上的调试窗口里没有它们，

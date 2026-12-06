@@ -29,7 +29,7 @@ use objc2_ui_kit::{
 };
 
 use super::*;
-use crate::appearance::Interface;
+use crate::appearance::{Interface, RadioMotion};
 use crate::localization::Language;
 use crate::native::{field_text, set_text_input_trait};
 
@@ -802,6 +802,26 @@ fn appearance_page(owner: &UIViewController) {
         let card = vertical(0.0, mtm);
         card.addArrangedSubview(&padded(&choices, insets(22.0, 28.0, 20.0, 28.0)));
         content.addArrangedSubview(&section(&tr("Mode"), &[card.into_super()], mtm));
+        let current_motion = RadioMotion::stored();
+        let motion = RadioMotion::ALL.map(|choice| {
+            let again = again.clone();
+            crate::dubbing::choice_row(
+                &tr(choice.name()),
+                None,
+                choice == current_motion,
+                mtm,
+                move || {
+                    choice.save();
+                    crate::tabs::emit(crate::shell::ShellEvent::Radio(
+                        crate::radio::Event::MotionChanged,
+                    ));
+                    if let Some(render) = again.borrow().as_ref() {
+                        render();
+                    }
+                },
+            )
+        });
+        content.addArrangedSubview(&section(&tr("FM Motion"), &motion, mtm));
     }));
     if let Some(render) = render.borrow().as_ref() {
         render();
