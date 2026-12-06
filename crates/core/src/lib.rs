@@ -8,3 +8,4 @@ pub mod search;
 pub mod selection;
 pub mod store;
 pub mod typeset;
+pub mod websdr;

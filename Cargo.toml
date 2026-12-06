@@ -9,7 +9,7 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
-lectio_core = { path = "crates/core" }
+lectio_core = { package = "lectio-core", path = "crates/core" }
 anyhow = "1.0.104"
 quick-xml = { version = "0.37", features = ["escape-html"] }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }

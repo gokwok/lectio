@@ -1,5 +1,5 @@
 [package]
-name = "lectio_core"
+name = "lectio-core"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -20,6 +20,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile = "3.27"
+# The receiver uses plain WebSocket. Keep the synchronous handshake without TLS or an async runtime.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 ureq.workspace = true
