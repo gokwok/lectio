@@ -42,7 +42,21 @@ use super::{Event, Snapshot, Status, emit};
 const LAST_STATION: &str = "LectioRadioLastStation";
 /// 盘心外圈的直径和书脊的长度，按 S 算。
 const HUB: f64 = 0.25;
+/// 书脊端头露出的 CD 边：那张小盘的半径和露出来的长度，按书脊厚度算。
+/// 半径比书脊的半厚小一点，小盘就整个藏在胶囊端头后面，只露出端头外的一弯。
+const EDGE: f64 = 0.46;
+const PEEK: f64 = 0.2;
 const SPINE: f64 = 0.95;
+
+/// 在播时封面剩下的不透明度：再低标题就认不出了。
+const SLEEVE: f64 = 0.28;
+/// CD 转一圈的秒数。CD 机惬意地转，不按真 CD 的转速。
+const PLAYING_TURN: f64 = 2.6;
+const CONNECTING_TURN: f64 = 9.0;
+/// 书脊端头露出的那弯 CD 边的反光，在播时一圈的秒数。
+const EDGE_TURN: f64 = 18.0;
+/// 封面变透明和恢复：临界阻尼，response 0.75 秒，约 0.8 秒走完。
+const GLASS: (f64, f64) = (70.2, 16.8);
 
 /// 焦点弹簧：(刚度, 阻尼)，质量 1。
 /// 松手后近距离落位：response 0.5、ζ 0.9，慢慢靠上去，不过冲。
@@ -397,6 +411,95 @@ fn case_images(side: f64, vertical: bool) -> [Retained<UIImage>; 3] {
     [shell, caps, case]
 }
 
+/// CD 的颜色：银底上叠一层彩虹，随角度变。反光固定在盒子上，所以这张图不转。
+fn sheen(angle: f64) -> Retained<UIColor> {
+    let silver = 0.80 + 0.10 * (2.0 * angle + 0.6).cos();
+    let hue = (2.0 * angle / (2.0 * PI) + 0.15).rem_euclid(1.0);
+    let strength = 0.26 + 0.22 * (2.0 * angle - 0.4).cos().powi(2);
+    let channel = |k: f64| {
+        let rainbow = 0.5 + 0.5 * (2.0 * PI * (hue + k / 3.0)).cos();
+        silver * (1.0 - strength) + rainbow * strength
+    };
+    UIColor::colorWithRed_green_blue_alpha(channel(0.0), channel(1.0), channel(2.0), 1.0)
+}
+
+/// 一圈扇形拼成的环，`inner` 为 0 时是整块圆盘。
+fn ring_of_sheen(center: CGPoint, inner: f64, outer: f64) {
+    let wedges = 180;
+    for wedge in 0..wedges {
+        let from = 2.0 * PI * f64::from(wedge) / f64::from(wedges);
+        let to = 2.0 * PI * f64::from(wedge + 1) / f64::from(wedges) + 0.004;
+        let path = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
+            center, outer, from, to, true,
+        );
+        if inner > 0.0 {
+            path.addArcWithCenter_radius_startAngle_endAngle_clockwise(
+                center, inner, to, from, false,
+            );
+        } else {
+            path.addLineToPoint(center);
+        }
+        path.closePath();
+        sheen((from + to) / 2.0).setFill();
+        path.fill();
+    }
+}
+
+fn circle(center: CGPoint, radius: f64, width: f64, color: &UIColor) {
+    let path = UIBezierPath::bezierPathWithOvalInRect(rect(
+        center.x - radius,
+        center.y - radius,
+        2.0 * radius,
+        2.0 * radius,
+    ));
+    path.setLineWidth(width);
+    color.setStroke();
+    path.stroke();
+}
+
+/// 盒里那张 CD 的固定部分（`face`，直径 0.9S）和书脊端头露出的 CD 边（`rim`，直径 `edge`）。
+/// `face` 是外圈带彩虹反光的银边和中孔外的一圈透明环，中间盘标的位置留空，盘标在下面转。
+fn disc_images(side: f64, edge: f64) -> [Retained<UIImage>; 2] {
+    let size = 0.9 * side;
+    let face = render(CGSize::new(size, size), move || {
+        let radius = size / 2.0;
+        let center = CGPoint::new(radius, radius);
+        ring_of_sheen(center, 0.93 * radius, radius);
+        circle(
+            center,
+            radius - 0.5,
+            1.0,
+            &UIColor::colorWithWhite_alpha(0.35, 0.9),
+        );
+        circle(center, 0.93 * radius, 0.75, &white(0.45));
+        // 透明环：透出深色盒底，带一点塑料的雾。盘心轴盖住 0.28 以内。
+        let clear = 0.37 * radius;
+        black(0.62).setFill();
+        UIBezierPath::bezierPathWithOvalInRect(rect(
+            radius - clear,
+            radius - clear,
+            2.0 * clear,
+            2.0 * clear,
+        ))
+        .fill();
+        circle(center, clear, 1.0, &white(0.30));
+        circle(center, 0.32 * radius, 0.75, &white(0.16));
+    });
+    let rim = render(CGSize::new(edge, edge), move || {
+        let radius = edge / 2.0;
+        let center = CGPoint::new(radius, radius);
+        ring_of_sheen(center, 0.0, radius);
+        circle(
+            center,
+            radius - 0.5,
+            1.0,
+            &UIColor::colorWithWhite_alpha(0.35, 0.9),
+        );
+        circle(center, 0.9 * radius, 0.75, &white(0.5));
+    });
+    [face, rim]
+}
+
 fn set_text(label: &UILabel, text: &str, size: f64, kern: f64, paper: &UIColor) {
     let font = UIFont::monospacedSystemFontOfSize_weight(size, unsafe { UIFontWeightMedium });
     // 书脊横跨封面的亮处和暗处，paper 色正是封面最亮的那层，在亮处会糊掉；书脊改用白字加阴影。阴影烘进文字位图，拖动时不另算。
@@ -468,6 +571,15 @@ impl Disc {
 
         let content = UIView::new(mtm);
         content.setUserInteractionEnabled(false);
+        // 盒底：封面变透明时，CD 的透明环里透出它。用台的 ink 色压暗。
+        let ink = station.cover.ink;
+        let channel = |shift: u32| 0.45 * f64::from((ink >> shift) & 0xFF) / 255.0;
+        content.setBackgroundColor(Some(&UIColor::colorWithRed_green_blue_alpha(
+            channel(16),
+            channel(8),
+            channel(0),
+            1.0,
+        )));
         let art = cover_art(station, mtm);
         let cover = cover_image(station, mtm);
         let [shell, caps, case] = [(); 3].map(|_| UIImageView::new(mtm));
@@ -660,6 +772,59 @@ impl Disc {
     }
 }
 
+/// 正在播的那张盒子里的 CD，以及刚切走、封面还在恢复不透明的那张。只给这一两张建，不给 69 张都建。
+struct Platter {
+    index: usize,
+    /// 盘标，转的只有它。`Painted` 和 `Remote`/`Glow` 用不带字的底图（没画好先是 ink 色），`Bundled` 用带字的整张。
+    label: Retained<UIImageView>,
+    face: Retained<UIImageView>,
+    /// 收成书脊时从书脊长边那头露出的一弯 CD 边。在 shelf 里、按钮下面：按钮会裁掉超出边界的内容。
+    edge: Retained<UIImageView>,
+}
+
+impl Platter {
+    fn new(index: usize, disc: &Disc, shelf: &UIView) -> Self {
+        let mtm = disc.content.mtm();
+        let label = cover_art(disc.station, mtm).unwrap_or_else(|| cover_image(disc.station, mtm));
+        label.layer().setMasksToBounds(true);
+        let face = UIImageView::new(mtm);
+        let edge = UIImageView::new(mtm);
+        edge.setUserInteractionEnabled(false);
+        disc.content.insertSubview_atIndex(&face, 0);
+        disc.content.insertSubview_atIndex(&label, 0);
+        shelf.insertSubview_belowSubview(&edge, &disc.shadow);
+        Self {
+            index,
+            label,
+            face,
+            edge,
+        }
+    }
+
+    fn shape(&self, geometry: Geometry, images: &[Retained<UIImage>; 2]) {
+        let side = geometry.side;
+        let center = CGPoint::new(side / 2.0, side / 2.0);
+        let disc = 0.9 * side;
+        self.face.setBounds(rect(0.0, 0.0, disc, disc));
+        self.face.setCenter(center);
+        self.face.setImage(Some(&images[0]));
+        // 盘标比银边内沿大一点，边缘压在银边下面。
+        let label = 0.95 * disc;
+        self.label.setBounds(rect(0.0, 0.0, label, label));
+        self.label.setCenter(center);
+        self.label.layer().setCornerRadius(label / 2.0);
+        let edge = 2.0 * EDGE * geometry.thickness;
+        self.edge.setBounds(rect(0.0, 0.0, edge, edge));
+        self.edge.setImage(Some(&images[1]));
+    }
+
+    fn remove(&self) {
+        self.label.removeFromSuperview();
+        self.face.removeFromSuperview();
+        self.edge.removeFromSuperview();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Intro {
     /// 等第一帧拿到版面再开始计时。
@@ -699,6 +864,8 @@ struct Model {
     snapshot: Option<Snapshot>,
     /// 现在转着的那张和它的角速度（弧度每秒）。
     spin: Option<(usize, f64)>,
+    /// 每张封面的透明度（0 不透明，1 透明塑料）和它的速度，在显示链接里积分。
+    glass: Vec<(f64, f64)>,
 }
 
 pub struct StageState {
@@ -707,6 +874,8 @@ pub struct StageState {
     /// 长条两端的渐隐遮罩，只在放不下时挂到 shelf 上。
     fade: Retained<CAGradientLayer>,
     discs: Vec<Disc>,
+    platters: RefCell<Vec<Platter>>,
+    disc_images: RefCell<Option<[Retained<UIImage>; 2]>>,
     geometry: Cell<Option<Geometry>>,
     model: RefCell<Model>,
     link: RefCell<Option<Retained<CADisplayLink>>>,
@@ -798,11 +967,14 @@ pub fn page(
                 .position(|station| Some(station.id) == last.as_deref())
         })
         .unwrap_or(0) as f64;
+    let count = stations.len();
     let stage = DiscStage::alloc(mtm).set_ivars(StageState {
         stations,
         shelf,
         fade,
         discs,
+        platters: RefCell::new(Vec::new()),
+        disc_images: RefCell::new(None),
         geometry: Cell::new(None),
         model: RefCell::new(Model {
             focus,
@@ -819,6 +991,7 @@ pub fn page(
             last_frame: 0.0,
             snapshot: None,
             spin: None,
+            glass: vec![(0.0, 0.0); count],
         }),
         link: RefCell::new(None),
         observer: RefCell::new(None),
@@ -981,6 +1154,11 @@ impl DiscStage {
             for disc in &self.ivars().discs {
                 disc.shape(geometry.side, &images);
             }
+            let images = disc_images(geometry.side, 2.0 * EDGE * geometry.thickness);
+            for platter in self.ivars().platters.borrow().iter() {
+                platter.shape(geometry, &images);
+            }
+            self.ivars().disc_images.replace(Some(images));
         }
         self.lay_out();
     }
@@ -1122,6 +1300,47 @@ impl DiscStage {
             }
             None => {}
         }
+        let reduce = UIAccessibilityIsReduceMotionEnabled();
+        let current = model.snapshot.as_ref().map(|snapshot| {
+            (
+                station_index(&self.ivars().stations, snapshot.station),
+                snapshot.status,
+            )
+        });
+        for index in 0..model.glass.len() {
+            let target = match current {
+                Some((playing, Status::Playing)) if playing == index => 1.0,
+                Some((playing, Status::Connecting)) if playing == index => 0.5,
+                _ => 0.0,
+            };
+            let (value, velocity) = model.glass[index];
+            if value == target && velocity == 0.0 {
+                continue;
+            }
+            // 减弱动态效果时直接线性淡入淡出，0.3 秒。
+            let (value, velocity) = if reduce {
+                let step = dt / 0.3;
+                (value + (target - value).clamp(-step, step), 0.0)
+            } else {
+                spring_step(value, velocity, target, GLASS, dt)
+            };
+            model.glass[index] = if settled(value, velocity, target) {
+                (target, 0.0)
+            } else {
+                animating = true;
+                (value, velocity)
+            };
+        }
+        // 切走的那张封面恢复不透明以后，它的 CD 就不要了。
+        let glass = &model.glass;
+        self.ivars().platters.borrow_mut().retain(|platter| {
+            let keep = current.is_some_and(|(playing, _)| playing == platter.index)
+                || glass[platter.index] != (0.0, 0.0);
+            if !keep {
+                platter.remove();
+            }
+            keep
+        });
         if let Some((target, constants)) = model.spring {
             let (focus, velocity) = spring_step(model.focus, model.velocity, target, constants, dt);
             // 看起来已经停在那张上就打触感，不等弹簧的长尾巴收完（甩出去的弹簧最后 0.02 张还要走近一秒）。
@@ -1394,8 +1613,8 @@ impl DiscStage {
         });
     }
 
-    /// 盘心和反光的旋转、书脊上的均衡条，按 Snapshot 挂上去。系统在进后台、离开窗口时会移除动画，
-    /// 所以出现时、回前台时和每次更新都来对一遍。
+    /// CD 的旋转、书脊上的均衡条，按 Snapshot 挂上去。系统在进后台、离开窗口时会移除动画，
+    /// 所以出现时、回前台时和每次更新都来对一遍。封面的透明度在显示链接里跟着走。
     fn apply_motion(&self) {
         let reduce = UIAccessibilityIsReduceMotionEnabled();
         let (snapshot, applied) = {
@@ -1405,8 +1624,8 @@ impl DiscStage {
         let desired = snapshot.as_ref().map(|snapshot| {
             let speed = match snapshot.status {
                 _ if reduce => 0.0,
-                Status::Connecting => 2.0 * PI / 5.4,
-                Status::Playing => 2.0 * PI / 1.8,
+                Status::Connecting => 2.0 * PI / CONNECTING_TURN,
+                Status::Playing => 2.0 * PI / PLAYING_TURN,
                 Status::Paused | Status::Interrupted => 0.0,
             };
             (
@@ -1415,40 +1634,69 @@ impl DiscStage {
             )
         });
         let discs = &self.ivars().discs;
+        if let Some((index, _)) = desired
+            && !self
+                .ivars()
+                .platters
+                .borrow()
+                .iter()
+                .any(|platter| platter.index == index)
+        {
+            let platter = Platter::new(index, &discs[index], &self.ivars().shelf);
+            if let (Some(geometry), Some(images)) = (
+                self.ivars().geometry.get(),
+                self.ivars().disc_images.borrow().as_ref(),
+            ) {
+                platter.shape(geometry, images);
+            }
+            self.ivars().platters.borrow_mut().push(platter);
+        }
+        // 盘标停下时滑一段；书脊端头那弯 CD 边的反光只在播放时慢慢流动。
+        let spin = |index: usize, from: f64, to: f64| {
+            let edge = |speed: f64| {
+                if speed >= 2.0 * PI / PLAYING_TURN {
+                    2.0 * PI / EDGE_TURN
+                } else {
+                    0.0
+                }
+            };
+            for platter in self.ivars().platters.borrow().iter() {
+                if platter.index == index {
+                    turn(&platter.label.layer(), from, to, true);
+                    turn(&platter.edge.layer(), edge(from), edge(to), false);
+                }
+            }
+        };
         match (applied, desired) {
             (Some((old, from)), Some((index, to))) if old == index => {
                 let missing = to > 0.0
-                    && unsafe {
-                        discs[index]
-                            .hub
-                            .animationForKey(&NSString::from_str("spin"))
-                    }
-                    .is_none();
+                    && self.ivars().platters.borrow().iter().any(|platter| {
+                        platter.index == index
+                            && unsafe {
+                                platter
+                                    .label
+                                    .layer()
+                                    .animationForKey(&NSString::from_str("spin"))
+                            }
+                            .is_none()
+                    });
                 if from != to {
-                    turn(&discs[index].hub, from, to, true);
-                    turn(
-                        &discs[index].glare,
-                        glare_speed(from),
-                        glare_speed(to),
-                        false,
-                    );
+                    spin(index, from, to);
                 } else if missing {
-                    turn(&discs[index].hub, to, to, true);
-                    turn(&discs[index].glare, glare_speed(to), glare_speed(to), false);
+                    spin(index, to, to);
                 }
             }
             _ => {
                 if let Some((old, from)) = applied {
-                    turn(&discs[old].hub, from, 0.0, true);
-                    turn(&discs[old].glare, glare_speed(from), 0.0, false);
+                    spin(old, from, 0.0);
                 }
                 if let Some((index, to)) = desired {
-                    turn(&discs[index].hub, 0.0, to, true);
-                    turn(&discs[index].glare, 0.0, glare_speed(to), false);
+                    spin(index, 0.0, to);
                 }
             }
         }
         self.ivars().model.borrow_mut().spin = desired;
+        self.wake();
         let dancing = snapshot.as_ref().and_then(|snapshot| {
             (snapshot.status == Status::Playing && !reduce)
                 .then(|| station_index(&self.ivars().stations, snapshot.station))
@@ -1481,8 +1729,12 @@ impl DiscStage {
         let Some(geometry) = self.ivars().geometry.get() else {
             return;
         };
-        let (focus, opening, intro, on_air, front) = {
+        let (focus, opening, intro, on_air, current, front) = {
             let model = self.ivars().model.borrow();
+            let current = model
+                .snapshot
+                .as_ref()
+                .map(|snapshot| station_index(&self.ivars().stations, snapshot.station));
             let on_air = model.snapshot.as_ref().and_then(|snapshot| {
                 matches!(snapshot.status, Status::Playing | Status::Connecting)
                     .then(|| station_index(&self.ivars().stations, snapshot.station))
@@ -1494,8 +1746,23 @@ impl DiscStage {
                 }
                 None => None,
             };
-            (model.focus, model.opening, intro, on_air, model.front)
+            (
+                model.focus,
+                model.opening,
+                intro,
+                on_air,
+                current,
+                model.front,
+            )
         };
+        let glass: Vec<f64> = self
+            .ivars()
+            .model
+            .borrow()
+            .glass
+            .iter()
+            .map(|&(value, _)| value)
+            .collect();
         let Geometry {
             vertical,
             side,
@@ -1665,8 +1932,37 @@ impl DiscStage {
                 }
             });
             disc.spine.setAlpha(1.0 - smoothstep(0.0, 0.4, open));
-            if disc.art.is_some() {
-                disc.cover.setAlpha(smoothstep(0.2, 0.75, open));
+            // 在播时封面变成透明塑料，露出盒里的 CD；盒子开到差不多才开始变，收起时先变回不透明。
+            let clear = glass[index] * smoothstep(0.6, 1.0, open);
+            let sleeve = 1.0 - (1.0 - SLEEVE) * clear;
+            if let Some(art) = &disc.art {
+                art.setAlpha(1.0 - clear);
+                disc.cover.setAlpha(smoothstep(0.2, 0.75, open) * sleeve);
+            } else {
+                disc.cover.setAlpha(sleeve);
+            }
+            for platter in self.ivars().platters.borrow().iter() {
+                if platter.index != index {
+                    continue;
+                }
+                platter.label.setHidden(clear <= 0.0);
+                platter.face.setHidden(clear <= 0.0);
+                // 书脊端头那弯 CD 边：书脊长边的末端（竖排在右，横排在下）往外露 PEEK 倍书脊厚。
+                let reach = cross / 2.0 - thickness / 2.0 + PEEK * thickness;
+                platter.edge.setCenter(if vertical {
+                    CGPoint::new(middle + reach, along)
+                } else {
+                    CGPoint::new(along, middle + reach)
+                });
+                // 暂停时也露着，只是不转；切走的那张随封面恢复一起淡出。
+                let present = if current == Some(index) {
+                    1.0
+                } else {
+                    (2.0 * glass[index]).min(1.0)
+                };
+                platter
+                    .edge
+                    .setAlpha((1.0 - smoothstep(0.0, 0.5, open)) * present * alpha);
             }
             let playing = on_air == Some(index);
             // 台名从盘心边上往后排，正在播的均衡条在盘心另一边。
@@ -1686,10 +1982,6 @@ impl DiscStage {
         }
         CATransaction::commit();
     }
-}
-
-fn glare_speed(hub: f64) -> f64 {
-    if hub > 0.0 { 2.0 * PI / 12.0 } else { 0.0 }
 }
 
 fn angle_of(layer: &CALayer) -> f64 {
