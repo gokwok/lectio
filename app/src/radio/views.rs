@@ -853,7 +853,7 @@ impl Views {
                 self.discs.replace(None);
                 station_list(mtm)
             }
-            RadioStyle::Discs => {
+            RadioStyle::CdPlayer => {
                 let stations = STATIONS.iter().collect();
                 let (controller, stage) = super::disc::page(stations, snapshot, mtm);
                 self.discs.replace(Some(stage));

@@ -43,7 +43,7 @@ mod websdr;
 #[derive(Clone, Debug)]
 pub enum Event {
     Select(&'static Station),
-    /// 唱片页点开的台：和 Select 一样开播，只是不弹播放页。
+    /// CD机页点开的台：和 Select 一样开播，只是不弹播放页。
     Play(&'static Station),
     ShowPlayer,
     Toggle,
