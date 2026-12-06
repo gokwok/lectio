@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use block2::RcBlock;
@@ -7,17 +8,17 @@ use lectio_core::radio::{Group, STATIONS, Station};
 use objc2::rc::{Retained, Weak};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSNumber, NSString};
+use objc2_foundation::{NSArray, NSNumber, NSString};
 use objc2_quartz_core::{
     CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
 };
 use objc2_ui_kit::{
     NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIsReduceMotionEnabled, UIButton, UIColor, UIControlContentHorizontalAlignment,
-    UIControlEvents, UIControlState, UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold,
-    UILabel, UILayoutPriorityDefaultHigh, UIModalPresentationStyle, UIScrollView,
-    UIScrollViewContentInsetAdjustmentBehavior, UIStackViewAlignment, UITabAccessory,
-    UITabBarController, UIView, UIViewController,
+    UIAccessibilityIsReduceMotionEnabled, UIAction, UIButton, UIColor,
+    UIControlContentHorizontalAlignment, UIControlEvents, UIControlState, UIFontWeightBold,
+    UIFontWeightRegular, UIFontWeightSemibold, UILabel, UILayoutPriorityDefaultHigh, UIMenu,
+    UIModalPresentationStyle, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
+    UIStackViewAlignment, UITabAccessory, UITabBarController, UIView, UIViewController,
 };
 
 use crate::appearance::RadioMotion;
@@ -210,6 +211,23 @@ impl MiniPlayer {
             &action(|| emit(Event::ShowPlayer), mtm),
             UIControlEvents::TouchUpInside,
         );
+        // 照 Apple 图书：点迷你条打开播放页，长按出菜单关掉播放器。
+        let close = RcBlock::new(|_: NonNull<UIAction>| emit(Event::Close));
+        let close = unsafe {
+            UIAction::actionWithTitle_image_identifier_handler(
+                &NSString::from_str(&tr("Close Audio Player")),
+                symbol("xmark.circle", 0.0).as_deref(),
+                None,
+                RcBlock::as_ptr(&close),
+                mtm,
+            )
+        };
+        let menu = UIMenu::menuWithChildren(
+            &NSArray::from_retained_slice(&[Retained::into_super(close)]),
+            mtm,
+        );
+        title.setMenu(Some(&menu));
+        title.setShowsMenuAsPrimaryAction(false);
         let toggle = UIButton::new(mtm);
         unsafe { toggle.setTintColor(Some(&UIColor::labelColor())) };
         toggle.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -530,6 +548,17 @@ impl Views {
             } else {
                 *sheet = None;
             }
+        }
+    }
+
+    pub fn close(&self, tabs: &UITabBarController) {
+        tabs.setBottomAccessory_animated(None, true);
+        if let Some(player) = self.sheet.borrow_mut().take()
+            && player.controller.presentingViewController().is_some()
+        {
+            player
+                .controller
+                .dismissViewControllerAnimated_completion(true, None);
         }
     }
 

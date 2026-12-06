@@ -697,6 +697,17 @@ pub(crate) fn update_radio(snapshot: &RadioSnapshot) {
     }
 }
 
+pub(crate) fn close_radio() {
+    let views = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.tabs.clone(), views.radio.clone()))
+    });
+    if let Some((tabs, radio)) = views {
+        radio.close(&tabs);
+    }
+}
+
 pub(crate) fn show_radio(snapshot: &RadioSnapshot) {
     let radio = VIEWS.with(|views| {
         let views = views.borrow();

@@ -231,6 +231,9 @@ impl Shell {
                 let before = self.radio.snapshot().cloned();
                 self.radio.handle(event, cx);
                 self.radio_updated(before.as_ref());
+                if before.is_some() && self.radio.snapshot().is_none() {
+                    crate::tabs::close_radio();
+                }
                 if let Some(snapshot) = self.radio.snapshot() {
                     if show {
                         crate::tabs::show_radio(snapshot);

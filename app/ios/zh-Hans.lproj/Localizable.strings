@@ -459,6 +459,7 @@
 "Lectio’s own pages switch right away. Photos, the keyboard and other system screens switch the next time you open Lectio." = "Lectio 自己的页面马上换。相册、键盘这些系统界面，下次打开 Lectio 时换。"; /* lectio-only */
 
 "FM" = "FM";
+"Close Audio Player" = "关闭音频播放器";
 "Atmosphere" = "氛围";
 "Night" = "暗夜";
 "Signals" = "信号";

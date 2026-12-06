@@ -43,6 +43,7 @@ pub enum Event {
     ShowPlayer,
     Toggle,
     SetPlaying(bool),
+    Close,
     MotionChanged,
     ItemEnded { item: u64, finished: bool },
     Metadata { item: u64, title: Option<String> },
@@ -130,6 +131,7 @@ impl Radio {
                 }
             }
             Event::SetPlaying(playing) => self.set_playing(playing, cx),
+            Event::Close => self.close(),
             Event::ItemEnded { item, finished } if item == self.item => {
                 self.finish_item(finished);
             }
@@ -210,6 +212,24 @@ impl Radio {
         self.snapshot
             .as_ref()
             .is_some_and(|snapshot| matches!(snapshot.station.source, Source::Archive(_)))
+    }
+
+    /// 长按迷你条选「关闭音频播放器」：停播、忘掉这个台，锁屏卡片和迷你条一起收掉。
+    fn close(&mut self) {
+        self.clear_item();
+        self.selection += 1;
+        self.snapshot = None;
+        self.loading = false;
+        self.urls.clear();
+        self.pending.clear();
+        self.last_url = None;
+        self.clock = None;
+        unsafe {
+            for (command, token) in self.commands.drain(..) {
+                command.removeTarget(Some(&token));
+            }
+            MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(None);
+        }
     }
 
     fn clear_item(&mut self) {
