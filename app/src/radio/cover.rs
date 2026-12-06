@@ -21,7 +21,7 @@ use objc2_ui_kit::{
 use crate::native::serif_font;
 
 /// 改了版式或配色就换版本号，旧缓存自然作废。
-const VERSION: &str = "a2";
+const VERSION: &str = "a3";
 /// 封面按 342pt 排字：3 倍屏上约 1024 像素，迷你条和播放页的大封面都够清楚。
 const SIDE: f64 = 342.0;
 const PIXELS: u32 = 1024;
@@ -29,6 +29,8 @@ const PIXELS: u32 = 1024;
 thread_local! {
     /// 正在后台画的台，和画好以后要换上封面的视图。
     static WAITING: RefCell<HashMap<&'static str, Vec<Weak<UIImageView>>>> = RefCell::new(HashMap::new());
+    /// 等着换上不带字底图的视图（CD 机的书脊）。底图和封面在同一次后台绘制里出来。
+    static ART_WAITING: RefCell<HashMap<&'static str, Vec<Weak<UIImageView>>>> = RefCell::new(HashMap::new());
 }
 
 /// 一张封面：画过的直接从缓存读；没画过先铺墨色，后台画好再换上。
@@ -74,8 +76,28 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
                 image::ExtendedColorType::Rgba8,
             )
             .is_ok();
+            if ok {
+                let path = art_path(station);
+                if let Some(folder) = path.parent() {
+                    let _ = std::fs::create_dir_all(folder);
+                }
+                let _ = std::fs::write(path, &png);
+            }
             DispatchQueue::main().exec_async(move || {
                 let views = WAITING.with(|waiting| waiting.borrow_mut().remove(station.id));
+                let art_views = ART_WAITING.with(|waiting| waiting.borrow_mut().remove(station.id));
+                if let Some(art) = ok
+                    .then(|| UIImage::imageWithData(&NSData::with_bytes(&png)))
+                    .flatten()
+                {
+                    for view in art_views
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|view| view.load())
+                    {
+                        view.setImage(Some(&art));
+                    }
+                }
                 let Some(image) = ok.then(|| typeset(station, &png)).flatten() else {
                     return;
                 };
@@ -86,6 +108,35 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
         });
     }
     view
+}
+
+/// 封面不带字的底图：CD 机的书脊只露出封面中间一条，排好的小字会被切成半截。
+/// 自带插图的台字是印在图上的，只能给整张。没画过时先铺墨色，等 `cover_image` 触发的后台绘制画好再换上。
+pub(super) fn cover_art(
+    station: &'static Station,
+    mtm: MainThreadMarker,
+) -> Option<Retained<UIImageView>> {
+    if station.cover.art == CoverArt::Bundled {
+        return None;
+    }
+    let view = UIImageView::new(mtm);
+    view.setContentMode(UIViewContentMode::ScaleAspectFill);
+    view.setClipsToBounds(true);
+    view.setBackgroundColor(Some(&color(station.cover.ink)));
+    if let Some(image) =
+        UIImage::imageWithContentsOfFile(&NSString::from_str(&art_path(station).to_string_lossy()))
+    {
+        view.setImage(Some(&image));
+    } else {
+        ART_WAITING.with(|waiting| {
+            waiting
+                .borrow_mut()
+                .entry(station.id)
+                .or_default()
+                .push(Weak::from_retained(&view))
+        });
+    }
+    Some(view)
 }
 
 /// 在底图上排字，存进缓存。
@@ -191,6 +242,10 @@ pub(super) fn attributed(
 pub(super) fn color(rgb: u32) -> Retained<UIColor> {
     let channel = |shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
     UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+}
+
+fn art_path(station: &Station) -> PathBuf {
+    cache_path(station).with_extension("art.png")
 }
 
 fn cache_path(station: &Station) -> PathBuf {

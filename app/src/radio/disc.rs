@@ -35,7 +35,7 @@ use objc2_ui_kit::{
 use crate::localization::tr;
 use crate::native::action;
 
-use super::cover::{attributed, color, cover_image};
+use super::cover::{attributed, color, cover_art, cover_image};
 use super::views::{spring, status_message};
 use super::{Event, Snapshot, Status, emit};
 
@@ -348,8 +348,8 @@ fn set_text(label: &UILabel, text: &str, size: f64, kern: f64, paper: &UIColor) 
     ));
     let shadow = objc2_ui_kit::NSShadow::new();
     shadow.setShadowOffset(CGSize::new(0.0, 0.5));
-    shadow.setShadowBlurRadius(3.0);
-    let ink = UIColor::colorWithWhite_alpha(0.0, 0.5);
+    shadow.setShadowBlurRadius(4.0);
+    let ink = UIColor::colorWithWhite_alpha(0.0, 0.8);
     // SAFETY: NSShadow 的 shadowColor 在 UIKit 里是 UIColor；属性值是 NSShadow。
     unsafe {
         shadow.setShadowColor(Some(&ink));
@@ -369,6 +369,8 @@ struct Disc {
     button: Retained<UIButton>,
     shadow: Retained<UIView>,
     content: Retained<UIView>,
+    /// 不带字的底图，书脊上露的是它；封面的字随展开淡入。自带插图的台没有它。
+    art: Option<Retained<UIImageView>>,
     cover: Retained<UIImageView>,
     shell: Retained<UIImageView>,
     glare: Retained<CAGradientLayer>,
@@ -378,6 +380,8 @@ struct Disc {
     dots: [Retained<CALayer>; 4],
     status: Retained<UILabel>,
     spine: Retained<UIView>,
+    /// 书脊两条长边的圆柱暗影：像参考里切片的弧面，也盖住封面小字被切剩的半截。
+    shade: Retained<CAGradientLayer>,
     name: Retained<UILabel>,
     bars: Retained<UIView>,
 }
@@ -403,8 +407,12 @@ impl Disc {
 
         let content = UIView::new(mtm);
         content.setUserInteractionEnabled(false);
+        let art = cover_art(station, mtm);
         let cover = cover_image(station, mtm);
         let shell = UIImageView::new(mtm);
+        if let Some(art) = &art {
+            content.addSubview(art);
+        }
         content.addSubview(&cover);
         content.addSubview(&shell);
 
@@ -454,6 +462,22 @@ impl Disc {
 
         let spine = UIView::new(mtm);
         spine.setUserInteractionEnabled(false);
+        let shade = CAGradientLayer::new();
+        unsafe {
+            shade.setColors(Some(&cg_colors(&[
+                UIColor::colorWithWhite_alpha(0.0, 0.8),
+                UIColor::colorWithWhite_alpha(0.0, 0.0),
+                UIColor::colorWithWhite_alpha(0.0, 0.0),
+                UIColor::colorWithWhite_alpha(0.0, 0.8),
+            ])));
+            shade.setLocations(Some(&objc2_foundation::NSArray::from_retained_slice(&[
+                objc2_foundation::NSNumber::new_f64(0.0),
+                objc2_foundation::NSNumber::new_f64(0.32),
+                objc2_foundation::NSNumber::new_f64(0.68),
+                objc2_foundation::NSNumber::new_f64(1.0),
+            ])));
+        }
+        spine.layer().addSublayer(&shade);
         let name = UILabel::new(mtm);
         let white = UIColor::whiteColor();
         // 书脊上写封面的标题，分两行，断在让较长一行最短的空格处：一行放不下。
@@ -468,7 +492,7 @@ impl Disc {
         name.setNumberOfLines(2);
         set_text(&name, &title, 8.0, 0.3, &white);
         name.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingTail);
-        name.setAlpha(0.6);
+        name.setAlpha(0.9);
         let bars = UIView::new(mtm);
         bars.setBounds(rect(0.0, 0.0, 14.0, 10.0));
         for index in 0..3 {
@@ -488,6 +512,7 @@ impl Disc {
             button,
             shadow,
             content,
+            art,
             cover,
             shell,
             glare,
@@ -497,6 +522,7 @@ impl Disc {
             dots,
             status,
             spine,
+            shade,
             name,
             bars,
         }
@@ -505,6 +531,9 @@ impl Disc {
     /// 内容层固定 S×S，永不缩放；只在窗口尺寸变了时重摆。
     fn shape(&self, side: f64, shell: &UIImage) {
         self.content.setBounds(rect(0.0, 0.0, side, side));
+        if let Some(art) = &self.art {
+            art.setFrame(rect(0.0, 0.0, side, side));
+        }
         self.cover.setFrame(rect(0.0, 0.0, side, side));
         self.shell.setFrame(rect(0.0, 0.0, side, side));
         self.shell.setImage(Some(shell));
@@ -1530,6 +1559,7 @@ impl DiscStage {
                 (height, width)
             };
             disc.spine.setBounds(rect(0.0, 0.0, long, short));
+            disc.shade.setFrame(rect(0.0, 0.0, long, short));
             disc.spine
                 .setCenter(CGPoint::new(width / 2.0, height / 2.0));
             disc.spine.setTransform(if vertical {
@@ -1552,6 +1582,9 @@ impl DiscStage {
                 }
             });
             disc.spine.setAlpha(1.0 - smoothstep(0.0, 0.4, open));
+            if disc.art.is_some() {
+                disc.cover.setAlpha(smoothstep(0.2, 0.75, open));
+            }
             let playing = on_air == Some(index);
             // 台名从盘心边上往后排，正在播的均衡条在盘心另一边。
             let hub = HUB * side / 2.0 + 6.0;
