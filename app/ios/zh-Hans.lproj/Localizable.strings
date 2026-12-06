@@ -477,6 +477,8 @@
 "Starts in {0} min" = "{0} 分钟后开始";
 "Connecting…" = "正在连接…";
 "Signal interrupted" = "信号中断";
+"Live" = "直播";
+"Stop" = "停止";
 "FM Motion" = "FM 动效";
 "Still" = "静止";
 "Breathing" = "呼吸";

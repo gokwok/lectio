@@ -36,7 +36,7 @@ gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
     "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioMixerNode", "AVAudioNode",
-    "AVAudioPlayer", "AVAudioPlayerNode", "AVAudioSession", "AVAudioSessionTypes", "AVAudioTime",
+    "AVAudioPlayer", "AVAudioPlayerNode", "AVAudioSession", "AVAudioSessionRoute", "AVAudioSessionTypes", "AVAudioTime",
     "AVAudioTypes", "block2",
 ] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [

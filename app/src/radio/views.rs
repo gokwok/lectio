@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -6,19 +7,25 @@ use block2::RcBlock;
 
 use lectio_core::radio::{Group, STATIONS, Station};
 use objc2::rc::{Retained, Weak};
-use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSArray, NSNumber, NSString};
+use objc2::runtime::{AnyClass, Bool, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, msg_send};
+use objc2_avf_audio::{AVAudioSession, AVAudioSessionRouteChangeNotification};
+use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue, NSString,
+};
 use objc2_quartz_core::{
     CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
 };
 use objc2_ui_kit::{
     NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIsReduceMotionEnabled, UIAction, UIButton, UIColor,
-    UIControlContentHorizontalAlignment, UIControlEvents, UIControlState, UIFontWeightBold,
-    UIFontWeightRegular, UIFontWeightSemibold, UILabel, UILayoutPriorityDefaultHigh, UIMenu,
-    UIModalPresentationStyle, UIScrollView, UIScrollViewContentInsetAdjustmentBehavior,
-    UIStackViewAlignment, UITabAccessory, UITabBarController, UIView, UIViewController,
+    UIAccessibilityIsReduceMotionEnabled, UIAction, UIBezierPath, UIButton, UIColor,
+    UIControlEvents, UIControlState, UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel,
+    UILayoutConstraintAxis, UILayoutPriorityDefaultHigh, UIMenu, UIModalPresentationStyle,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UIStackViewAlignment, UITabAccessory,
+    UITabBarController, UIUserInterfaceStyle, UIView, UIViewAnimationOptions, UIViewContentMode,
+    UIViewController,
 };
 
 use crate::appearance::RadioMotion;
@@ -93,7 +100,7 @@ pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
             let card = vertical(3.0, mtm);
             card.setUserInteractionEnabled(false);
             card.setTranslatesAutoresizingMaskIntoConstraints(false);
-            let cover = station_cover(station, false, mtm);
+            let cover = station_cover(station, mtm);
             let name = label(
                 &tr(station.name),
                 15.0,
@@ -139,87 +146,224 @@ pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
     controller
 }
 
-fn station_cover(
-    station: &'static Station,
-    large: bool,
-    mtm: MainThreadMarker,
-) -> Retained<UIView> {
-    let radius = if large { 27.0 } else { 15.0 };
+fn station_cover(station: &'static Station, mtm: MainThreadMarker) -> Retained<UIView> {
     let cover = UIView::new(mtm);
+    pin(&art(station, 15.0, mtm), &cover);
+    cover
+}
+
+fn art(station: &'static Station, radius: f64, mtm: MainThreadMarker) -> Retained<UIImageView> {
     let image = super::cover::cover_image(station, mtm);
     let layer = image.layer();
     layer.setCornerRadius(radius);
     layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
-    image.setTranslatesAutoresizingMaskIntoConstraints(false);
-    cover.addSubview(&image);
+    image
+}
+
+fn pin(view: &UIView, to: &UIView) {
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    to.addSubview(view);
     activate(
         &[
-            image
-                .topAnchor()
-                .constraintEqualToAnchor(&cover.topAnchor()),
-            image
-                .bottomAnchor()
-                .constraintEqualToAnchor(&cover.bottomAnchor()),
-            image
-                .leadingAnchor()
-                .constraintEqualToAnchor(&cover.leadingAnchor()),
-            image
-                .trailingAnchor()
-                .constraintEqualToAnchor(&cover.trailingAnchor()),
+            view.topAnchor().constraintEqualToAnchor(&to.topAnchor()),
+            view.bottomAnchor()
+                .constraintEqualToAnchor(&to.bottomAnchor()),
+            view.leadingAnchor()
+                .constraintEqualToAnchor(&to.leadingAnchor()),
+            view.trailingAnchor()
+                .constraintEqualToAnchor(&to.trailingAnchor()),
         ],
-        mtm,
+        view.mtm(),
     );
-    if large {
-        // 大封面在页面上浮起来：阴影用这台的中间色，像封面在发光。
-        let layer = cover.layer();
-        let mid = station.cover.mid;
-        let channel = |shift: u32| f64::from((mid >> shift) & 0xFF) / 255.0;
-        let glow = UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0);
-        layer.setShadowColor(Some(&*unsafe { glow.CGColor() }));
-        layer.setShadowOpacity(0.55);
-        layer.setShadowOffset(CGSize::new(0.0, 12.0));
-        layer.setShadowRadius(28.0);
+}
+
+/// 换台时新的一层盖上来淡入，淡完再拿掉旧的。淡入淡出不算动起来，减弱动态效果时也照做。
+fn crossfade(container: &UIView, view: &UIView, animated: bool) {
+    let old = container.subviews().to_vec();
+    pin(view, container);
+    if !animated {
+        for view in &old {
+            view.removeFromSuperview();
+        }
+        return;
     }
-    cover
+    view.setAlpha(0.0);
+    let shown = view.retain();
+    let animations = RcBlock::new(move || shown.setAlpha(1.0));
+    let finish = RcBlock::new(move |_: Bool| {
+        for view in &old {
+            view.removeFromSuperview();
+        }
+    });
+    UIView::animateWithDuration_delay_options_animations_completion(
+        0.45,
+        0.0,
+        UIViewAnimationOptions::CurveEaseInOut,
+        &animations,
+        Some(&finish),
+        view.mtm(),
+    );
+}
+
+/// 播放页的底色：上面是这台的中间色，往下沉到墨色。竖着画 64 行，拉伸铺满整张面板。
+fn backdrop(station: &'static Station, mtm: MainThreadMarker) -> Retained<UIImageView> {
+    let (top, bottom) = (station.cover.mid, station.cover.ink);
+    let renderer = UIGraphicsImageRenderer::initWithSize(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(1.0, 64.0),
+    );
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        for row in 0..64 {
+            let t = f64::from(row) / 63.0;
+            let channel = |shift: u32| {
+                let from = f64::from((top >> shift) & 0xFF);
+                let to = f64::from((bottom >> shift) & 0xFF);
+                (from + (to - from) * t) / 255.0
+            };
+            UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+                .setFill();
+            UIBezierPath::bezierPathWithRect(CGRect::new(
+                CGPoint::new(0.0, f64::from(row)),
+                CGSize::new(1.0, 1.0),
+            ))
+            .fill();
+        }
+    });
+    // SAFETY: 画图的块在这次调用里同步跑完。
+    let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+    view.setContentMode(UIViewContentMode::ScaleToFill);
+    view
+}
+
+fn white(alpha: f64) -> Retained<UIColor> {
+    UIColor::colorWithWhite_alpha(1.0, alpha)
+}
+
+fn status_message(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Connecting => Some("Connecting…"),
+        Status::Interrupted => Some("Signal interrupted"),
+        Status::Playing | Status::Paused => None,
+    }
+}
+
+fn subtitle(snapshot: &Snapshot) -> String {
+    snapshot
+        .title
+        .clone()
+        .unwrap_or_else(|| tr(snapshot.station.description))
+}
+
+/// 照 Apple 图书：长按迷你条、或点播放页的「…」，菜单里关掉播放器。
+fn close_menu(mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let close = RcBlock::new(|_: NonNull<UIAction>| emit(Event::Close));
+    let close = unsafe {
+        UIAction::actionWithTitle_image_identifier_handler(
+            &NSString::from_str(&tr("Close Audio Player")),
+            symbol("xmark.circle", 0.0).as_deref(),
+            None,
+            RcBlock::as_ptr(&close),
+            mtm,
+        )
+    };
+    UIMenu::menuWithChildren(
+        &NSArray::from_retained_slice(&[Retained::into_super(close)]),
+        mtm,
+    )
+}
+
+#[link(name = "AVKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// `MPVolumeView` 和 AVKit 的 `AVRoutePickerView` 在 objc2 里没有绑定，按类名从运行时取。
+fn system_view(class: &CStr) -> Retained<UIView> {
+    let class = AnyClass::get(class).expect("system view class");
+    unsafe { msg_send![class, new] }
+}
+
+fn output_name() -> Option<String> {
+    let outputs = unsafe { AVAudioSession::sharedInstance().currentRoute().outputs() };
+    outputs
+        .firstObject()
+        .map(|port| unsafe { port.portName() }.to_string())
+}
+
+fn scaled(scale: f64) -> CGAffineTransform {
+    CGAffineTransform {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: scale,
+        tx: 0.0,
+        ty: 0.0,
+    }
+}
+
+fn spring(view: &UIView, scale: f64, bounce: f64) {
+    let target = view.retain();
+    let animations = RcBlock::new(move || target.setTransform(scaled(scale)));
+    UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
+        0.5,
+        bounce,
+        0.0,
+        0.0,
+        UIViewAnimationOptions::AllowUserInteraction | UIViewAnimationOptions::BeginFromCurrentState,
+        &animations,
+        None,
+        view.mtm(),
+    );
 }
 
 struct MiniPlayer {
     accessory: Retained<UITabAccessory>,
-    title: Retained<UIButton>,
+    body: Retained<UIButton>,
+    thumbnail: Retained<UIView>,
+    name: Retained<UILabel>,
+    detail: Retained<UILabel>,
     toggle: Retained<UIButton>,
+    station: Cell<Option<&'static Station>>,
 }
 
 impl MiniPlayer {
     fn new(mtm: MainThreadMarker) -> Self {
         let root = UIView::new(mtm);
-        let title = UIButton::new(mtm);
-        title.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
-        title.setTitleColor_forState(Some(&UIColor::labelColor()), UIControlState::Normal);
-        if let Some(label) = title.titleLabel() {
-            label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        }
-        title.setTranslatesAutoresizingMaskIntoConstraints(false);
-        title.addAction_forControlEvents(
+        let body = UIButton::new(mtm);
+        body.setTranslatesAutoresizingMaskIntoConstraints(false);
+        body.addAction_forControlEvents(
             &action(|| emit(Event::ShowPlayer), mtm),
             UIControlEvents::TouchUpInside,
         );
-        // 照 Apple 图书：点迷你条打开播放页，长按出菜单关掉播放器。
-        let close = RcBlock::new(|_: NonNull<UIAction>| emit(Event::Close));
-        let close = unsafe {
-            UIAction::actionWithTitle_image_identifier_handler(
-                &NSString::from_str(&tr("Close Audio Player")),
-                symbol("xmark.circle", 0.0).as_deref(),
-                None,
-                RcBlock::as_ptr(&close),
-                mtm,
-            )
-        };
-        let menu = UIMenu::menuWithChildren(
-            &NSArray::from_retained_slice(&[Retained::into_super(close)]),
+        body.setMenu(Some(&close_menu(mtm)));
+        body.setShowsMenuAsPrimaryAction(false);
+
+        let row = horizontal(10.0, mtm);
+        row.setUserInteractionEnabled(false);
+        row.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let thumbnail = UIView::new(mtm);
+        let lines = vertical(1.0, mtm);
+        let name = label(
+            "",
+            15.0,
+            unsafe { UIFontWeightSemibold },
+            &UIColor::labelColor(),
             mtm,
         );
-        title.setMenu(Some(&menu));
-        title.setShowsMenuAsPrimaryAction(false);
+        let detail = label(
+            "",
+            12.0,
+            unsafe { UIFontWeightRegular },
+            &UIColor::secondaryLabelColor(),
+            mtm,
+        );
+        name.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        detail.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        lines.addArrangedSubview(&name);
+        lines.addArrangedSubview(&detail);
+        row.addArrangedSubview(&thumbnail);
+        row.addArrangedSubview(&lines);
+        body.addSubview(&row);
+
         let toggle = UIButton::new(mtm);
         unsafe { toggle.setTintColor(Some(&UIColor::labelColor())) };
         toggle.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -227,20 +371,25 @@ impl MiniPlayer {
             &action(|| emit(Event::Toggle), mtm),
             UIControlEvents::TouchUpInside,
         );
-        root.addSubview(&title);
+        root.addSubview(&body);
         root.addSubview(&toggle);
         activate(
             &[
-                title
-                    .leadingAnchor()
-                    .constraintEqualToAnchor_constant(&root.leadingAnchor(), 17.0),
-                title
-                    .trailingAnchor()
+                body.leadingAnchor()
+                    .constraintEqualToAnchor(&root.leadingAnchor()),
+                body.trailingAnchor()
                     .constraintEqualToAnchor(&toggle.leadingAnchor()),
-                title.topAnchor().constraintEqualToAnchor(&root.topAnchor()),
-                title
-                    .bottomAnchor()
+                body.topAnchor().constraintEqualToAnchor(&root.topAnchor()),
+                body.bottomAnchor()
                     .constraintEqualToAnchor(&root.bottomAnchor()),
+                row.leadingAnchor()
+                    .constraintEqualToAnchor_constant(&body.leadingAnchor(), 9.0),
+                row.trailingAnchor()
+                    .constraintLessThanOrEqualToAnchor(&body.trailingAnchor()),
+                row.centerYAnchor()
+                    .constraintEqualToAnchor(&body.centerYAnchor()),
+                thumbnail.widthAnchor().constraintEqualToConstant(34.0),
+                thumbnail.heightAnchor().constraintEqualToConstant(34.0),
                 toggle
                     .topAnchor()
                     .constraintEqualToAnchor(&root.topAnchor()),
@@ -256,211 +405,332 @@ impl MiniPlayer {
         );
         Self {
             accessory: UITabAccessory::initWithContentView(UITabAccessory::alloc(mtm), &root),
-            title,
+            body,
+            thumbnail,
+            name,
+            detail,
             toggle,
+            station: Cell::new(None),
         }
     }
 
     fn update(&self, snapshot: &Snapshot) {
-        self.title.setTitle_forState(
-            Some(&NSString::from_str(&tr(snapshot.station.name))),
-            UIControlState::Normal,
-        );
+        let station = snapshot.station;
+        let previous = self.station.replace(Some(station));
+        if previous.is_none_or(|previous| previous.id != station.id) {
+            let mtm = self.thumbnail.mtm();
+            crossfade(&self.thumbnail, &art(station, 7.0, mtm), previous.is_some());
+            let name = NSString::from_str(&tr(station.name));
+            self.name.setText(Some(&name));
+            self.body.setAccessibilityLabel(Some(&name), mtm);
+        }
+        let detail = status_message(snapshot.status).map_or_else(|| subtitle(snapshot), tr);
+        self.detail.setText(Some(&NSString::from_str(&detail)));
         update_toggle(&self.toggle, snapshot.wants_play, 18.0);
     }
 }
 
 struct NowPlaying {
     controller: Retained<UIViewController>,
+    background: Retained<UIView>,
     cover: Retained<UIView>,
+    art: Retained<UIView>,
+    title: Retained<UILabel>,
     subtitle: Retained<UILabel>,
-    status: Retained<UILabel>,
+    live: Retained<UILabel>,
     toggle: Retained<UIButton>,
+    output: Retained<UILabel>,
+    route_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    station: Cell<&'static Station>,
     presented: Cell<bool>,
+    paused: Cell<bool>,
     wants_breathing: Cell<bool>,
 }
+
+/// 暂停时封面缩到的比例，照 Apple Music 的电台播放页。
+const PAUSED_SCALE: f64 = 0.82;
 
 impl NowPlaying {
     fn new(station: &'static Station, mtm: MainThreadMarker) -> Self {
         let controller = UIViewController::new(mtm);
         controller.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
+        // 底色总是这台的深色，抓手、菜单、音量条和隔空播放按钮都按深色画，浅色模式下也一样。
+        controller.setOverrideUserInterfaceStyle(UIUserInterfaceStyle::Dark);
         if let Some(sheet) = controller.sheetPresentationController() {
             sheet.setPrefersGrabberVisible(true);
         }
         let root = controller.view().expect("FM player view");
-        root.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+        let background = UIView::new(mtm);
+        pin(&background, &root);
+        crossfade(&background, &backdrop(station, mtm), false);
+
         let scroll = UIScrollView::new(mtm);
-        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
-        let content = vertical(8.0, mtm);
+        let content = vertical(0.0, mtm);
         content.setAlignment(UIStackViewAlignment::Center);
         content.setTranslatesAutoresizingMaskIntoConstraints(false);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
         root.addSubview(&scroll);
         scroll.addSubview(&content);
 
-        let close = UIButton::new(mtm);
-        unsafe { close.setTintColor(Some(&UIColor::secondaryLabelColor())) };
-        close.setImage_forState(
-            symbol("xmark.circle.fill", 27.0).as_deref(),
-            UIControlState::Normal,
-        );
-        close.setAccessibilityLabel(Some(&NSString::from_str(&tr("Done"))), mtm);
-        close.setTranslatesAutoresizingMaskIntoConstraints(false);
-        let owner = Weak::from(&*controller);
-        close.addAction_forControlEvents(
-            &action(
-                move || {
-                    if let Some(owner) = owner.load() {
-                        owner.dismissViewControllerAnimated_completion(true, None);
-                    }
-                },
-                mtm,
-            ),
-            UIControlEvents::TouchUpInside,
-        );
-        root.addSubview(&close);
+        // 外层随播放和暂停缩放，内层留给呼吸动画，两个动画不抢同一个 transform。
+        let cover = UIView::new(mtm);
+        let shadow = cover.layer();
+        shadow.setShadowColor(Some(&*unsafe { UIColor::blackColor().CGColor() }));
+        shadow.setShadowOpacity(0.35);
+        shadow.setShadowOffset(CGSize::new(0.0, 14.0));
+        shadow.setShadowRadius(26.0);
+        let art = UIView::new(mtm);
+        pin(&art, &cover);
+        crossfade(&art, &self::art(station, 14.0, mtm), false);
 
-        let cover = station_cover(station, true, mtm);
         let title = label(
             &tr(station.name),
-            28.0,
+            21.0,
             unsafe { UIFontWeightBold },
-            &UIColor::labelColor(),
+            &white(1.0),
             mtm,
         );
-        title.setTextAlignment(NSTextAlignment::Center);
-        title.setNumberOfLines(0);
-        let subtitle = label(
-            "",
-            16.0,
-            unsafe { UIFontWeightRegular },
-            &UIColor::secondaryLabelColor(),
-            mtm,
-        );
-        subtitle.setTextAlignment(NSTextAlignment::Center);
+        let subtitle = label("", 17.0, unsafe { UIFontWeightRegular }, &white(0.62), mtm);
+        title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         subtitle.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        let status = label(
-            "",
-            14.0,
-            unsafe { UIFontWeightSemibold },
-            &UIColor::secondaryLabelColor(),
-            mtm,
-        );
-        status.setTextAlignment(NSTextAlignment::Center);
-        status.setNumberOfLines(0);
+        let names = vertical(2.0, mtm);
+        names.addArrangedSubview(&title);
+        names.addArrangedSubview(&subtitle);
+        let more = UIButton::new(mtm);
+        more.setBackgroundColor(Some(&white(0.14)));
+        more.layer().setCornerRadius(15.0);
+        unsafe { more.setTintColor(Some(&white(1.0))) };
+        more.setImage_forState(symbol("ellipsis", 15.0).as_deref(), UIControlState::Normal);
+        more.setAccessibilityLabel(Some(&NSString::from_str(&tr("More"))), mtm);
+        more.setMenu(Some(&close_menu(mtm)));
+        more.setShowsMenuAsPrimaryAction(true);
+        let info = horizontal(12.0, mtm);
+        info.addArrangedSubview(&names);
+        info.addArrangedSubview(&more);
+
+        let track = UIView::new(mtm);
+        track.setBackgroundColor(Some(&white(0.22)));
+        track.layer().setCornerRadius(2.5);
+        let live = label("", 12.0, unsafe { UIFontWeightSemibold }, &white(0.62), mtm);
+        live.setTextAlignment(NSTextAlignment::Center);
+        let progress = vertical(8.0, mtm);
+        progress.addArrangedSubview(&track);
+        progress.addArrangedSubview(&live);
+
         let toggle = UIButton::new(mtm);
-        toggle.setBackgroundColor(Some(&UIColor::labelColor()));
-        unsafe { toggle.setTintColor(Some(&UIColor::systemBackgroundColor())) };
-        toggle.layer().setCornerRadius(34.0);
+        unsafe { toggle.setTintColor(Some(&white(1.0))) };
         toggle.addAction_forControlEvents(
             &action(|| emit(Event::Toggle), mtm),
             UIControlEvents::TouchUpInside,
         );
-        content.addArrangedSubview(&cover);
-        content.setCustomSpacing_afterView(26.0, &cover);
-        content.addArrangedSubview(&title);
-        content.addArrangedSubview(&subtitle);
-        content.addArrangedSubview(&status);
-        let controls = padded(&toggle, insets(13.0, 0.0, 0.0, 0.0));
-        content.addArrangedSubview(&controls);
+        // 按下时缩一下、松手弹回来，和系统播放器的主按钮一样。
+        for (events, scale) in [
+            (
+                UIControlEvents::TouchDown | UIControlEvents::TouchDragEnter,
+                0.85,
+            ),
+            (
+                UIControlEvents::TouchUpInside
+                    | UIControlEvents::TouchUpOutside
+                    | UIControlEvents::TouchCancel
+                    | UIControlEvents::TouchDragExit,
+                1.0,
+            ),
+        ] {
+            let pressed = Weak::from(&*toggle);
+            toggle.addAction_forControlEvents(
+                &action(
+                    move || {
+                        if let Some(pressed) = pressed.load()
+                            && !UIAccessibilityIsReduceMotionEnabled()
+                        {
+                            spring(&pressed, scale, 0.3);
+                        }
+                    },
+                    mtm,
+                ),
+                events,
+            );
+        }
+
+        let speaker = |name: &str| {
+            let icon =
+                UIImageView::initWithImage(UIImageView::alloc(mtm), symbol(name, 12.0).as_deref());
+            unsafe { icon.setTintColor(Some(&white(0.62))) };
+            icon
+        };
+        let volume_view = system_view(c"MPVolumeView");
+        unsafe { volume_view.setTintColor(Some(&white(1.0))) };
+        volume_view.setContentHuggingPriority_forAxis(1.0, UILayoutConstraintAxis::Horizontal);
+        let volume = horizontal(10.0, mtm);
+        volume.addArrangedSubview(&speaker("speaker.fill"));
+        volume.addArrangedSubview(&volume_view);
+        volume.addArrangedSubview(&speaker("speaker.wave.3.fill"));
+
+        let picker = system_view(c"AVRoutePickerView");
+        unsafe {
+            picker.setTintColor(Some(&white(0.62)));
+            let _: () = msg_send![&picker, setActiveTintColor: &*white(1.0)];
+        }
+        let output = label("", 12.0, unsafe { UIFontWeightSemibold }, &white(0.62), mtm);
+        let route = vertical(0.0, mtm);
+        route.setAlignment(UIStackViewAlignment::Center);
+        route.addArrangedSubview(&picker);
+        route.addArrangedSubview(&output);
+        let shown = Weak::from(&*output);
+        let refresh = RcBlock::new(move |_: NonNull<NSNotification>| {
+            if let Some(output) = shown.load() {
+                show_output(&output);
+            }
+        });
+        let route_observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                AVAudioSessionRouteChangeNotification,
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &refresh,
+            )
+        };
+        show_output(&output);
+
+        let above = UIView::new(mtm);
+        let below = UIView::new(mtm);
+        for (view, after) in [
+            (&*cover, 32.0),
+            (&info, 26.0),
+            (&progress, 0.0),
+            (&above, 0.0),
+            (&toggle, 0.0),
+            (&below, 0.0),
+            (&volume, 24.0),
+        ] {
+            content.addArrangedSubview(view);
+            content.setCustomSpacing_afterView(after, view);
+        }
+        content.addArrangedSubview(&route);
 
         let safe = root.safeAreaLayoutGuide();
         let guide = scroll.contentLayoutGuide();
         let frame = scroll.frameLayoutGuide();
-        let cover_width = cover.widthAnchor().constraintEqualToConstant(328.0);
+        let (top, bottom, side) = (40.0, 10.0, 26.0);
+        let fill_height = content
+            .heightAnchor()
+            .constraintEqualToAnchor_constant(&frame.heightAnchor(), -(top + bottom));
+        fill_height.setPriority(UILayoutPriorityDefaultHigh - 1.0);
+        let cover_width = cover
+            .widthAnchor()
+            .constraintEqualToAnchor(&content.widthAnchor());
         cover_width.setPriority(UILayoutPriorityDefaultHigh);
-        activate(
-            &[
-                close
-                    .topAnchor()
-                    .constraintEqualToAnchor_constant(&safe.topAnchor(), 13.0),
-                close
-                    .trailingAnchor()
-                    .constraintEqualToAnchor_constant(&safe.trailingAnchor(), -17.0),
-                close.widthAnchor().constraintEqualToConstant(44.0),
-                close.heightAnchor().constraintEqualToConstant(44.0),
-                scroll
-                    .topAnchor()
-                    .constraintEqualToAnchor(&close.bottomAnchor()),
-                scroll
-                    .bottomAnchor()
-                    .constraintEqualToAnchor(&safe.bottomAnchor()),
-                scroll
-                    .leadingAnchor()
-                    .constraintEqualToAnchor(&safe.leadingAnchor()),
-                scroll
-                    .trailingAnchor()
-                    .constraintEqualToAnchor(&safe.trailingAnchor()),
-                content
-                    .topAnchor()
-                    .constraintEqualToAnchor_constant(&guide.topAnchor(), 31.0),
-                content
-                    .bottomAnchor()
-                    .constraintEqualToAnchor_constant(&guide.bottomAnchor(), -26.0),
-                content
-                    .leadingAnchor()
-                    .constraintEqualToAnchor_constant(&guide.leadingAnchor(), 28.0),
-                content
-                    .trailingAnchor()
-                    .constraintEqualToAnchor_constant(&guide.trailingAnchor(), -28.0),
-                content
-                    .widthAnchor()
-                    .constraintEqualToAnchor_constant(&frame.widthAnchor(), -56.0),
-                cover_width,
-                cover
-                    .widthAnchor()
-                    .constraintLessThanOrEqualToAnchor(&content.widthAnchor()),
-                cover
-                    .heightAnchor()
-                    .constraintEqualToAnchor(&cover.widthAnchor()),
-                title
-                    .widthAnchor()
-                    .constraintLessThanOrEqualToAnchor(&content.widthAnchor()),
-                subtitle
-                    .widthAnchor()
-                    .constraintLessThanOrEqualToAnchor(&content.widthAnchor()),
-                status
-                    .widthAnchor()
-                    .constraintLessThanOrEqualToAnchor(&content.widthAnchor()),
-                toggle.widthAnchor().constraintEqualToConstant(68.0),
-                toggle.heightAnchor().constraintEqualToConstant(68.0),
-            ],
-            mtm,
-        );
+        let mut constraints = vec![
+            scroll
+                .topAnchor()
+                .constraintEqualToAnchor(&safe.topAnchor()),
+            scroll
+                .bottomAnchor()
+                .constraintEqualToAnchor(&safe.bottomAnchor()),
+            scroll
+                .leadingAnchor()
+                .constraintEqualToAnchor(&safe.leadingAnchor()),
+            scroll
+                .trailingAnchor()
+                .constraintEqualToAnchor(&safe.trailingAnchor()),
+            content
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&guide.topAnchor(), top),
+            content
+                .bottomAnchor()
+                .constraintEqualToAnchor_constant(&guide.bottomAnchor(), -bottom),
+            content
+                .leadingAnchor()
+                .constraintEqualToAnchor_constant(&guide.leadingAnchor(), side),
+            content
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&guide.trailingAnchor(), -side),
+            content
+                .widthAnchor()
+                .constraintEqualToAnchor_constant(&frame.widthAnchor(), -2.0 * side),
+            fill_height,
+            cover_width,
+            cover
+                .widthAnchor()
+                .constraintLessThanOrEqualToAnchor(&content.widthAnchor()),
+            cover
+                .widthAnchor()
+                .constraintLessThanOrEqualToAnchor_multiplier(&frame.heightAnchor(), 0.48),
+            cover
+                .heightAnchor()
+                .constraintEqualToAnchor(&cover.widthAnchor()),
+            more.widthAnchor().constraintEqualToConstant(30.0),
+            more.heightAnchor().constraintEqualToConstant(30.0),
+            track.heightAnchor().constraintEqualToConstant(5.0),
+            above
+                .heightAnchor()
+                .constraintGreaterThanOrEqualToConstant(20.0),
+            below
+                .heightAnchor()
+                .constraintEqualToAnchor(&above.heightAnchor()),
+            toggle.widthAnchor().constraintEqualToConstant(80.0),
+            toggle.heightAnchor().constraintEqualToConstant(80.0),
+            volume_view.heightAnchor().constraintEqualToConstant(34.0),
+            picker.widthAnchor().constraintEqualToConstant(44.0),
+            picker.heightAnchor().constraintEqualToConstant(44.0),
+        ];
+        for row in [&*info, &*progress, &*above, &*below, &*volume] {
+            constraints.push(
+                row.widthAnchor()
+                    .constraintEqualToAnchor(&content.widthAnchor()),
+            );
+        }
+        activate(&constraints, mtm);
 
         Self {
             controller,
+            background,
             cover,
+            art,
+            title,
             subtitle,
-            status,
+            live,
             toggle,
+            output,
+            route_observer,
+            station: Cell::new(station),
             presented: Cell::new(false),
+            paused: Cell::new(false),
             wants_breathing: Cell::new(false),
         }
     }
 
     fn update(&self, snapshot: &Snapshot) {
-        let subtitle = snapshot
-            .title
-            .clone()
-            .unwrap_or_else(|| tr(snapshot.station.description));
-        self.subtitle.setText(Some(&NSString::from_str(&subtitle)));
-        let message = match snapshot.status {
-            Status::Connecting => Some("Connecting…"),
-            Status::Interrupted => Some("Signal interrupted"),
-            _ => None,
-        };
-        self.status.setText(
-            message
-                .map(|message| NSString::from_str(&tr(message)))
-                .as_deref(),
-        );
-        self.status.setHidden(message.is_none());
-        update_toggle(&self.toggle, snapshot.wants_play, 27.0);
+        let station = snapshot.station;
+        let mtm = self.controller.mtm();
+        if self.station.replace(station).id != station.id {
+            crossfade(&self.background, &backdrop(station, mtm), true);
+            crossfade(&self.art, &art(station, 14.0, mtm), true);
+            self.title
+                .setText(Some(&NSString::from_str(&tr(station.name))));
+        }
+        self.subtitle
+            .setText(Some(&NSString::from_str(&subtitle(snapshot))));
+        let live = status_message(snapshot.status).unwrap_or("Live");
+        self.live.setText(Some(&NSString::from_str(&tr(live))));
+        update_toggle(&self.toggle, snapshot.wants_play, 42.0);
+        show_output(&self.output);
 
+        let paused = !snapshot.wants_play;
+        let reduce_motion = UIAccessibilityIsReduceMotionEnabled();
+        if self.paused.replace(paused) != paused || !self.presented.get() {
+            let scale = if paused { PAUSED_SCALE } else { 1.0 };
+            if self.presented.get() && !reduce_motion {
+                spring(&self.cover, scale, 0.2);
+            } else {
+                self.cover.setTransform(scaled(scale));
+            }
+        }
         self.wants_breathing.set(
             snapshot.status == Status::Playing
                 && RadioMotion::stored() == RadioMotion::Breathe
-                && !UIAccessibilityIsReduceMotionEnabled(),
+                && !reduce_motion,
         );
         self.update_motion();
     }
@@ -469,16 +739,15 @@ impl NowPlaying {
         if !self.presented.get() {
             return;
         }
-        let layer = self.cover.layer();
         let breathe = self.wants_breathing.get();
-        let scaling =
-            unsafe { layer.animationForKey(&NSString::from_str("transform.scale")) }.is_some();
+        let scale = NSString::from_str("transform.scale");
+        let scaling = unsafe { self.art.layer().animationForKey(&scale) }.is_some();
         if scaling == breathe {
             return;
         }
-        for (property, from, to) in [
-            ("transform.scale", 1.0, 1.045),
-            ("shadowOpacity", 0.18, 0.55),
+        for (layer, property, from, to) in [
+            (self.art.layer(), "transform.scale", 1.0, 1.045),
+            (self.cover.layer(), "shadowOpacity", 0.18, 0.5),
         ] {
             let key = NSString::from_str(property);
             layer.removeAnimationForKey(&key);
@@ -500,12 +769,26 @@ impl NowPlaying {
     }
 }
 
+impl Drop for NowPlaying {
+    fn drop(&mut self) {
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(self.route_observer.as_ref())
+        };
+    }
+}
+
+fn show_output(output: &UILabel) {
+    let name = output_name();
+    output.setText(name.as_deref().map(NSString::from_str).as_deref());
+    output.setHidden(name.is_none());
+}
+
 fn update_toggle(button: &UIButton, playing: bool, size: f64) {
-    let image = if playing { "pause.fill" } else { "play.fill" };
+    let image = if playing { "stop.fill" } else { "play.fill" };
     button.setImage_forState(symbol(image, size).as_deref(), UIControlState::Normal);
     button.setAccessibilityLabel(
         Some(&NSString::from_str(&tr(if playing {
-            "Pause"
+            "Stop"
         } else {
             "Play"
         }))),
