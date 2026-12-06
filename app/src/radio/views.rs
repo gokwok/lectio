@@ -83,7 +83,7 @@ pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
         for station in STATIONS.iter().filter(|station| station.group == group) {
             let button = UIButton::new(mtm);
             let description = tr(station.description);
-            button.setAccessibilityLabel(Some(&NSString::from_str(station.name)), mtm);
+            button.setAccessibilityLabel(Some(&NSString::from_str(&tr(station.name))), mtm);
             button.setAccessibilityHint(Some(&NSString::from_str(&description)), mtm);
             button.addAction_forControlEvents(
                 &action(move || emit(Event::Select(station)), mtm),
@@ -95,7 +95,7 @@ pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
             card.setTranslatesAutoresizingMaskIntoConstraints(false);
             let cover = station_cover(station, false, mtm);
             let name = label(
-                station.name,
+                &tr(station.name),
                 15.0,
                 unsafe { UIFontWeightSemibold },
                 &UIColor::labelColor(),
@@ -147,6 +147,8 @@ fn station_cover(station: &Station, large: bool, mtm: MainThreadMarker) -> Retai
         "sanctuary" => 0x663A57,
         "horror" => 0x803845,
         "radcap" => 0x45463D,
+        "buzzer" => 0x753A34,
+        "numbers" => 0x355653,
         "conet" => 0x775332,
         _ => 0x3F4851,
     });
@@ -164,7 +166,7 @@ fn station_cover(station: &Station, large: bool, mtm: MainThreadMarker) -> Retai
 
     let padding = if large { 25.0 } else { 12.0 };
     let title = label(
-        station.name,
+        &tr(station.name),
         if large { 35.0 } else { 18.0 },
         unsafe { UIFontWeightBold },
         &UIColor::whiteColor(),
@@ -271,7 +273,7 @@ impl MiniPlayer {
 
     fn update(&self, snapshot: &Snapshot) {
         self.title.setTitle_forState(
-            Some(&NSString::from_str(snapshot.station.name)),
+            Some(&NSString::from_str(&tr(snapshot.station.name))),
             UIControlState::Normal,
         );
         update_toggle(&self.toggle, snapshot.wants_play, 18.0);
@@ -329,7 +331,7 @@ impl NowPlaying {
 
         let cover = station_cover(station, true, mtm);
         let title = label(
-            station.name,
+            &tr(station.name),
             28.0,
             unsafe { UIFontWeightBold },
             &UIColor::labelColor(),

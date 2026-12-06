@@ -24,6 +24,7 @@ objc2-core-graphics = { workspace = true, features = [
 gpui_ios.workspace = true
 objc2.workspace = true
 objc2-avf-audio.workspace = true
+tungstenite = { version = "0.30", default-features = false }
 objc2-av-foundation.workspace = true
 objc2-media-player.workspace = true
 rand.workspace = true

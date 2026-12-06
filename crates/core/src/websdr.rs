@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -6,16 +7,26 @@ use tungstenite::WebSocket;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::header::{ORIGIN, USER_AGENT};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Usb,
     Lsb,
     Am,
 }
 
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Usb => "USB",
+            Self::Lsb => "LSB",
+            Self::Am => "AM",
+        })
+    }
+}
+
 pub fn tune_command(frequency_khz: f64, band: u8, mode: Mode) -> Result<String> {
     ensure!(
-        frequency_khz.is_finite() && frequency_khz >= 0.001,
+        (0.001..=29_000.0).contains(&frequency_khz),
         "Invalid WebSDR frequency in kHz"
     );
     let (lo, hi, mode) = match mode {
@@ -28,12 +39,14 @@ pub fn tune_command(frequency_khz: f64, band: u8, mode: Mode) -> Result<String> 
     ))
 }
 
-pub fn connect_twente() -> Result<WebSocket<TcpStream>> {
+pub fn connect_twente(
+    on_connected: impl FnOnce(&TcpStream) -> Result<()>,
+) -> Result<WebSocket<TcpStream>> {
     let host = "websdr.ewi.utwente.nl:8901";
     let mut request = format!("ws://{host}/~~stream").into_client_request()?;
     let headers = request.headers_mut();
     headers.insert(ORIGIN, format!("http://{host}").parse()?);
-    headers.insert(USER_AGENT, "lectio-websdr-test".parse()?);
+    headers.insert(USER_AGENT, "Lectio".parse()?);
     let address = host
         .to_socket_addrs()?
         .next()
@@ -42,6 +55,7 @@ pub fn connect_twente() -> Result<WebSocket<TcpStream>> {
     let stream = TcpStream::connect_timeout(&address, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
+    on_connected(&stream)?;
     let (socket, _) = tungstenite::client(request, stream).context("WebSDR handshake failed")?;
     Ok(socket)
 }

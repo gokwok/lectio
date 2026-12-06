@@ -1,5 +1,5 @@
 [package]
-name = "lectio-core"
+name = "lectio_core"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow.workspace = true
 # ElevenLabs 带时间戳的接口把音频放在 JSON 里，base64 编码。
 base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 icu_locale.workspace = true
 imagesize.workspace = true
 objc2-core-foundation.workspace = true

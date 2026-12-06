@@ -9,7 +9,7 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
-lectio_core = { package = "lectio-core", path = "crates/core" }
+lectio_core = { path = "crates/core" }
 anyhow = "1.0.104"
 quick-xml = { version = "0.37", features = ["escape-html"] }
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
@@ -34,7 +34,11 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
 gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 objc2 = "0.6.5"
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVAudioPlayer", "AVAudioSession", "AVAudioSessionTypes"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
+    "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioMixerNode", "AVAudioNode",
+    "AVAudioPlayer", "AVAudioPlayerNode", "AVAudioSession", "AVAudioSessionTypes", "AVAudioTime",
+    "AVAudioTypes", "block2",
+] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
     "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVPlayerItemTrack",
     "AVMediaFormat", "AVMetadataIdentifiers", "AVMetadataItem",

@@ -39,7 +39,7 @@ fn main() -> Result<()> {
     );
 
     let tune = tune_command(frequency, 0, mode)?;
-    let mut socket = connect_twente()?;
+    let mut socket = connect_twente(|_| Ok(()))?;
     socket.send(Message::Text(tune.into()))?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(seconds as u64 + 5);

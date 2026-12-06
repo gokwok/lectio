@@ -1,8 +1,11 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::Deserialize;
 use url::Url;
+
+use crate::websdr::Mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -15,6 +18,8 @@ pub enum Group {
 pub enum Source {
     Stream(&'static str),
     Archive(&'static str),
+    WebSdr { khz: u32, mode: Mode },
+    NumbersSchedule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +75,23 @@ pub const STATIONS: &[Station] = &[
         source: Source::Stream("http://79.120.39.202:8000/darkambient"),
     },
     Station {
+        id: "buzzer",
+        name: "The Buzzer",
+        description: "UVB-76 · 4625 kHz upper sideband",
+        group: Group::Signal,
+        source: Source::WebSdr {
+            khz: 4625,
+            mode: Mode::Usb,
+        },
+    },
+    Station {
+        id: "numbers",
+        name: "Number Stations Live",
+        description: "Tunes automatically using the Priyom schedule",
+        group: Group::Signal,
+        source: Source::NumbersSchedule,
+    },
+    Station {
         id: "conet",
         name: "The Conet Project",
         description: "Shortwave numbers station recordings",
@@ -77,6 +99,105 @@ pub const STATIONS: &[Station] = &[
         source: Source::Archive("ird059"),
     },
 ];
+
+#[derive(Debug)]
+pub struct Broadcast {
+    pub station: String,
+    pub khz: f64,
+    pub mode: Mode,
+    pub starts: SystemTime,
+}
+
+pub fn pick_broadcast(contents: &str, now: SystemTime) -> Result<Option<Broadcast>> {
+    #[derive(Deserialize)]
+    struct Start {
+        #[serde(rename = "dateTime")]
+        date_time: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct Event {
+        summary: Option<String>,
+        start: Option<Start>,
+    }
+
+    #[derive(Deserialize)]
+    struct Calendar {
+        items: Vec<Event>,
+    }
+
+    let now = DateTime::<Utc>::from(now);
+    let calendar = serde_json::from_str::<Calendar>(contents)?;
+    let broadcast = calendar
+        .items
+        .into_iter()
+        .filter_map(|event| {
+            let starts = DateTime::parse_from_rfc3339(&event.start?.date_time?).ok()?;
+            let offset = starts.signed_duration_since(now);
+            if !(-TimeDelta::minutes(10)..=TimeDelta::hours(24)).contains(&offset) {
+                return None;
+            }
+            let summary = event.summary?;
+            let mut words = summary.split_whitespace();
+            let station = words.next()?;
+            let frequency = words.next()?;
+            let mut mode = words.next()?;
+            let khz = if let Some(frequency) = frequency.strip_suffix("kHz") {
+                frequency.parse::<f64>().ok()?
+            } else {
+                if mode != "kHz" {
+                    return None;
+                }
+                mode = words.next()?;
+                frequency.parse::<f64>().ok()?
+            };
+            if !(0.001..=29_000.0).contains(&khz) {
+                return None;
+            }
+            let mode = match mode {
+                "USB" | "USB/AM" => Mode::Usb,
+                "LSB" => Mode::Lsb,
+                "AM" => Mode::Am,
+                _ => return None,
+            };
+            Some((
+                (offset > TimeDelta::zero(), offset.abs()),
+                Broadcast {
+                    station: station.to_owned(),
+                    khz,
+                    mode,
+                    starts: starts.into(),
+                },
+            ))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, broadcast)| broadcast);
+    Ok(broadcast)
+}
+
+pub fn next_broadcast(now: SystemTime) -> Result<Broadcast> {
+    let utc = DateTime::<Utc>::from(now);
+    let mut url = Url::parse("https://calendar2.priyom.org/events")?;
+    url.query_pairs_mut()
+        .append_pair(
+            "timeMin",
+            &(utc - TimeDelta::minutes(10)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        )
+        .append_pair(
+            "timeMax",
+            &(utc + TimeDelta::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        );
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
+        .new_agent();
+    let contents = agent
+        .get(url.as_str())
+        .call()?
+        .body_mut()
+        .read_to_string()?;
+    pick_broadcast(&contents, now)?.context("Priyom has no tunable broadcasts")
+}
 
 pub fn parse_pls(contents: &str) -> Vec<Url> {
     let mut entries: Vec<(u32, Url)> = contents
@@ -150,6 +271,7 @@ pub fn resolve(source: Source) -> Result<Vec<Url>> {
                 .read_to_string()?;
             parse_archive(identifier, &contents)?
         }
+        Source::WebSdr { .. } | Source::NumbersSchedule => bail!("Expected an audio URL source"),
     };
     ensure!(!urls.is_empty(), "The station has no playable addresses");
     Ok(urls)

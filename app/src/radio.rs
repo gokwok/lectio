@@ -5,12 +5,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{Context, Task};
-use lectio_core::radio::{self, Source, Station};
+use lectio_core::radio::{self, Broadcast, Source, Station};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -34,8 +34,11 @@ use objc2_media_player::{
 use rand::seq::SliceRandom;
 use url::Url;
 
+use crate::localization::{tr, tr_numbers};
 use crate::shell::{Shell, ShellEvent};
 use crate::tabs;
+
+mod websdr;
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -84,6 +87,8 @@ pub struct Radio {
     observer_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     metadata: Option<Retained<MetadataDelegate>>,
     relay: Option<LiveRelay>,
+    websdr: Option<websdr::Playback>,
+    broadcast: Option<Broadcast>,
     commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
     clock: Option<Task<()>>,
     #[cfg(debug_assertions)]
@@ -108,6 +113,8 @@ impl Radio {
             observer_tokens: Vec::new(),
             metadata: None,
             relay: None,
+            websdr: None,
+            broadcast: None,
             commands: Vec::new(),
             clock: None,
             #[cfg(debug_assertions)]
@@ -160,16 +167,22 @@ impl Radio {
         self.urls.clear();
         self.pending.clear();
         self.last_url = None;
-        self.loading = true;
-        let selection = self.selection;
-        let work = cx
-            .background_executor()
-            .spawn(async move { radio::resolve(station.source) });
-        cx.spawn(async move |shell, cx| {
-            let result = work.await;
-            let _ = shell.update(cx, |shell, _| shell.radio_resolved(selection, result));
-        })
-        .detach();
+        self.seconds = 0.0;
+        self.broadcast = None;
+        self.loading = matches!(station.source, Source::Stream(_) | Source::Archive(_));
+        if self.loading {
+            let selection = self.selection;
+            let work = cx
+                .background_executor()
+                .spawn(async move { radio::resolve(station.source) });
+            cx.spawn(async move |shell, cx| {
+                let result = work.await;
+                let _ = shell.update(cx, |shell, _| shell.radio_resolved(selection, result));
+            })
+            .detach();
+        } else {
+            self.apply_playback();
+        }
         if self.commands.is_empty() {
             self.register_commands();
         }
@@ -223,6 +236,7 @@ impl Radio {
         self.urls.clear();
         self.pending.clear();
         self.last_url = None;
+        self.broadcast = None;
         self.clock = None;
         unsafe {
             for (command, token) in self.commands.drain(..) {
@@ -234,6 +248,9 @@ impl Radio {
 
     fn clear_item(&mut self) {
         self.item += 1;
+        if let Some(websdr) = &self.websdr {
+            websdr.stop();
+        }
         unsafe {
             self.player.pause();
             let notifications = NSNotificationCenter::defaultCenter();
@@ -383,19 +400,33 @@ impl Radio {
         }
         self.last_progress = Instant::now();
         if self.dubbing || !snapshot.wants_play {
+            if let Some(websdr) = &self.websdr {
+                websdr.stop();
+            }
             unsafe { self.player.pause() };
             snapshot.status = Status::Paused;
             return;
         }
         snapshot.status = Status::Connecting;
-        if !self.loading {
-            unsafe {
-                let session = AVAudioSession::sharedInstance();
-                if let Some(category) = AVAudioSessionCategoryPlayback {
-                    let _ = session.setCategory_error(category);
-                }
-                let _ = session.setActive_error(true);
-                self.player.play();
+        if self.loading {
+            return;
+        }
+        unsafe {
+            let session = AVAudioSession::sharedInstance();
+            if let Some(category) = AVAudioSessionCategoryPlayback {
+                let _ = session.setCategory_error(category);
+            }
+            let _ = session.setActive_error(true);
+        }
+        match snapshot.station.source {
+            Source::Archive(_) | Source::Stream(_) => unsafe { self.player.play() },
+            Source::WebSdr { .. } | Source::NumbersSchedule => {
+                self.broadcast = None;
+                snapshot.title = None;
+                self.websdr = Some(websdr::Playback::start(
+                    snapshot.station,
+                    self.websdr.take(),
+                ));
             }
         }
     }
@@ -421,6 +452,36 @@ impl Radio {
             return;
         };
         if !snapshot.wants_play || self.loading || self.dubbing {
+            return;
+        }
+        if matches!(
+            snapshot.station.source,
+            Source::WebSdr { .. } | Source::NumbersSchedule
+        ) {
+            if let Some(websdr) = &self.websdr {
+                for update in websdr.updates.try_iter() {
+                    match update {
+                        websdr::Update::Broadcast(broadcast) => self.broadcast = Some(broadcast),
+                        websdr::Update::Status(status) => snapshot.status = status,
+                    }
+                }
+            }
+            if let Some(broadcast) = &self.broadcast {
+                let timing = match broadcast.starts.duration_since(SystemTime::now()) {
+                    Ok(remaining) if !remaining.is_zero() => {
+                        let minutes = remaining.as_nanos().div_ceil(60_000_000_000) as usize;
+                        tr_numbers("Starts in {0} min", &[minutes])
+                    }
+                    _ => tr("On air"),
+                };
+                snapshot.title = Some(format!(
+                    "{} · {} kHz {} · {timing}",
+                    broadcast.station, broadcast.khz, broadcast.mode
+                ));
+            }
+            if snapshot.status == Status::Interrupted {
+                self.interrupt();
+            }
             return;
         }
         let Some(item) = (unsafe { self.player.currentItem() }) else {
@@ -494,7 +555,7 @@ impl Radio {
                 center.setNowPlayingInfo(None);
                 return;
             }
-            let title = NSString::from_str(snapshot.station.name);
+            let title = NSString::from_str(&tr(snapshot.station.name));
             let rate = NSNumber::new_f64(if snapshot.status == Status::Playing {
                 1.0
             } else {

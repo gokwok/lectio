@@ -1,0 +1,11 @@
+{
+  "items": [
+    {"summary": "V13 9276kHz USB/AM [Target: East Asia]", "start": {"dateTime": "2026-10-02T10:48:00Z"}},
+    {"summary": "P07 6986kHz USB", "start": {"dateTime": "2026-10-02T10:00:00Z"}},
+    {"summary": "F06 12209kHz RTTY", "start": {"dateTime": "2026-10-02T10:04:00Z"}},
+    {"summary": "X01 29001kHz AM", "start": {"dateTime": "2026-10-02T10:05:00Z"}},
+    {"summary": "V02 5883.5 kHz AM", "start": {"dateTime": "2026-10-02T18:30:00+08:00"}},
+    {"summary": "E10 8620kHz LSB", "start": {"dateTime": "2026-10-02T09:53:00Z"}},
+    {"summary": "E11 5432kHz USB", "start": {"dateTime": "2026-10-04T10:00:00Z"}}
+  ]
+}
