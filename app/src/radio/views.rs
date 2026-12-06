@@ -754,12 +754,11 @@ impl NowPlaying {
             }
             // 真机上 iOS 27 的音量条不在滑块中线上，喇叭对着轨道的中线摆，不对着整块。
             if let Some(slider) = slider.downcast_ref::<UISlider>() {
-                let track = slider.trackRectForBounds(slider.bounds());
-                let middle = slider.convertPoint_toView(
-                    CGPoint::new(0.0, track.origin.y + track.size.height / 2.0),
-                    Some(&self.volume_view),
-                );
-                let offset = middle.y - self.volume_view.bounds().size.height / 2.0;
+                // 整块的高度已经收成滑块的高度，滑块贴着顶边，所以只按滑块自己的尺寸算。
+                // 不读整块当下的 bounds：播放页弹出的过程中它还是旧值，算出来会来回跳。
+                let bounds = slider.bounds();
+                let track = slider.trackRectForBounds(bounds);
+                let offset = track.origin.y + track.size.height / 2.0 - bounds.size.height / 2.0;
                 for speaker in &self.speakers {
                     speaker.setTransform(CGAffineTransform {
                         a: 1.0,
