@@ -1,4 +1,4 @@
-//! 电台的「唱片」样式（`.design/fm-disc/spec.md`）：所有台排成一摞，焦点那张展开成方盘，其余收成书脊。
+//! 电台的「CD机」样式（`.design/fm-disc/spec.md`）：所有台像 CD 架上的盒子排成一排，焦点那张展开成方盒，其余收成书脊。
 //! 焦点 f 是 0…N−1 的连续量，由 CADisplayLink 里自己积分的弹簧推着走，每帧手算每张的位置和大小。
 
 use std::cell::{Cell, RefCell};
@@ -364,7 +364,7 @@ fn set_text(label: &UILabel, text: &str, size: f64, paper: &UIColor) {
     label.sizeToFit();
 }
 
-/// 一张唱片。容器是按钮：VoiceOver 拿它当一个元素，触摸全交给舞台上的手势。
+/// 一张 CD。容器是按钮：VoiceOver 拿它当一个元素，触摸全交给舞台上的手势。
 struct Disc {
     station: &'static Station,
     button: Retained<UIButton>,
