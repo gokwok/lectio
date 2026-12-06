@@ -44,19 +44,23 @@ const LAST_STATION: &str = "LectioRadioLastStation";
 const HUB: f64 = 0.25;
 const SPINE: f64 = 0.95;
 
-/// 焦点弹簧：(刚度, 阻尼)，质量 1。response 0.38、ζ 0.82 和 response 0.42、ζ 0.80 换算来的。
-const RELEASE: (f64, f64) = (273.0, 27.1);
-const PRESS: (f64, f64) = (224.0, 23.9);
+/// 焦点弹簧：(刚度, 阻尼)，质量 1。
+/// 松手后近距离落位：response 0.5、ζ 0.9，慢慢靠上去，不过冲。
+const RELEASE: (f64, f64) = (157.9, 22.6);
+/// 点书脊：response 0.32、ζ 0.95。一格约 0.2 秒开完，和参考 `expand-20fps.png` 的三四帧对得上。
+const PRESS: (f64, f64) = (385.5, 37.3);
 /// 减弱动态效果时松手：临界阻尼，response 0.25。
 const RELEASE_REDUCED: (f64, f64) = (631.7, 50.3);
-/// 超过 20 个台时远距离甩出去：临界阻尼，ω 4.5（response 1.4s）。投影 0.5 秒时初速度正好接上手指，
+/// 远距离甩出去：临界阻尼，ω 4.5（response 1.4s）。投影 0.5 秒时初速度正好接上手指，
 /// 之后一路减速，不会先加速再刹车。
 const FLING: (f64, f64) = (20.25, 9.0);
-/// 入场第三段的开盘弹簧：response 0.5、ζ 0.78。
-const OPENING: (f64, f64) = (157.9, 19.6);
+/// 入场第三段的开盘弹簧：response 0.6、ζ 0.85。
+const OPENING: (f64, f64) = (109.7, 17.8);
+/// 入场按规格的节奏放慢 1.5 倍，贴近参考 `intro.png`：桶形约 1 秒，压平后停一下再开盘。
+const INTRO_PACE: f64 = 1.5;
 
 /// 版面：按窗口算，不按机型。`vertical` 时横条从上往下排，主轴是 y。
-/// 比例照参考（`.design/fm-disc-ref/f5.png`、`f8.png`）：方盘边长 S，书脊厚 0.19S、长 0.95S，间距 0.025S，
+/// 比例照参考（`.design/fm-disc-ref/f5.png`、`f8.png`）：方盘边长 S，书脊厚 0.18S、长 0.95S，间距 0.025S，
 /// 所有书脊一样长，整排节奏均匀。放得下就居中，放不下（`scrolls`）镜头跟着焦点走。
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
@@ -578,6 +582,8 @@ struct Model {
     shown: bool,
     touch: Option<Touch>,
     detent: i64,
+    /// 松手后的滑行停稳时要轻轻打一下触感。
+    settle: bool,
     front: Option<usize>,
     last_frame: f64,
     snapshot: Option<Snapshot>,
@@ -698,6 +704,7 @@ pub fn page(
             shown: false,
             touch: None,
             detent: focus as i64,
+            settle: false,
             front: None,
             last_frame: 0.0,
             snapshot: None,
@@ -929,7 +936,10 @@ impl DiscStage {
 
     fn spring_to(&self, index: f64, spring: (f64, f64)) {
         let reduce = UIAccessibilityIsReduceMotionEnabled();
-        self.ivars().model.borrow_mut().spring = Some((
+        let mut model = self.ivars().model.borrow_mut();
+        model.settle = false;
+        model.detent = index as i64;
+        model.spring = Some((
             index,
             if reduce && (spring == RELEASE || spring == FLING) {
                 RELEASE_REDUCED
@@ -937,7 +947,17 @@ impl DiscStage {
                 spring
             },
         ));
+        drop(model);
         self.wake();
+    }
+
+    /// 松手后的滑行：途中不打触感，停稳时轻轻一下。
+    fn settle_softly(&self) {
+        let mut model = self.ivars().model.borrow_mut();
+        model.settle = true;
+        if let Some((_, light)) = self.ivars().impact.borrow().as_ref() {
+            light.prepare();
+        }
     }
 
     fn step(&self, now: f64) -> bool {
@@ -965,7 +985,7 @@ impl DiscStage {
                 animating = true;
             }
             Some(Intro::Running(start, (first, last))) => {
-                let elapsed = now - start;
+                let elapsed = (now - start) / INTRO_PACE;
                 if elapsed >= 0.8 {
                     let (opening, velocity) =
                         spring_step(model.opening, model.opening_velocity, 1.0, OPENING, dt);
@@ -992,6 +1012,12 @@ impl DiscStage {
                 model.focus = target;
                 model.velocity = 0.0;
                 model.spring = None;
+                if model.settle
+                    && let Some((_, light)) = self.ivars().impact.borrow().as_ref()
+                {
+                    light.impactOccurredWithIntensity(0.4);
+                }
+                model.settle = false;
             } else {
                 model.focus = focus;
                 model.velocity = velocity;
@@ -1103,12 +1129,8 @@ impl DiscStage {
                             spring(&disc.button, 0.97, 0.0);
                             spring(&disc.shadow, 0.97, 0.0);
                         }
-                    } else {
-                        if let Some(selection) = self.ivars().selection.borrow().as_ref() {
-                            selection.selectionChanged();
-                        }
-                        self.ivars().model.borrow_mut().detent = index as i64;
-                        self.spring_to(index as f64, PRESS);
+                    } else if let Some(selection) = self.ivars().selection.borrow().as_ref() {
+                        selection.prepare();
                     }
                 }
                 self.lay_out();
@@ -1137,6 +1159,8 @@ impl DiscStage {
                     let Some((base, origin)) = touch.drag else {
                         return;
                     };
+                    // 慢慢翻才一格一响；快速划过时不打，免得台多了嗡嗡响。
+                    let slow = touch.velocity.abs() / (geometry.thickness + geometry.gap) < 8.0;
                     let stations = &self.ivars().stations;
                     let raw = base + (main - origin) / (geometry.thickness + geometry.gap);
                     let focus = rubber_band(raw, (stations.len() - 1) as f64);
@@ -1144,7 +1168,7 @@ impl DiscStage {
                     model.velocity = 0.0;
                     model.focus = focus;
                     let detent = focus.round() as i64;
-                    let crossed = detent != model.detent;
+                    let crossed = detent != model.detent && slow;
                     model.detent = detent;
                     (crossed, release_press)
                 };
@@ -1186,17 +1210,7 @@ impl DiscStage {
                         touch.velocity / step
                     };
                     let last = (self.ivars().stations.len() - 1) as f64;
-                    let nearest = focus.round().clamp(0.0, last);
-                    if self.ivars().stations.len() <= 20 {
-                        let target = (focus + velocity * 0.15)
-                            .round()
-                            .clamp(nearest - 2.0, nearest + 2.0)
-                            .clamp(0.0, last);
-                        self.ivars().model.borrow_mut().velocity = velocity;
-                        self.spring_to(target, RELEASE);
-                        return;
-                    }
-                    // 长列表按系统列表的减速投影：0.5 秒能滑多远就停在那附近的整数上。
+                    // 按系统列表的减速投影：0.5 秒能滑多远就停在那附近的整数上。
                     let target = (focus + velocity * 0.5).round().clamp(0.0, last);
                     let distance = (target - focus).abs();
                     if distance > 3.0 {
@@ -1208,17 +1222,27 @@ impl DiscStage {
                         self.ivars().model.borrow_mut().velocity = velocity;
                         self.spring_to(target, RELEASE);
                     }
+                    self.settle_softly();
                     return;
                 }
                 if touch.caught {
                     let last = (self.ivars().stations.len() - 1) as f64;
-                    let focus = self.ivars().model.borrow().focus;
-                    self.spring_to(focus.round().clamp(0.0, last), RELEASE);
+                    let target = self.ivars().model.borrow().focus.round().clamp(0.0, last);
+                    self.spring_to(target, RELEASE);
+                    self.settle_softly();
                     return;
                 }
                 let moved = (point.x - touch.point.x).hypot(point.y - touch.point.y);
-                let tapped = ended && touch.pressed_open && moved < 8.0 && now - touch.began < 0.3;
-                if let (true, Some(index)) = (tapped, touch.hit) {
+                let Some(index) = touch.hit.filter(|_| ended && moved < 8.0) else {
+                    return;
+                };
+                if !touch.pressed_open {
+                    // 书脊抬手时才弹过去：从书脊上开始拖不会先被拽一下。
+                    if let Some(selection) = self.ivars().selection.borrow().as_ref() {
+                        selection.selectionChanged();
+                    }
+                    self.spring_to(index as f64, PRESS);
+                } else if now - touch.began < 0.3 {
                     self.play(index);
                 }
             }
@@ -1342,7 +1366,9 @@ impl DiscStage {
             });
             let intro = match model.intro {
                 Some(Intro::Pending) => Some((0.0, (0, self.ivars().stations.len() - 1))),
-                Some(Intro::Running(start, shown)) => Some((model.last_frame - start, shown)),
+                Some(Intro::Running(start, shown)) => {
+                    Some(((model.last_frame - start) / INTRO_PACE, shown))
+                }
                 None => None,
             };
             (model.focus, model.opening, intro, on_air, model.front)
@@ -1427,7 +1453,8 @@ impl DiscStage {
                 let d = index as f64 - (first + last_shown) as f64 / 2.0;
                 let reach = d.abs();
                 let theta = (d * tilt).clamp(-64.0, 64.0).to_radians();
-                let radius = 143.0;
+                // 桶的半径让相邻两张差一个角度时正好隔一格。
+                let radius = (geometry.thickness + geometry.gap) / tilt.to_radians().sin();
                 let start_alpha = (1.0 - 0.22 * reach).max(0.1);
                 let appear = bezier(
                     0.0,
