@@ -1244,9 +1244,13 @@ impl DiscStage {
                     return;
                 }
                 // 按住正在甩的焦点就停在原处，像按住在减速的列表；这一下不算点按。
+                // 甩的弹簧收尾很长，离目标不到半张时已经停在那张上了，照常按。
                 let caught = {
                     let mut model = self.ivars().model.borrow_mut();
-                    let flinging = model.spring.is_some_and(|(_, spring)| spring == FLING);
+                    let focus = model.focus;
+                    let flinging = model.spring.is_some_and(|(target, spring)| {
+                        spring == FLING && (target - focus).abs() > 0.5
+                    });
                     if flinging {
                         model.spring = None;
                         model.velocity = 0.0;
