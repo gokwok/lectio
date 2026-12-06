@@ -58,6 +58,9 @@ const EDGE_TURN: f64 = 18.0;
 /// 封面变透明和恢复：临界阻尼，response 0.75 秒，约 0.8 秒走完。
 const GLASS: (f64, f64) = (70.2, 16.8);
 
+/// 在播的台滚出屏幕时，渐隐区里那枚小 CD 的直径。
+const BEACON: f64 = 28.0;
+
 /// 焦点弹簧：(刚度, 阻尼)，质量 1。
 /// 松手后近距离落位：response 0.5、ζ 0.9，慢慢靠上去，不过冲。
 const RELEASE: (f64, f64) = (157.9, 22.6);
@@ -845,6 +848,8 @@ struct Touch {
     velocity: f64,
     /// 按下时截住了正在甩的焦点。
     caught: bool,
+    /// 按在渐隐区里那枚小 CD 上。
+    beacon: bool,
 }
 
 struct Model {
@@ -876,6 +881,10 @@ pub struct StageState {
     discs: Vec<Disc>,
     platters: RefCell<Vec<Platter>>,
     disc_images: RefCell<Option<[Retained<UIImage>; 2]>>,
+    /// 在播的台滚出屏幕时，在它那一端的渐隐区里露出的小 CD：底是银边，上面转的是盘标。
+    beacon: Retained<UIButton>,
+    beacon_rim: Retained<UIImageView>,
+    beacon_label: Retained<UIImageView>,
     geometry: Cell<Option<Geometry>>,
     model: RefCell<Model>,
     link: RefCell<Option<Retained<CADisplayLink>>>,
@@ -968,6 +977,48 @@ pub fn page(
         })
         .unwrap_or(0) as f64;
     let count = stations.len();
+    let beacon = UIButton::new(mtm);
+    beacon.setBounds(rect(0.0, 0.0, BEACON, BEACON));
+    beacon.setAlpha(0.0);
+    beacon.setHidden(true);
+    let beacon_shadow = beacon.layer();
+    beacon_shadow.setShadowColor(Some(&*unsafe { UIColor::blackColor().CGColor() }));
+    beacon_shadow.setShadowRadius(3.0);
+    beacon_shadow.setShadowOffset(CGSize::new(0.0, 1.0));
+    beacon_shadow.setShadowOpacity(0.3);
+    beacon_shadow.setShadowPath(Some(
+        &UIBezierPath::bezierPathWithOvalInRect(rect(0.0, 0.0, BEACON, BEACON)).CGPath(),
+    ));
+    let beacon_rim = UIImageView::new(mtm);
+    beacon_rim.setFrame(rect(0.0, 0.0, BEACON, BEACON));
+    let beacon_label = UIImageView::new(mtm);
+    let label = 0.62 * BEACON;
+    beacon_label.setFrame(rect(
+        (BEACON - label) / 2.0,
+        (BEACON - label) / 2.0,
+        label,
+        label,
+    ));
+    beacon_label.setContentMode(objc2_ui_kit::UIViewContentMode::ScaleAspectFill);
+    beacon_label.layer().setCornerRadius(label / 2.0);
+    beacon_label.layer().setMasksToBounds(true);
+    let hole = UIView::new(mtm);
+    let size = 0.2 * BEACON;
+    hole.setFrame(rect(
+        (BEACON - size) / 2.0,
+        (BEACON - size) / 2.0,
+        size,
+        size,
+    ));
+    hole.setBackgroundColor(Some(&color(0x0E0E10)));
+    hole.layer().setCornerRadius(size / 2.0);
+    hole.layer().setBorderWidth(1.0);
+    hole.layer()
+        .setBorderColor(Some(&*unsafe { white(0.35).CGColor() }));
+    for view in [&*beacon_rim, &*beacon_label, &*hole] {
+        view.setUserInteractionEnabled(false);
+        beacon.addSubview(view);
+    }
     let stage = DiscStage::alloc(mtm).set_ivars(StageState {
         stations,
         shelf,
@@ -975,6 +1026,9 @@ pub fn page(
         discs,
         platters: RefCell::new(Vec::new()),
         disc_images: RefCell::new(None),
+        beacon,
+        beacon_rim,
+        beacon_label,
         geometry: Cell::new(None),
         model: RefCell::new(Model {
             focus,
@@ -1001,6 +1055,7 @@ pub fn page(
     let stage: Retained<DiscStage> = unsafe { msg_send![super(stage), init] };
     stage.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
     stage.addSubview(&stage.ivars().shelf);
+    stage.addSubview(&stage.ivars().beacon);
     let press = unsafe {
         UILongPressGestureRecognizer::initWithTarget_action(
             UILongPressGestureRecognizer::alloc(mtm),
@@ -1029,6 +1084,20 @@ pub fn page(
             UIControlEvents::PrimaryActionTriggered,
         );
     }
+
+    // VoiceOver 点它也弹回正在播的台；手指的点按在舞台的手势里处理。
+    let weak = Weak::from(&*stage);
+    stage.ivars().beacon.addAction_forControlEvents(
+        &action(
+            move || {
+                if let Some(stage) = weak.load() {
+                    stage.return_to_playing();
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::PrimaryActionTriggered,
+    );
 
     let weak = Weak::from(&*stage);
     let refresh = RcBlock::new(move |_: NonNull<NSNotification>| {
@@ -1158,6 +1227,7 @@ impl DiscStage {
             for platter in self.ivars().platters.borrow().iter() {
                 platter.shape(geometry, &images);
             }
+            self.ivars().beacon_rim.setImage(Some(&images[1]));
             self.ivars().disc_images.replace(Some(images));
         }
         self.lay_out();
@@ -1392,7 +1462,22 @@ impl DiscStage {
                     last: (now, main),
                     velocity: 0.0,
                     caught: false,
+                    beacon: false,
                 };
+                // 小 CD 只有 28pt，按 44pt 算按中。
+                let beacon = &self.ivars().beacon;
+                let center = beacon.center();
+                if !beacon.isHidden()
+                    && beacon.alpha() > 0.5
+                    && (point.x - center.x).abs() <= 22.0
+                    && (point.y - center.y).abs() <= 22.0
+                {
+                    self.ivars().model.borrow_mut().touch = Some(Touch {
+                        beacon: true,
+                        ..touch
+                    });
+                    return;
+                }
                 // 按住正在甩的焦点就停在原处，像按住在减速的列表；这一下不算点按。
                 // 甩的弹簧收尾很长，离目标不到半张时已经停在那张上了，照常按。
                 let caught = {
@@ -1567,6 +1652,13 @@ impl DiscStage {
                     self.settle_softly();
                     return;
                 }
+                if touch.beacon {
+                    let moved = (point.x - touch.point.x).hypot(point.y - touch.point.y);
+                    if ended && moved < 12.0 {
+                        self.return_to_playing();
+                    }
+                    return;
+                }
                 if touch.caught {
                     let last = (self.ivars().stations.len() - 1) as f64;
                     let target = self.ivars().model.borrow().focus.round().clamp(0.0, last);
@@ -1589,6 +1681,19 @@ impl DiscStage {
                 }
             }
         }
+    }
+
+    /// 点渐隐区里的小 CD：焦点弹回正在播的台，和迷你条切台时一样。
+    fn return_to_playing(&self) {
+        let snapshot = self.ivars().model.borrow().snapshot.clone();
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        if let Some(selection) = self.ivars().selection.borrow().as_ref() {
+            selection.selectionChanged();
+        }
+        let index = station_index(&self.ivars().stations, snapshot.station);
+        self.spring_to(index as f64, PRESS);
     }
 
     /// 点按已开的盘：不是当前台就换过去开播，是当前台就播放、暂停切换。
@@ -1666,6 +1771,15 @@ impl DiscStage {
                     turn(&platter.edge.layer(), edge(from), edge(to), false);
                 }
             }
+            // 小 CD 慢慢转，转速是盒里那张的一半不到。
+            if desired.is_none_or(|(playing, _)| playing == index) {
+                turn(
+                    &self.ivars().beacon_label.layer(),
+                    0.4 * from,
+                    0.4 * to,
+                    true,
+                );
+            }
         };
         match (applied, desired) {
             (Some((old, from)), Some((index, to))) if old == index => {
@@ -1696,6 +1810,12 @@ impl DiscStage {
             }
         }
         self.ivars().model.borrow_mut().spin = desired;
+        let name = snapshot.as_ref().map(|snapshot| {
+            NSString::from_str(&tr("Now Playing: {0}").replace("{0}", &tr(snapshot.station.name)))
+        });
+        self.ivars()
+            .beacon
+            .setAccessibilityLabel(name.as_deref(), self.mtm());
         self.wake();
         let dancing = snapshot.as_ref().and_then(|snapshot| {
             (snapshot.status == Status::Playing && !reduce)
@@ -1979,6 +2099,49 @@ impl DiscStage {
             disc.caps.setAlpha(1.0 - smoothstep(0.0, 0.6, open));
             disc.case.setAlpha(smoothstep(0.4, 1.0, open));
             disc.status.setAlpha(open);
+        }
+
+        // 当前的台（暂停也算）被挤出屏幕时，在它那一端的渐隐区里露出小 CD；台回到屏幕里就淡出。
+        let beacon = current
+            .filter(|_| geometry.scrolls && intro.is_none())
+            .map(|index| {
+                let Slot { size, along, .. } = slots[index];
+                let shown =
+                    (along + size / 2.0).min(start + length) - (along - size / 2.0).max(start);
+                let head = along < start + length / 2.0;
+                (index, 1.0 - smoothstep(0.0, thickness, shown), head)
+            });
+        let alpha = beacon.map_or(0.0, |(_, alpha, _)| alpha);
+        let view = &self.ivars().beacon;
+        view.setAlpha(alpha);
+        view.setHidden(alpha <= 0.0);
+        if let Some((index, _, head)) = beacon.filter(|_| alpha > 0.0) {
+            let main = if head {
+                start + BEACON / 2.0 + 2.0
+            } else {
+                start + length - BEACON / 2.0 - 2.0
+            };
+            view.setCenter(if vertical {
+                CGPoint::new(middle, main)
+            } else {
+                CGPoint::new(main, middle)
+            });
+            if let Some(platter) = self
+                .ivars()
+                .platters
+                .borrow()
+                .iter()
+                .find(|platter| platter.index == index)
+            {
+                let label = platter.label.image();
+                let current = self.ivars().beacon_label.image();
+                if label.as_ref().map(Retained::as_ptr) != current.as_ref().map(Retained::as_ptr) {
+                    self.ivars().beacon_label.setImage(label.as_deref());
+                    self.ivars()
+                        .beacon_label
+                        .setBackgroundColor(platter.label.backgroundColor().as_deref());
+                }
+            }
         }
         CATransaction::commit();
     }

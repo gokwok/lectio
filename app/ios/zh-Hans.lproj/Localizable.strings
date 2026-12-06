@@ -482,6 +482,7 @@
 "Radio Style" = "电台样式";
 "CD Player" = "CD机";
 "Now Playing" = "正在播放";
+"Now Playing: {0}" = "正在播放：{0}";
 "FM Motion" = "电台动效";
 "Still" = "静止";
 "Breathing" = "呼吸";
