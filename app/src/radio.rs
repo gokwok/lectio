@@ -1,5 +1,10 @@
 use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -77,6 +82,7 @@ pub struct Radio {
     seconds: f64,
     observer_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     metadata: Option<Retained<MetadataDelegate>>,
+    relay: Option<LiveRelay>,
     commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
     clock: Option<Task<()>>,
     #[cfg(debug_assertions)]
@@ -100,6 +106,7 @@ impl Radio {
             seconds: 0.0,
             observer_tokens: Vec::new(),
             metadata: None,
+            relay: None,
             commands: Vec::new(),
             clock: None,
             #[cfg(debug_assertions)]
@@ -158,7 +165,7 @@ impl Radio {
             .spawn(async move { radio::resolve(station.source) });
         cx.spawn(async move |shell, cx| {
             let result = work.await;
-            let _ = shell.update(cx, |shell, cx| shell.radio_resolved(selection, result, cx));
+            let _ = shell.update(cx, |shell, _| shell.radio_resolved(selection, result));
         })
         .detach();
         if self.commands.is_empty() {
@@ -216,14 +223,28 @@ impl Radio {
             self.player.replaceCurrentItemWithPlayerItem(None);
         }
         self.metadata = None;
+        self.relay = None;
     }
 
     fn next_item(&mut self) {
         self.clear_item();
-        let Some((url, address)) = self.pending.pop_front().and_then(|url| {
-            let address = NSURL::URLWithString(&NSString::from_str(url.as_str()))?;
-            Some((url, address))
-        }) else {
+        let Some(url) = self.pending.pop_front() else {
+            self.interrupt();
+            return;
+        };
+        let mut playback_url = url.as_str().to_owned();
+        // iOS 27 的媒体 ATS 例外仍会拦住裸 IP。只转发这一条音频流，让其他请求继续使用原来的 ATS 策略。
+        if url.scheme() == "http"
+            && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        {
+            let Ok((relay, local_url)) = LiveRelay::new(url.clone()) else {
+                self.interrupt();
+                return;
+            };
+            self.relay = Some(relay);
+            playback_url = local_url;
+        }
+        let Some(address) = NSURL::URLWithString(&NSString::from_str(&playback_url)) else {
             self.interrupt();
             return;
         };
@@ -319,10 +340,18 @@ impl Radio {
     }
 
     pub fn set_dubbing(&mut self, dubbing: bool) {
-        if self.dubbing != dubbing {
-            self.dubbing = dubbing;
-            self.apply_playback();
+        if self.dubbing == dubbing {
+            return;
         }
+        self.dubbing = dubbing;
+        #[cfg(debug_assertions)]
+        if let Some(snapshot) = &self.snapshot {
+            eprintln!(
+                "[FM] station={} item={} dubbing={dubbing} currentTime={:.2}",
+                snapshot.station.id, self.item, self.seconds
+            );
+        }
+        self.apply_playback();
     }
 
     fn apply_playback(&mut self) {
@@ -360,7 +389,7 @@ impl Radio {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                if shell.update(cx, |shell, cx| shell.radio_tick(cx)).is_err() {
+                if shell.update(cx, |shell, _| shell.radio_tick()).is_err() {
                     break;
                 }
             }
@@ -527,6 +556,128 @@ fn attach_metadata(item: &AVPlayerItem, id: u64) -> Option<Retained<MetadataDele
         item.addOutput(&output);
     }
     Some(delegate)
+}
+
+struct LiveRelay {
+    stopped: Arc<AtomicBool>,
+    thread: Thread,
+}
+
+impl LiveRelay {
+    fn new(upstream: Url) -> io::Result<(Self, String)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let address = format!("http://localhost:{}/live", listener.local_addr()?.port());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let close = stopped.clone();
+        let relay = thread::Builder::new()
+            .name("FM stream".into())
+            .spawn(move || {
+                let agent = ureq::Agent::config_builder()
+                    .max_redirects(0)
+                    .timeout_connect(Some(Duration::from_secs(6)))
+                    .timeout_per_read(Some(Duration::from_secs(8)))
+                    .build()
+                    .new_agent();
+                while !close.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            let result = relay_audio(socket, &agent, &upstream, &close);
+                            #[cfg(debug_assertions)]
+                            if let Err(error) = &result {
+                                eprintln!("[FM] live relay: {error:#}");
+                            }
+                            let _ = result;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::park_timeout(Duration::from_millis(50));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok((
+            Self {
+                stopped,
+                thread: relay.thread().clone(),
+            },
+            address,
+        ))
+    }
+}
+
+impl Drop for LiveRelay {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+    }
+}
+
+fn relay_audio(
+    mut socket: TcpStream,
+    agent: &ureq::Agent,
+    upstream: &Url,
+    stopped: &AtomicBool,
+) -> anyhow::Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut lines = BufReader::new(&socket).take(8192).lines();
+    let Some(request) = lines.next().transpose()? else {
+        return Ok(());
+    };
+    let mut words = request.split_whitespace();
+    let method = words.next();
+    if !matches!(method, Some("GET" | "HEAD")) || words.next() != Some("/live") {
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+    let mut metadata = false;
+    for line in lines {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("icy-metadata")
+            && value.trim() == "1"
+        {
+            metadata = true;
+        }
+    }
+    let mut get = agent
+        .get(upstream.as_str())
+        .header("User-Agent", "AppleCoreMedia/1.0");
+    if metadata {
+        get = get.header("Icy-MetaData", "1");
+    }
+    let response = match get.call() {
+        Ok(response) if response.status().is_success() => response,
+        _ => {
+            socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
+            return Ok(());
+        }
+    };
+    socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n")?;
+    for name in ["content-type", "icy-metaint"] {
+        if let Some(value) = response.headers().get(name) {
+            write!(socket, "{name}: {}\r\n", value.to_str()?)?;
+        }
+    }
+    socket.write_all(b"\r\n")?;
+    if method == Some("HEAD") {
+        return Ok(());
+    }
+
+    let mut stream = response.into_body().into_reader();
+    let mut buffer = [0; 8192];
+    while !stopped.load(Ordering::Relaxed) {
+        let length = stream.read(&mut buffer)?;
+        if length == 0 {
+            break;
+        }
+        socket.write_all(&buffer[..length])?;
+    }
+    Ok(())
 }
 
 #[path = "radio/views.rs"]

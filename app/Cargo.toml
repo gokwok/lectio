@@ -25,7 +25,6 @@ gpui_ios.workspace = true
 objc2.workspace = true
 objc2-avf-audio.workspace = true
 objc2-av-foundation.workspace = true
-objc2-core-media.workspace = true
 objc2-media-player.workspace = true
 rand.workspace = true
 block2.workspace = true

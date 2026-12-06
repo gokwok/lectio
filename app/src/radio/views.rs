@@ -1,4 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use block2::RcBlock;
 
 use lectio_core::radio::{Group, STATIONS, Station};
 use objc2::rc::{Retained, Weak};
@@ -263,7 +266,8 @@ struct NowPlaying {
     subtitle: Retained<UILabel>,
     status: Retained<UILabel>,
     toggle: Retained<UIButton>,
-    breathing: Cell<bool>,
+    presented: Cell<bool>,
+    wants_breathing: Cell<bool>,
 }
 
 impl NowPlaying {
@@ -378,7 +382,7 @@ impl NowPlaying {
                     .constraintEqualToAnchor(&safe.trailingAnchor()),
                 content
                     .topAnchor()
-                    .constraintEqualToAnchor_constant(&guide.topAnchor(), 16.0),
+                    .constraintEqualToAnchor_constant(&guide.topAnchor(), 31.0),
                 content
                     .bottomAnchor()
                     .constraintEqualToAnchor_constant(&guide.bottomAnchor(), -26.0),
@@ -419,7 +423,8 @@ impl NowPlaying {
             subtitle,
             status,
             toggle,
-            breathing: Cell::new(false),
+            presented: Cell::new(false),
+            wants_breathing: Cell::new(false),
         }
     }
 
@@ -442,13 +447,25 @@ impl NowPlaying {
         self.status.setHidden(message.is_none());
         update_toggle(&self.toggle, snapshot.wants_play, 27.0);
 
-        let breathe = snapshot.status == Status::Playing
-            && RadioMotion::stored() == RadioMotion::Breathe
-            && !UIAccessibilityIsReduceMotionEnabled();
-        if self.breathing.replace(breathe) == breathe {
+        self.wants_breathing.set(
+            snapshot.status == Status::Playing
+                && RadioMotion::stored() == RadioMotion::Breathe
+                && !UIAccessibilityIsReduceMotionEnabled(),
+        );
+        self.update_motion();
+    }
+
+    fn update_motion(&self) {
+        if !self.presented.get() {
             return;
         }
         let layer = self.cover.layer();
+        let breathe = self.wants_breathing.get();
+        let scaling =
+            unsafe { layer.animationForKey(&NSString::from_str("transform.scale")) }.is_some();
+        if scaling == breathe {
+            return;
+        }
         for (property, from, to) in [
             ("transform.scale", 1.0, 1.045),
             ("shadowOpacity", 0.18, 0.55),
@@ -488,7 +505,7 @@ fn update_toggle(button: &UIButton, playing: bool, size: f64) {
 
 pub struct Views {
     mini: RefCell<Option<MiniPlayer>>,
-    sheet: RefCell<Option<NowPlaying>>,
+    sheet: RefCell<Option<Rc<NowPlaying>>>,
 }
 
 impl Views {
@@ -524,9 +541,19 @@ impl Views {
         {
             return;
         }
-        let player = NowPlaying::new(snapshot.station, owner.mtm());
+        let player = Rc::new(NowPlaying::new(snapshot.station, owner.mtm()));
         player.update(snapshot);
-        owner.presentViewController_animated_completion(&player.controller, true, None);
+        let appeared = player.clone();
+        // UIKit 布置新面板时会移除封面层的动画，进场之后再开始呼吸。
+        let completion = RcBlock::new(move || {
+            appeared.presented.set(true);
+            appeared.update_motion();
+        });
+        owner.presentViewController_animated_completion(
+            &player.controller,
+            true,
+            Some(&completion),
+        );
         *sheet = Some(player);
     }
 }

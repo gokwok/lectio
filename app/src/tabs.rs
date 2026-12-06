@@ -575,11 +575,9 @@ fn build(
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&title));
-            if tab != Tab::Radio {
-                content
-                    .navigationItem()
-                    .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
-            }
+            content
+                .navigationItem()
+                .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
             let navigation = navigation(&content, mtm);
             let item = UITabBarItem::initWithTitle_image_tag(
                 UITabBarItem::alloc(mtm),

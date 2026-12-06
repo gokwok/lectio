@@ -384,19 +384,14 @@ impl Shell {
     }
 
     #[cfg(target_os = "ios")]
-    pub(crate) fn radio_resolved(
-        &mut self,
-        selection: u64,
-        urls: Result<Vec<url::Url>>,
-        _: &mut Context<Self>,
-    ) {
+    pub(crate) fn radio_resolved(&mut self, selection: u64, urls: Result<Vec<url::Url>>) {
         let before = self.radio.snapshot().cloned();
         self.radio.resolved(selection, urls);
         self.radio_updated(before.as_ref());
     }
 
     #[cfg(target_os = "ios")]
-    pub(crate) fn radio_tick(&mut self, _: &mut Context<Self>) {
+    pub(crate) fn radio_tick(&mut self) {
         let before = self.radio.snapshot().cloned();
         #[cfg(debug_assertions)]
         let location = {
