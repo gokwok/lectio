@@ -36,14 +36,19 @@ use crate::store::{activate, horizontal, insets, padded, page, vertical};
 use super::disc::DiscStage;
 use super::{Event, Snapshot, Status, emit};
 
+pub(super) fn group_name(group: Group) -> &'static str {
+    match group {
+        Group::Ambient => "Atmosphere",
+        Group::Night => "Night",
+        Group::Signal => "Signals",
+    }
+}
+
 fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
     let controller = UIViewController::new(mtm);
     let (_, content) = page(&controller, &tr("FM"), 23.0, insets(9.0, 0.0, 26.0, 0.0));
-    for (group, name) in [
-        (Group::Ambient, "Atmosphere"),
-        (Group::Night, "Night"),
-        (Group::Signal, "Signals"),
-    ] {
+    for group in [Group::Ambient, Group::Night, Group::Signal] {
+        let name = group_name(group);
         let section = vertical(10.0, mtm);
         let heading = label(
             &tr(name),
@@ -843,7 +848,8 @@ impl Views {
                 station_list(mtm)
             }
             RadioStyle::Discs => {
-                let (controller, stage) = super::disc::page(snapshot, mtm);
+                let stations = STATIONS.iter().collect();
+                let (controller, stage) = super::disc::page(stations, snapshot, mtm);
                 self.discs.replace(Some(stage));
                 controller
             }
