@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use lectio_core::radio::{self, Station};
+use lectio_core::radio::{self, CoverArt, Station};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker};
@@ -37,6 +37,15 @@ pub fn cover_image(station: &'static Station, mtm: MainThreadMarker) -> Retained
     view.setContentMode(UIViewContentMode::ScaleAspectFill);
     view.setClipsToBounds(true);
     view.setBackgroundColor(Some(&color(station.cover.ink)));
+    if station.cover.art == CoverArt::Bundled
+        && let Some(image) = UIImage::imageNamed(&NSString::from_str(&format!(
+            "RadioCovers/{}.jpg",
+            station.id
+        )))
+    {
+        view.setImage(Some(&image));
+        return view;
+    }
     let path = cache_path(station);
     if let Some(image) =
         UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()))

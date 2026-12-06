@@ -81,3 +81,27 @@ fn draw_cover_backdrops_in_each_station_palette() {
         assert!(brightest.unwrap() > 300, "{}", station.id);
     }
 }
+
+#[test]
+fn bundled_station_sleeves_open_from_the_catalog() {
+    use lectio_core::radio::{CoverArt, STATIONS};
+    use std::{collections::HashSet, path::Path};
+
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/ios/RadioCovers");
+    let mut ids = HashSet::new();
+    let mut numbers = HashSet::new();
+    for station in STATIONS {
+        assert!(ids.insert(station.id), "Duplicate station {}", station.id);
+        assert!(
+            numbers.insert(station.cover.number),
+            "Duplicate sleeve number for {}",
+            station.id
+        );
+        if station.cover.art == CoverArt::Bundled {
+            let path = folder.join(format!("{}.jpg", station.id));
+            let cover =
+                image::open(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert_eq!(cover.width(), cover.height(), "{}", station.id);
+        }
+    }
+}

@@ -41,14 +41,20 @@ pub(super) fn group_name(group: Group) -> &'static str {
         Group::Ambient => "Atmosphere",
         Group::Night => "Night",
         Group::Signal => "Signals",
+        Group::Focus => "Focus",
+        Group::Classical => "Classical",
+        Group::Jazz => "Jazz",
+        Group::Beats => "Electronic",
+        Group::Roots => "Roots",
+        Group::Scores => "Soundtracks",
     }
 }
 
 fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
     let controller = UIViewController::new(mtm);
     let (_, content) = page(&controller, &tr("FM"), 23.0, insets(9.0, 0.0, 26.0, 0.0));
-    for group in [Group::Ambient, Group::Night, Group::Signal] {
-        let name = group_name(group);
+    for stations in STATIONS.chunk_by(|a, b| a.group == b.group) {
+        let name = group_name(stations[0].group);
         let section = vertical(10.0, mtm);
         let heading = label(
             &tr(name),
@@ -93,7 +99,7 @@ fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
             mtm,
         );
 
-        for station in STATIONS.iter().filter(|station| station.group == group) {
+        for station in stations {
             let button = UIButton::new(mtm);
             let description = tr(station.description);
             button.setAccessibilityLabel(Some(&NSString::from_str(&tr(station.name))), mtm);
