@@ -284,7 +284,24 @@ fn shell_image(side: f64, vertical: bool) -> Retained<UIImage> {
 
 fn set_text(label: &UILabel, text: &str, size: f64, paper: &UIColor) {
     let font = UIFont::monospacedSystemFontOfSize_weight(size, unsafe { UIFontWeightMedium });
-    label.setAttributedText(Some(&attributed(text, &font, paper, 0.6)));
+    // 书脊横跨封面的亮处和暗处，paper 色正是封面最亮的那层，在亮处会糊掉；书脊改用白字加阴影。阴影烘进文字位图，拖动时不另算。
+    let text = objc2_foundation::NSMutableAttributedString::from_attributed_nsstring(&attributed(
+        text, &font, paper, 0.6,
+    ));
+    let shadow = objc2_ui_kit::NSShadow::new();
+    shadow.setShadowOffset(CGSize::new(0.0, 0.5));
+    shadow.setShadowBlurRadius(3.0);
+    let ink = UIColor::colorWithWhite_alpha(0.0, 0.5);
+    // SAFETY: NSShadow 的 shadowColor 在 UIKit 里是 UIColor；属性值是 NSShadow。
+    unsafe {
+        shadow.setShadowColor(Some(&ink));
+        text.addAttribute_value_range(
+            objc2_ui_kit::NSShadowAttributeName,
+            &shadow,
+            objc2_foundation::NSRange::new(0, text.length()),
+        );
+    }
+    label.setAttributedText(Some(&text));
     label.sizeToFit();
 }
 
@@ -311,7 +328,6 @@ struct Disc {
 
 impl Disc {
     fn new(station: &'static Station, mtm: MainThreadMarker) -> Self {
-        let paper = color(station.cover.paper);
         let button = UIButton::new(mtm);
         button.setClipsToBounds(true);
         let layer = button.layer();
@@ -384,25 +400,26 @@ impl Disc {
         spine.setUserInteractionEnabled(false);
         let number = UILabel::new(mtm);
         let name = UILabel::new(mtm);
+        let white = UIColor::whiteColor();
         set_text(
             &number,
             &format!("N°{:02}", station.cover.number),
             10.0,
-            &paper,
+            &white,
         );
-        set_text(&name, &tr(station.name).to_uppercase(), 10.0, &paper);
+        set_text(&name, &tr(station.name).to_uppercase(), 10.0, &white);
         name.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingTail);
-        number.setAlpha(0.75);
-        name.setAlpha(0.75);
+        number.setAlpha(0.85);
+        name.setAlpha(0.85);
         let bars = UIView::new(mtm);
         bars.setBounds(rect(0.0, 0.0, 14.0, 10.0));
         for index in 0..3 {
             let bar = UIView::new(mtm);
-            bar.setBackgroundColor(Some(&paper));
+            bar.setBackgroundColor(Some(&white));
             bar.layer().setAnchorPoint(CGPoint::new(0.5, 1.0));
             bar.layer().setCornerRadius(1.0);
             bar.setFrame(rect(f64::from(index) * 5.0, 0.0, 3.0, 10.0));
-            bar.setAlpha(0.75);
+            bar.setAlpha(0.85);
             bars.addSubview(&bar);
         }
         spine.addSubview(&number);
@@ -1243,11 +1260,11 @@ impl DiscStage {
             let mut along = cursor + main / 2.0;
             cursor += main + gap_after(index);
 
-            // 入场：先是绕副轴的桶形，再压平成一排，最后开盘。
+            // 入场：先是以整摞中间为轴的桶形，再压平成一排，最后开盘。桶形不跟焦点走，否则焦点在首尾时只往一边长。
             let mut alpha = 1.0;
             let mut transform = unsafe { objc2_quartz_core::CATransform3DIdentity };
             if let Some(elapsed) = intro {
-                let d = index as f64 - focus.round();
+                let d = index as f64 - last / 2.0;
                 let reach = d.abs();
                 let theta = (d * 16.0).clamp(-64.0, 64.0).to_radians();
                 let radius = 143.0;

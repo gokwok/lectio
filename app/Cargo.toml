@@ -32,6 +32,7 @@ block2.workspace = true
 dispatch2 = "0.3.1"
 objc2-ui-kit = { workspace = true, features = [
     "UIAccessibility", "objc2-quartz-core",
+    "NSShadow",
     "UIBarButtonItem",
     "UIBarItem",
     "UIEditMenuInteraction",
