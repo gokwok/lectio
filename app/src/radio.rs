@@ -43,13 +43,22 @@ mod websdr;
 #[derive(Clone, Debug)]
 pub enum Event {
     Select(&'static Station),
+    /// 唱片页点开的台：和 Select 一样开播，只是不弹播放页。
+    Play(&'static Station),
     ShowPlayer,
     Toggle,
     SetPlaying(bool),
     Close,
     MotionChanged,
-    ItemEnded { item: u64, finished: bool },
-    Metadata { item: u64, title: Option<String> },
+    StyleChanged,
+    ItemEnded {
+        item: u64,
+        finished: bool,
+    },
+    Metadata {
+        item: u64,
+        title: Option<String>,
+    },
 }
 
 fn emit(event: Event) {
@@ -128,7 +137,7 @@ impl Radio {
 
     pub fn handle(&mut self, event: Event, cx: &mut Context<Shell>) {
         match event {
-            Event::Select(station) => match &self.snapshot {
+            Event::Select(station) | Event::Play(station) => match &self.snapshot {
                 Some(snapshot) if snapshot.station == station => self.set_playing(true, cx),
                 _ => self.select(station, cx),
             },
@@ -763,5 +772,7 @@ fn relay_audio(
 
 #[path = "radio/cover.rs"]
 mod cover;
+#[path = "radio/disc.rs"]
+mod disc;
 #[path = "radio/views.rs"]
 pub mod views;

@@ -28,21 +28,27 @@ use objc2_ui_kit::{
     UIViewContentMode, UIViewController,
 };
 
-use crate::appearance::RadioMotion;
+use crate::appearance::{RadioMotion, RadioStyle};
 use crate::localization::tr;
 use crate::native::{action, label, symbol};
 use crate::store::{activate, horizontal, insets, padded, page, vertical};
 
+use super::disc::DiscStage;
 use super::{Event, Snapshot, Status, emit};
 
-pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
+pub(super) fn group_name(group: Group) -> &'static str {
+    match group {
+        Group::Ambient => "Atmosphere",
+        Group::Night => "Night",
+        Group::Signal => "Signals",
+    }
+}
+
+fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
     let controller = UIViewController::new(mtm);
     let (_, content) = page(&controller, &tr("FM"), 23.0, insets(9.0, 0.0, 26.0, 0.0));
-    for (group, name) in [
-        (Group::Ambient, "Atmosphere"),
-        (Group::Night, "Night"),
-        (Group::Signal, "Signals"),
-    ] {
+    for group in [Group::Ambient, Group::Night, Group::Signal] {
+        let name = group_name(group);
         let section = vertical(10.0, mtm);
         let heading = label(
             &tr(name),
@@ -240,7 +246,7 @@ fn white(alpha: f64) -> Retained<UIColor> {
     UIColor::colorWithWhite_alpha(1.0, alpha)
 }
 
-fn status_message(status: Status) -> Option<&'static str> {
+pub(super) fn status_message(status: Status) -> Option<&'static str> {
     match status {
         Status::Connecting => Some("Connecting…"),
         Status::Interrupted => Some("Signal interrupted"),
@@ -300,7 +306,7 @@ fn scaled(scale: f64) -> CGAffineTransform {
     }
 }
 
-fn spring(view: &UIView, scale: f64, bounce: f64) {
+pub(super) fn spring(view: &UIView, scale: f64, bounce: f64) {
     let target = view.retain();
     let animations = RcBlock::new(move || target.setTransform(scaled(scale)));
     UIView::animateWithSpringDuration_bounce_initialSpringVelocity_delay_options_animations_completion(
@@ -818,6 +824,7 @@ fn update_toggle(button: &UIButton, playing: bool, size: f64) {
 pub struct Views {
     mini: RefCell<Option<MiniPlayer>>,
     sheet: RefCell<Option<Rc<NowPlaying>>>,
+    discs: RefCell<Option<Retained<DiscStage>>>,
 }
 
 impl Views {
@@ -825,10 +832,34 @@ impl Views {
         Self {
             mini: RefCell::new(None),
             sheet: RefCell::new(None),
+            discs: RefCell::new(None),
+        }
+    }
+
+    /// 电台标签页的根页面，按设置里的样式建。
+    pub fn page(
+        &self,
+        snapshot: Option<&Snapshot>,
+        mtm: MainThreadMarker,
+    ) -> Retained<UIViewController> {
+        match RadioStyle::stored() {
+            RadioStyle::Grid => {
+                self.discs.replace(None);
+                station_list(mtm)
+            }
+            RadioStyle::Discs => {
+                let stations = STATIONS.iter().collect();
+                let (controller, stage) = super::disc::page(stations, snapshot, mtm);
+                self.discs.replace(Some(stage));
+                controller
+            }
         }
     }
 
     pub fn update(&self, tabs: &UITabBarController, snapshot: &Snapshot) {
+        if let Some(stage) = self.discs.borrow().as_ref() {
+            stage.update(Some(snapshot));
+        }
         let mut mini = self.mini.borrow_mut();
         let mini = mini.get_or_insert_with(|| MiniPlayer::new(tabs.mtm()));
         mini.update(snapshot);
@@ -846,6 +877,9 @@ impl Views {
     }
 
     pub fn close(&self, tabs: &UITabBarController) {
+        if let Some(stage) = self.discs.borrow().as_ref() {
+            stage.update(None);
+        }
         tabs.setBottomAccessory_animated(None, true);
         if let Some(player) = self.sheet.borrow_mut().take()
             && player.controller.presentingViewController().is_some()

@@ -32,6 +32,7 @@ block2.workspace = true
 dispatch2 = "0.3.1"
 objc2-ui-kit = { workspace = true, features = [
     "UIAccessibility", "objc2-quartz-core",
+    "NSShadow",
     "UIBarButtonItem",
     "UIBarItem",
     "UIEditMenuInteraction",
@@ -48,14 +49,18 @@ objc2-ui-kit = { workspace = true, features = [
     "UISearchBar",
     "UISearchController",
     "UISearchTextField",
+    "UISelectionFeedbackGenerator",
     "UIStackView",
     "UITextLoupeSession",
     "UIViewControllerTransition",
     "UIZoomTransitionOptions",
 ] }
-objc2-foundation = { workspace = true, features = ["NSBundle", "NSCache", "NSData", "NSObjCRuntime", "NSUserDefaults"] }
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSCache", "NSData", "NSKeyValueCoding", "NSObjCRuntime", "NSRunLoop", "NSUserDefaults", "NSValue"] }
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
-objc2-quartz-core.workspace = true
+objc2-quartz-core = { workspace = true, features = [
+    "CABase", "CADisplayLink", "CAFrameRateRange", "CAGradientLayer", "CAMediaTiming",
+    "CATransaction", "CATransform3D",
+] }
 objc2-uniform-type-identifiers.workspace = true
 objc2-user-notifications.workspace = true
 quick-xml.workspace = true

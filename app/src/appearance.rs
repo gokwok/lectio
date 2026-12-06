@@ -117,3 +117,37 @@ impl RadioMotion {
             .setInteger_forKey(value, &NSString::from_str(Self::KEY));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RadioStyle {
+    Grid,
+    Discs,
+}
+
+impl RadioStyle {
+    pub const ALL: [Self; 2] = [Self::Grid, Self::Discs];
+    const KEY: &str = "LectioRadioStyle";
+
+    pub fn stored() -> Self {
+        match NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str(Self::KEY)) {
+            1 => Self::Discs,
+            _ => Self::Grid,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grid => "Grid",
+            Self::Discs => "Discs",
+        }
+    }
+
+    pub fn save(self) {
+        let value = match self {
+            Self::Grid => 0,
+            Self::Discs => 1,
+        };
+        NSUserDefaults::standardUserDefaults()
+            .setInteger_forKey(value, &NSString::from_str(Self::KEY));
+    }
+}

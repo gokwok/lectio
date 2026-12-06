@@ -228,6 +228,10 @@ impl Shell {
                 use crate::radio::Event;
                 let show = matches!(event, Event::Select(_) | Event::ShowPlayer);
                 let motion = matches!(event, Event::MotionChanged);
+                if matches!(event, Event::StyleChanged) {
+                    crate::tabs::restyle_radio(self.radio.snapshot());
+                    return;
+                }
                 let before = self.radio.snapshot().cloned();
                 self.radio.handle(event, cx);
                 self.radio_updated(before.as_ref());
