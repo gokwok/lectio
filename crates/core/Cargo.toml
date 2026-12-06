@@ -9,6 +9,8 @@ anyhow.workspace = true
 # ElevenLabs 带时间戳的接口把音频放在 JSON 里，base64 编码。
 base64 = "0.23"
 icu_locale.workspace = true
+# FM 封面：解码各台的原生封面（PNG/JPEG），做成双色底图。
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 imagesize.workspace = true
 objc2-core-foundation.workspace = true
 percent-encoding.workspace = true
@@ -30,6 +32,7 @@ zip.workspace = true
 workspace = true
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 gpui.workspace = true
 gpui_platform.workspace = true
 

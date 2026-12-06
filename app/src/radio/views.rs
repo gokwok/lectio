@@ -24,7 +24,7 @@ use objc2_ui_kit::{
 use crate::appearance::RadioMotion;
 use crate::localization::tr;
 use crate::native::{action, label, symbol};
-use crate::store::{activate, horizontal, insets, padded, page, rgb, vertical};
+use crate::store::{activate, horizontal, insets, padded, page, vertical};
 
 use super::{Event, Snapshot, Status, emit};
 
@@ -139,55 +139,47 @@ pub fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
     controller
 }
 
-fn station_cover(station: &Station, large: bool, mtm: MainThreadMarker) -> Retained<UIView> {
-    let color = rgb(match station.id {
-        "doomed" => 0x403652,
-        "sf1033" => 0x215C63,
-        "missioncontrol" => 0x3A4F79,
-        "sanctuary" => 0x663A57,
-        "horror" => 0x803845,
-        "radcap" => 0x45463D,
-        "conet" => 0x775332,
-        _ => 0x3F4851,
-    });
+fn station_cover(
+    station: &'static Station,
+    large: bool,
+    mtm: MainThreadMarker,
+) -> Retained<UIView> {
+    let radius = if large { 27.0 } else { 15.0 };
     let cover = UIView::new(mtm);
-    let layer = cover.layer();
-    layer.setCornerRadius(if large { 27.0 } else { 15.0 });
+    let image = super::cover::cover_image(station, mtm);
+    let layer = image.layer();
+    layer.setCornerRadius(radius);
     layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
-    cover.setBackgroundColor(Some(&color));
-    if large {
-        let glow = unsafe { color.CGColor() };
-        layer.setShadowColor(Some(&glow));
-        layer.setShadowOffset(CGSize::new(0.0, 0.0));
-        layer.setShadowRadius(31.0);
-    }
-
-    let padding = if large { 25.0 } else { 12.0 };
-    let title = label(
-        station.name,
-        if large { 35.0 } else { 18.0 },
-        unsafe { UIFontWeightBold },
-        &UIColor::whiteColor(),
-        mtm,
-    );
-    title.setTextAlignment(NSTextAlignment::Center);
-    title.setNumberOfLines(0);
-    title.setTranslatesAutoresizingMaskIntoConstraints(false);
-    cover.addSubview(&title);
+    image.setTranslatesAutoresizingMaskIntoConstraints(false);
+    cover.addSubview(&image);
     activate(
         &[
-            title
-                .centerYAnchor()
-                .constraintEqualToAnchor(&cover.centerYAnchor()),
-            title
+            image
+                .topAnchor()
+                .constraintEqualToAnchor(&cover.topAnchor()),
+            image
+                .bottomAnchor()
+                .constraintEqualToAnchor(&cover.bottomAnchor()),
+            image
                 .leadingAnchor()
-                .constraintEqualToAnchor_constant(&cover.leadingAnchor(), padding),
-            title
+                .constraintEqualToAnchor(&cover.leadingAnchor()),
+            image
                 .trailingAnchor()
-                .constraintEqualToAnchor_constant(&cover.trailingAnchor(), -padding),
+                .constraintEqualToAnchor(&cover.trailingAnchor()),
         ],
         mtm,
     );
+    if large {
+        // 大封面在页面上浮起来：阴影用这台的中间色，像封面在发光。
+        let layer = cover.layer();
+        let mid = station.cover.mid;
+        let channel = |shift: u32| f64::from((mid >> shift) & 0xFF) / 255.0;
+        let glow = UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0);
+        layer.setShadowColor(Some(&*unsafe { glow.CGColor() }));
+        layer.setShadowOpacity(0.55);
+        layer.setShadowOffset(CGSize::new(0.0, 12.0));
+        layer.setShadowRadius(28.0);
+    }
     cover
 }
 
@@ -289,7 +281,7 @@ struct NowPlaying {
 }
 
 impl NowPlaying {
-    fn new(station: &Station, mtm: MainThreadMarker) -> Self {
+    fn new(station: &'static Station, mtm: MainThreadMarker) -> Self {
         let controller = UIViewController::new(mtm);
         controller.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
         if let Some(sheet) = controller.sheetPresentationController() {
