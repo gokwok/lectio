@@ -69,6 +69,8 @@ struct Views {
     root: Retained<UIViewController>,
     tabs: Retained<UITabBarController>,
     radio: Rc<fm::Views>,
+    /// 电台标签页的导航控制器：换样式时换掉它的根页面。
+    radio_navigation: Retained<UINavigationController>,
     _delegate: Retained<TabsDelegate>,
     library: LibraryList,
     home: Retained<HomeController>,
@@ -242,7 +244,7 @@ pub fn sync(
             return;
         };
         store.update_library(&shelf.books);
-        let views = build(root, shelf, &store, mtm);
+        let views = build(root, shelf, &store, radio, mtm);
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
         if let Some(radio) = radio {
             update_radio(radio);
@@ -540,13 +542,16 @@ fn build(
     root: Retained<UIViewController>,
     shelf: &Rc<Shelf>,
     store: &Rc<Store>,
+    radio_snapshot: Option<&RadioSnapshot>,
     mtm: MainThreadMarker,
 ) -> Views {
+    let radio = Rc::new(fm::Views::new());
     let library = LibraryList::new(None, mtm);
     library.show(shelf.clone());
     let home = HomeController::new(store.clone(), mtm);
     home.show(shelf.clone());
     let mut library_navigation = None;
+    let mut radio_navigation = None;
     let controllers: Vec<Retained<UIViewController>> = TABS
         .iter()
         .map(|&(title, image, tab)| {
@@ -571,7 +576,7 @@ fn build(
             let content = match tab {
                 Tab::Home => Retained::into_super(home.clone()),
                 Tab::Library => library.controller.clone(),
-                Tab::Radio => fm::station_list(mtm),
+                Tab::Radio => radio.page(radio_snapshot, mtm),
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&title));
@@ -587,8 +592,10 @@ fn build(
             );
             // SAFETY: 标签项是刚建的，交给控制器持有。
             unsafe { navigation.setTabBarItem(Some(&item)) };
-            if tab == Tab::Library {
-                library_navigation = Some(navigation.clone());
+            match tab {
+                Tab::Library => library_navigation = Some(navigation.clone()),
+                Tab::Radio => radio_navigation = Some(navigation.clone()),
+                _ => {}
             }
             Retained::into_super(navigation)
         })
@@ -617,7 +624,8 @@ fn build(
     Views {
         root,
         tabs,
-        radio: Rc::new(fm::Views::new()),
+        radio,
+        radio_navigation: radio_navigation.expect("TABS 里有 FM"),
         _delegate: delegate,
         library,
         home,
@@ -695,6 +703,23 @@ pub(crate) fn update_radio(snapshot: &RadioSnapshot) {
     if let Some((tabs, radio)) = views {
         radio.update(&tabs, snapshot);
     }
+}
+
+/// 设置里换了电台样式：电台标签页当场换成新样式的页面，下次露面时完整播一次入场。
+pub(crate) fn restyle_radio(snapshot: Option<&RadioSnapshot>) {
+    let Some((navigation, radio)) = VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref()?;
+        Some((views.radio_navigation.clone(), views.radio.clone()))
+    }) else {
+        return;
+    };
+    let content = radio.page(snapshot, navigation.mtm());
+    content.setTitle(Some(&NSString::from_str(&tr("FM"))));
+    content
+        .navigationItem()
+        .setLargeTitleDisplayMode(UINavigationItemLargeTitleDisplayMode::Inline);
+    navigation.setViewControllers_animated(&NSArray::from_retained_slice(&[content]), false);
 }
 
 pub(crate) fn close_radio() {

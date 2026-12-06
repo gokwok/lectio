@@ -154,7 +154,7 @@ fn typeset(station: &'static Station, backdrop: &[u8]) -> Option<Retained<UIImag
     UIImage::imageWithData(&png)
 }
 
-fn attributed(
+pub(super) fn attributed(
     text: &str,
     font: &UIFont,
     color: &UIColor,
@@ -179,7 +179,7 @@ fn attributed(
     }
 }
 
-fn color(rgb: u32) -> Retained<UIColor> {
+pub(super) fn color(rgb: u32) -> Retained<UIColor> {
     let channel = |shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
     UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
 }
