@@ -21,7 +21,7 @@ use objc2_ui_kit::{
 use crate::native::serif_font;
 
 /// 改了版式或配色就换版本号，旧缓存自然作废。
-const VERSION: &str = "a3";
+const VERSION: &str = "a4";
 /// 封面按 342pt 排字：3 倍屏上约 1024 像素，迷你条和播放页的大封面都够清楚。
 const SIDE: f64 = 342.0;
 const PIXELS: u32 = 1024;
