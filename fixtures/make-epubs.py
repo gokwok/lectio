@@ -172,3 +172,11 @@ for name, title, cargo in [
         f"<p>{paragraph}</p>" for paragraph in paragraphs * 3)))
 epub("window-layout", "The Harbour Ledger", "Mara Quill", (43, 71, 92),
      window_chapters, "", "en")
+
+epub("listening", "The Tide Chart", "Mara Quill", (30, 63, 83), [
+    ("Cover", '<img src="cover.jpg" alt="The Tide Chart"/>'),
+    ("The tide", '<h1>潮汐</h1><p>前言。讀3.14，Cafe\u0301好。</p>'
+     '<figure><img src="cover.jpg" alt="The Tide Chart"/><p>圖注。</p></figure>'
+     '<p>After “high tide.” Next dawn.</p>'),
+    ("Long text", f'<p>{"a" * 239}e\u0301{"b" * 11}。</p>'),
+], "", "zh")

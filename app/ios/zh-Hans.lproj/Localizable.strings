@@ -553,3 +553,17 @@
 "Garage rock and exotic oddities from WFMU" = "WFMU 的车库摇滚与异域怪奇";
 "Vintage" = "复古";
 "Independent" = "独立电台";
+"Listen to Book" = "听书"; /* lectio-only */
+"Listening" = "听书"; /* lectio-only */
+"Preparing audio…" = "正在准备语音…"; /* lectio-only */
+"Buffering…" = "正在缓冲…"; /* lectio-only */
+"Paused" = "已暂停"; /* lectio-only */
+"Pause Listening" = "暂停听书"; /* lectio-only */
+"Continue Listening" = "继续听书"; /* lectio-only */
+"End Listening" = "结束听书"; /* lectio-only */
+"Set Up Voice" = "设置语音"; /* lectio-only */
+"Connection Lost" = "无法连接语音服务"; /* lectio-only */
+"Voice Service Busy" = "语音服务繁忙"; /* lectio-only */
+"Couldn’t Sync Audio" = "语音与正文无法对齐"; /* lectio-only */
+"Couldn’t Play Audio" = "无法播放语音"; /* lectio-only */
+"Retry Listening" = "重试听书"; /* lectio-only */

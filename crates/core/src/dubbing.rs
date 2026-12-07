@@ -97,6 +97,7 @@ pub fn models(base: &str, key: &str) -> Result<Vec<String>, Failure> {
             .get(format!("{base}/models"))
             .header("authorization", format!("Bearer {key}"))
             .call(),
+        RESPONSE_LIMIT,
     )?;
     parse_models(status, &body)
 }
@@ -140,6 +141,7 @@ pub fn voices(key: &str) -> Result<Vec<Voice>, Failure> {
                 .get(url.as_str())
                 .header("xi-api-key", key)
                 .call(),
+            RESPONSE_LIMIT,
         )?;
         let page = parse_voices(status, &body)?;
         for voice in page.voices {
@@ -213,7 +215,10 @@ pub fn preview(url: &str) -> Result<Vec<u8>, Failure> {
     if url.scheme() != "https" {
         return Err(Failure::Malformed);
     }
-    let (status, body) = call(agent(Duration::from_secs(30)).get(url.as_str()).call())?;
+    let (status, body) = call(
+        agent(Duration::from_secs(30)).get(url.as_str()).call(),
+        RESPONSE_LIMIT,
+    )?;
     check(status, &body)?;
     Ok(body)
 }
@@ -230,16 +235,19 @@ fn agent(timeout: Duration) -> Agent {
         .into()
 }
 
+// 带时间戳的配音是 base64 的整段音频，几分钟的选段能过 10MB，ureq 默认的上限不够。
+const RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
+
 fn call(
     response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
 ) -> Result<(u16, Vec<u8>), Failure> {
     let mut response = response.map_err(|_| Failure::Unreachable)?;
     let status = response.status().as_u16();
-    // 带时间戳的配音是 base64 的整段音频，几分钟的选段能过 10MB，ureq 默认的上限不够。
     let body = response
         .body_mut()
         .with_config()
-        .limit(64 * 1024 * 1024)
+        .limit(limit)
         .read_to_vec()
         .map_err(|_| Failure::Unreachable)?;
     Ok((status, body))
@@ -511,6 +519,7 @@ pub fn write_script(base: &str, key: &str, model: &str, user: &str) -> Result<St
             .header("authorization", format!("Bearer {key}"))
             .header("content-type", "application/json")
             .send(body.to_string()),
+        RESPONSE_LIMIT,
     )?;
     parse_chat(status, &reply)
 }
@@ -535,6 +544,25 @@ pub struct Speech {
 }
 
 pub fn speak(key: &str, voice_id: &str, model: &str, text: &str) -> Result<Speech, Failure> {
+    let (status, reply) = request_speech(
+        key,
+        voice_id,
+        model,
+        text,
+        Duration::from_secs(180),
+        RESPONSE_LIMIT,
+    )?;
+    parse_speech(status, &reply)
+}
+
+pub(crate) fn request_speech(
+    key: &str,
+    voice_id: &str,
+    model: &str,
+    text: &str,
+    timeout: Duration,
+    response_limit: u64,
+) -> Result<(u16, Vec<u8>), Failure> {
     if voice_id.is_empty()
         || !voice_id
             .bytes()
@@ -546,25 +574,18 @@ pub fn speak(key: &str, voice_id: &str, model: &str, text: &str) -> Result<Speec
         "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps?output_format=mp3_44100_128"
     );
     let body = json!({ "text": text, "model_id": model });
-    let (status, reply) = call(
-        agent(Duration::from_secs(180))
+    call(
+        agent(timeout)
             .post(url)
             .header("xi-api-key", key)
             .header("content-type", "application/json")
             .send(body.to_string()),
-    )?;
-    parse_speech(status, &reply)
+        response_limit,
+    )
 }
 
 pub fn parse_speech(status: u16, body: &[u8]) -> Result<Speech, Failure> {
-    check(status, body)?;
-    let value: Value = serde_json::from_slice(body).map_err(|_| Failure::Malformed)?;
-    let audio = value
-        .get("audio_base64")
-        .and_then(Value::as_str)
-        .and_then(|audio| BASE64_STANDARD.decode(audio).ok())
-        .filter(|audio| !audio.is_empty())
-        .ok_or(Failure::Malformed)?;
+    let (audio, value) = speech_reply(status, body)?;
     let times = |pointer: &str| {
         value
             .pointer(pointer)
@@ -598,6 +619,17 @@ pub fn parse_speech(status: u16, body: &[u8]) -> Result<Speech, Failure> {
         starts,
         length,
     })
+}
+
+pub(crate) fn speech_reply(status: u16, body: &[u8]) -> Result<(Vec<u8>, Value), Failure> {
+    check(status, body)?;
+    let mut value: Value = serde_json::from_slice(body).map_err(|_| Failure::Malformed)?;
+    let audio = value
+        .get_mut("audio_base64")
+        .and_then(|audio| BASE64_STANDARD.decode(audio.take().as_str()?).ok())
+        .filter(|audio| !audio.is_empty())
+        .ok_or(Failure::Malformed)?;
+    Ok((audio, value))
 }
 
 /// 存下来的一段配音。音频在书库目录的 `Dubbing/<id>.mp3`。

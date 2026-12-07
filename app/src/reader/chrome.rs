@@ -307,6 +307,7 @@ impl Reader {
             Event::ReturnFromJump => {
                 if let Some((locator, _)) = self.back.take() {
                     self.clear_selection();
+                    self.listening_moved(Some(locator));
                     self.relocate(locator);
                 }
             }
@@ -383,6 +384,7 @@ impl Reader {
                 self.set_overlay(Overlay::Chrome);
             }
             Event::CloseBook => {
+                self.end_listening();
                 self.dubbing = None;
                 self.following = None;
                 crate::dubbing::close();
@@ -395,6 +397,7 @@ impl Reader {
             Event::PageTap(x, y) => self.tap(x, y, cx),
             Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
             Event::Dubbing(command) => self.dubbing_command(command, cx),
+            Event::Listening(command) => self.listening_command(command, cx),
         }
         cx.notify();
     }

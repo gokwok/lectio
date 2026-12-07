@@ -544,6 +544,7 @@ mod actions {
             redo: Option<bool>,
             cx: &mut Context<Self>,
         ) -> Result<()> {
+            self.end_listening();
             self.following = None;
             if redo.is_none()
                 && let Some(clip) = self.library.clip_covering(&self.book_id, selection)?

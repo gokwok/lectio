@@ -38,6 +38,8 @@ mod highlights;
 #[cfg(target_os = "ios")]
 pub use highlights::SelectionAction;
 #[cfg(target_os = "ios")]
+mod listening;
+#[cfg(target_os = "ios")]
 mod probe;
 mod search;
 #[cfg(target_os = "ios")]
@@ -337,6 +339,8 @@ pub struct Reader {
     /// 播放条上那段配音：生成中或已经在放。
     #[cfg(target_os = "ios")]
     dubbing: Option<highlights::Dubbing>,
+    #[cfg(target_os = "ios")]
+    listening: listening::Listening,
 }
 
 impl Reader {
@@ -359,6 +363,7 @@ impl Reader {
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))] text_system: Arc<
             dyn PlatformTextSystem,
         >,
+        #[cfg(target_os = "ios")] listening_request: Arc<std::sync::atomic::AtomicBool>,
         cx: &App,
     ) -> Result<Reader> {
         let epub_modified = path
@@ -497,6 +502,8 @@ impl Reader {
             library_path: library_path.to_owned(),
             #[cfg(target_os = "ios")]
             dubbing: None,
+            #[cfg(target_os = "ios")]
+            listening: listening::Listening::new(listening_request),
         })
     }
 
@@ -843,6 +850,8 @@ impl Reader {
     }
 
     fn jump_to(&mut self, locator: Locator, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.listening_moved(Some(locator));
         if locator != self.anchor {
             let timeout = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(BACK_TIMEOUT).await;
@@ -935,6 +944,10 @@ impl Reader {
     }
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        if let Some(at) = self.listening.anchor() {
+            self.anchor = at;
+        }
         if self
             .layout_key
             .as_ref()
@@ -960,7 +973,7 @@ impl Reader {
         let spine_count = self.chapters.len();
         let first = self.anchor.spine_index;
         // 先排读者所在的一章，再由近及远排其余各章。
-        let order: Vec<usize> = std::iter::once(first)
+        let order: VecDeque<usize> = std::iter::once(first)
             .chain((1..spine_count).flat_map(|d| [first + d, first.wrapping_sub(d)]))
             .filter(|&spine| spine < spine_count)
             .collect();
@@ -1061,8 +1074,8 @@ impl Reader {
                     )
                 })
             };
-            let mut order = order.into_iter();
-            let Some(first) = order.next() else {
+            let mut order = order;
+            let Some(first) = order.pop_front() else {
                 return;
             };
             let mut running = vec![(first, start_chapter(first))];
@@ -1093,8 +1106,19 @@ impl Reader {
                 if !accepted.unwrap_or(false) {
                     return;
                 }
+                #[cfg(target_os = "ios")]
+                if let Ok(Some(spine)) = this.read_with(cx, |reader, _| {
+                    reader
+                        .listening
+                        .layout_target()
+                        .filter(|&spine| reader.pages(spine).is_none())
+                }) && let Some(index) = order.iter().position(|queued| *queued == spine)
+                {
+                    order.remove(index);
+                    order.push_front(spine);
+                }
                 while running.len() < parallelism
-                    && let Some(spine) = order.next()
+                    && let Some(spine) = order.pop_front()
                 {
                     running.push((spine, start_chapter(spine)));
                 }
@@ -1270,6 +1294,8 @@ impl Reader {
         let Some(next) = self.step(self.at, forward) else {
             return false;
         };
+        #[cfg(target_os = "ios")]
+        self.listening_moved(None);
         self.go_to(next);
         self.mark = None;
         self.back = None;
@@ -1757,6 +1783,8 @@ impl Reader {
                         self.tap(drag.start_x, drag.start_y, cx);
                     }
                 } else if self.scrolling {
+                    #[cfg(target_os = "ios")]
+                    self.listening_moved(None);
                     // 松手时手指的速度原样交给惯性滚动（手指往上推，正文朝书的后面走）。
                     self.scroll.velocity = match (drag.samples.first(), drag.samples.last()) {
                         (Some((t0, _, y0)), Some((t1, _, y1))) if t1 > t0 => {
@@ -2686,6 +2714,7 @@ impl Render for Reader {
                     self.native_chrome(chrome, bookmark, width, height),
                     status_bar_changed,
                 );
+                crate::native::listening::sync(self.listening.status(), chrome > 0.0);
                 match self.overlay {
                     Overlay::Contents => crate::native::update_contents(&self.native_contents()),
                     Overlay::Settings => {

@@ -2,6 +2,7 @@ pub mod dubbing;
 pub mod epub;
 pub mod flow;
 pub mod library;
+pub mod listening;
 pub mod mobi;
 pub mod radio;
 pub mod search;

@@ -64,6 +64,7 @@ pub use customize::{
 };
 
 pub mod highlights;
+pub(crate) mod listening;
 pub mod selection;
 
 #[derive(Clone, Debug)]
@@ -126,6 +127,7 @@ pub enum Event {
     PagePress(Press, f32, f32),
     /// 配音播放条上的关闭、重新生成、删除。
     Dubbing(crate::dubbing::Command),
+    Listening(listening::Command),
 }
 
 /// 卷页要的三张整页图：当前页和前后各一页。书的两头没有的那一页是 None。
@@ -1256,6 +1258,12 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
                 "Search Book",
                 "magnifyingglass",
                 Event::OpenSearch,
+                mtm,
+            )),
+            Retained::into_super(menu_item(
+                listening::TITLE,
+                "headphones",
+                Event::Listening(listening::Command::Open),
                 mtm,
             )),
             Retained::into_super(menu_item(

@@ -1020,7 +1020,7 @@ fn preview(page: &Rc<Page>, id: String, url: String, playing: bool) {
     );
 }
 
-fn stop_preview() {
+pub(crate) fn stop_preview() {
     if let Some(preview) = PREVIEW.with(|slot| slot.borrow_mut().take()) {
         unsafe { preview.audio.stop() };
         playback_changed();
@@ -1108,13 +1108,19 @@ pub(crate) fn is_playing() -> bool {
 }
 
 /// 播放类别：静音开关打开时也有声音，配音是用户自己点的。
-fn prepare_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
+pub(crate) fn activate_audio_session() {
     unsafe {
         let session = AVAudioSession::sharedInstance();
         if let Some(category) = AVAudioSessionCategoryPlayback {
             let _ = session.setCategory_error(category);
         }
         let _ = session.setActive_error(true);
+    }
+}
+
+fn prepare_audio(bytes: &[u8]) -> Option<Retained<AVAudioPlayer>> {
+    activate_audio_session();
+    unsafe {
         let data = NSData::with_bytes(bytes);
         let player = AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &data).ok()?;
         AUDIO_DELEGATE
@@ -1723,6 +1729,12 @@ pub(crate) fn needs_text_model() {
 }
 
 /// 从阅读界面直接打开语音模型那一页：一张自己带 ✕ 的面板。
+pub(crate) fn open_voice_settings(pages: Pages) {
+    if let Some(root) = crate::native::root_controller() {
+        present_voice_settings(&root, Rc::new(pages));
+    }
+}
+
 fn present_voice_settings(presenter: &UIViewController, pages: Rc<Pages>) {
     let mtm = presenter.mtm();
     let controller = UIViewController::new(mtm);
