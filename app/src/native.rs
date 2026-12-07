@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -18,10 +19,10 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGImage, CGLineCap, CGLineJoin};
+use objc2_core_graphics::{CGColor, CGImage, CGLineCap, CGLineJoin};
 use objc2_foundation::{
     NSArray, NSIndexPath, NSInteger, NSLocale, NSMutableAttributedString, NSNotification,
-    NSNotificationCenter, NSRange, NSString,
+    NSNotificationCenter, NSObjectNSKeyValueCoding, NSRange, NSString,
 };
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSForegroundColorAttributeName,
@@ -134,6 +135,8 @@ pub struct CurlPages {
     pub after: Option<CFRetained<CGImage>>,
     /// 设备像素每点。
     pub scale: f64,
+    /// 深色主题的纸色，用于自绘卷页背面。
+    pub dark_back: Option<u32>,
 }
 
 /// 阅读页上的玻璃按钮。位置用 GPUI 的逻辑点，和 UIKit 的点是同一个单位。
@@ -678,7 +681,6 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         forward: Cell::new(true),
     });
     let curl: Retained<CurlSource> = unsafe { msg_send![super(curl), init] };
-    pages.setDoubleSided(false);
     pages.setDataSource(Some(ProtocolObject::from_ref(&*curl)));
     pages.setDelegate(Some(ProtocolObject::from_ref(&*curl)));
     controller.addChildViewController(&pages);
@@ -795,11 +797,12 @@ const EDGE_SHADOW_LEFT: f64 = 10.0 / 3.0;
 const EDGE_SHADOW_STEP: f64 = 2.0;
 const EDGE_SHADOW_FADE: f64 = 0.12;
 
-/// 翻页控制器手上的三页。数据源只认当前页：卷页落定后控制器停在新的一页上，Reader 换上新的三页之前，
-/// 往哪边都翻不动。
+/// 翻页控制器手上的三页，以及向前、向后卷起时各自用到的背面。卷页落定后，Reader 换上新的三页之前往哪边都翻不动。
 struct CurlSlots {
     current: Retained<UIViewController>,
+    current_back: Option<Retained<UIViewController>>,
     before: Option<Retained<UIViewController>>,
+    before_back: Option<Retained<UIViewController>>,
     after: Option<Retained<UIViewController>>,
 }
 
@@ -848,9 +851,9 @@ define_class!(
             pending: &NSArray<UIViewController>,
         ) {
             let forward = self.ivars().slots.borrow().as_ref().is_some_and(|slots| {
-                slots.after.as_deref().zip(pending.firstObject().as_deref()).is_some_and(
-                    |(after, pending)| std::ptr::eq(after, pending),
-                )
+                slots.after.as_ref().is_some_and(|after| {
+                    pending.iter().any(|page| std::ptr::eq(&*page, &**after))
+                })
             });
             self.ivars().forward.set(forward);
             self.ivars().busy.set(true);
@@ -903,16 +906,60 @@ impl CurlSource {
         forward: bool,
     ) -> Option<Retained<UIViewController>> {
         let slots = self.ivars().slots.borrow();
-        let slots = slots
-            .as_ref()
-            .filter(|slots| std::ptr::eq(&*slots.current, controller))?;
-        if forward {
-            slots.after.clone()
+        let slots = slots.as_ref()?;
+        let is = |page: &UIViewController| std::ptr::eq(page, controller);
+        // 单页书脊下，UIKit 依次向数据源取背面和目标页。
+        let (before, after) = if is(&slots.current) {
+            (
+                slots.before_back.as_ref().or(slots.before.as_ref()),
+                slots.current_back.as_ref().or(slots.after.as_ref()),
+            )
+        } else if slots.current_back.as_deref().is_some_and(is) {
+            (Some(&slots.current), slots.after.as_ref())
+        } else if slots.before_back.as_deref().is_some_and(is) {
+            (slots.before.as_ref(), Some(&slots.current))
         } else {
-            slots.before.clone()
+            return None;
+        };
+        if forward {
+            after.cloned()
+        } else {
+            before.cloned()
         }
     }
 }
+
+define_class!(
+    #[unsafe(super(UIView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioCurlBack"]
+    #[ivars = Retained<CGColor>]
+    struct CurlBack;
+
+    impl CurlBack {
+        #[unsafe(method(didMoveToSuperview))]
+        fn did_move_to_superview(&self) {
+            let _: () = unsafe { msg_send![super(self), didMoveToSuperview] };
+            let Some(parent) = self.superview() else {
+                return;
+            };
+            let layer = parent.layer();
+            if layer.filters().is_none() {
+                return;
+            }
+
+            // UIKit 把背面放进自己的卷页图层，并在那里加高光。系统若改了内部滤镜，沿用它的默认高光。
+            let key = objc2_foundation::ns_string!("filters.curl.inputBackColor1");
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| {
+                if layer.valueForKeyPath(key).is_some() {
+                    // SAFETY: 卷页滤镜接受作为 Objective-C 对象传入的 CGColor。
+                    let color = Retained::as_ptr(self.ivars()).cast::<AnyObject>();
+                    unsafe { layer.setValue_forKeyPath(color.as_ref(), key) };
+                }
+            }));
+        }
+    }
+);
 
 /// 卷页控制器和它的数据源。只短暂借用 `VIEWS`：交给 UIKit 的调用可能同步回调进来。
 fn curl_views() -> Option<(Retained<UIPageViewController>, Retained<CurlSource>)> {
@@ -934,15 +981,32 @@ pub fn set_curl_pages(curl_pages: CurlPages) -> bool {
     if curl.ivars().busy.get() {
         return false;
     }
-    let page = |image: &CGImage| {
+    let page = |image: &CGImage, back: Option<u32>| {
         let controller = UIViewController::new(mtm);
-        let image = UIImage::imageWithCGImage_scale_orientation(
-            image,
-            curl_pages.scale,
-            UIImageOrientation::Up,
-        );
+        let orientation = if back.is_some() {
+            UIImageOrientation::UpMirrored
+        } else {
+            UIImageOrientation::Up
+        };
+        let image =
+            UIImage::imageWithCGImage_scale_orientation(image, curl_pages.scale, orientation);
         let image_view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
         if let Some(view) = controller.view() {
+            let view = if let Some(back) = back {
+                let [_, red, green, blue] = back.to_be_bytes();
+                let brighten = |channel: u8| channel.saturating_add(8);
+                let rim = u32::from_be_bytes([0, brighten(red), brighten(green), brighten(blue)]);
+                let highlight = unsafe { rgb(rim).CGColor() };
+                let back_view = CurlBack::alloc(mtm).set_ivars(highlight);
+                let back_view: Retained<CurlBack> =
+                    unsafe { msg_send![super(back_view), initWithFrame: view.frame()] };
+                back_view.setBackgroundColor(Some(&rgb(back)));
+                controller.setView(Some(&back_view));
+                image_view.setAlpha(0.16);
+                back_view.into_super()
+            } else {
+                view
+            };
             image_view.setFrame(view.bounds());
             image_view.setAutoresizingMask(
                 UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
@@ -952,12 +1016,23 @@ pub fn set_curl_pages(curl_pages: CurlPages) -> bool {
         controller
     };
     let slots = CurlSlots {
-        current: page(&curl_pages.current),
-        before: curl_pages.before.as_deref().map(page),
-        after: curl_pages.after.as_deref().map(page),
+        current: page(&curl_pages.current, None),
+        current_back: curl_pages
+            .dark_back
+            .filter(|_| curl_pages.after.is_some())
+            .map(|back| page(&curl_pages.current, Some(back))),
+        before: curl_pages.before.as_deref().map(|image| page(image, None)),
+        before_back: curl_pages
+            .before
+            .as_deref()
+            .zip(curl_pages.dark_back)
+            .map(|(image, back)| page(image, Some(back))),
+        after: curl_pages.after.as_deref().map(|image| page(image, None)),
     };
     let current = slots.current.clone();
     *curl.ivars().slots.borrow_mut() = Some(slots);
+    // UIKit 单面卷页会给背面铺亮色。双面模式只在动画时需要传入背面，静止时仍只装正面。
+    pages.setDoubleSided(curl_pages.dark_back.is_some());
     pages.setViewControllers_direction_animated_completion(
         Some(&NSArray::from_retained_slice(&[current])),
         UIPageViewControllerNavigationDirection::Forward,
@@ -986,14 +1061,17 @@ pub fn curl_turn(forward: bool) -> CurlTurn {
     if state.busy.get() {
         return CurlTurn::Busy;
     }
-    let target = state.slots.borrow().as_ref().and_then(|slots| {
-        if forward {
-            slots.after.clone()
+    let targets = state.slots.borrow().as_ref().and_then(|slots| {
+        let (target, back) = if forward {
+            (slots.after.as_ref(), slots.current_back.as_ref())
         } else {
-            slots.before.clone()
-        }
+            (slots.before.as_ref(), slots.before_back.as_ref())
+        };
+        let mut targets = vec![target?.clone()];
+        targets.extend(back.cloned());
+        Some(targets)
     });
-    let (Some(target), Some(view)) = (target, pages.viewIfLoaded()) else {
+    let (Some(targets), Some(view)) = (targets, pages.viewIfLoaded()) else {
         return CurlTurn::NoPage;
     };
     state.busy.set(true);
@@ -1017,7 +1095,7 @@ pub fn curl_turn(forward: bool) -> CurlTurn {
         UIPageViewControllerNavigationDirection::Reverse
     };
     pages.setViewControllers_direction_animated_completion(
-        Some(&NSArray::from_retained_slice(&[target])),
+        Some(&NSArray::from_retained_slice(&targets)),
         direction,
         true,
         Some(&done),

@@ -112,7 +112,8 @@ impl Reader {
         // 每一页都照翻到它以后静止时的样子画：界面栏收着、页眉页码全显，引导条停在翻过去后它会在的那一行，
         // 搜索标记翻页就去掉。
         let scale = window.scale_factor();
-        let background = self.theme().background();
+        let theme = self.theme();
+        let background = theme.background();
         let (width, height) = (self.page_width, self.page_height);
         let after = self.step(self.at, true);
         let slots = [
@@ -202,6 +203,7 @@ impl Reader {
                 before: keys[1].and_then(image),
                 after: keys[2].and_then(image),
                 scale: f64::from(scale),
+                dark_back: theme.dark.then_some(theme.background),
             };
             if native::set_curl_pages(pages) {
                 self.curl.installed = Some(keys);
