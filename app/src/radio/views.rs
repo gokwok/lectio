@@ -303,6 +303,20 @@ fn output_name() -> Option<String> {
         .map(|port| unsafe { port.portName() }.to_string())
 }
 
+/// 喇叭图标相对音量整块中线的偏移，见 `NowPlaying::align_speakers`。
+const SPEAKER_LIFT: f64 = -8.0;
+
+fn lifted(offset: f64) -> CGAffineTransform {
+    CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: offset,
+    }
+}
+
 fn scaled(scale: f64) -> CGAffineTransform {
     CGAffineTransform {
         a: scale,
@@ -581,6 +595,9 @@ impl NowPlaying {
         let volume_height = volume_view.heightAnchor().constraintEqualToConstant(34.0);
         let volume = horizontal(10.0, mtm);
         let speakers = [speaker("speaker.fill"), speaker("speaker.wave.3.fill")];
+        for speaker in &speakers {
+            speaker.setTransform(lifted(SPEAKER_LIFT));
+        }
         volume.addArrangedSubview(&speakers[0]);
         volume.addArrangedSubview(&volume_view);
         volume.addArrangedSubview(&speakers[1]);
@@ -736,28 +753,7 @@ impl NowPlaying {
         self.live.setText(Some(&NSString::from_str(&tr(live))));
         update_toggle(&self.toggle, snapshot.wants_play, 42.0);
         show_output(&self.output);
-        // MPVolumeView 不把滑块放在自己的中线上：iOS 27 真机实测，34pt 高的整块里滑块从 -5 排起，
-        // 轨道中线在 9，喇叭按整块居中在 17。喇叭跟着轨道中线挪。整块的高度不去动它，动了滑块会跟着重排、来回跳。
-        if let Some(slider) = self
-            .volume_view
-            .subviews()
-            .iter()
-            .find_map(|view| view.downcast::<UISlider>().ok())
-        {
-            let track = slider.trackRectForBounds(slider.bounds());
-            let middle = slider.frame().origin.y + track.origin.y + track.size.height / 2.0;
-            let offset = middle - self.volume_view.bounds().size.height / 2.0;
-            for speaker in &self.speakers {
-                speaker.setTransform(CGAffineTransform {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    tx: 0.0,
-                    ty: offset,
-                });
-            }
-        }
+        self.align_speakers();
 
         let paused = !snapshot.wants_play;
         let reduce_motion = UIAccessibilityIsReduceMotionEnabled();
@@ -775,6 +771,26 @@ impl NowPlaying {
                 && !reduce_motion,
         );
         self.update_motion();
+    }
+
+    /// MPVolumeView 不把滑块放在自己的中线上：iOS 27 真机实测，34pt 高的整块里滑块从 -5 排起，
+    /// 轨道中线在 9，喇叭按整块居中在 17。喇叭跟着轨道中线挪。整块的高度不去动它，动了滑块会跟着重排、来回跳。
+    /// 滑块要等整块进了窗口才建出来，在那之前喇叭先用实测的 `SPEAKER_LIFT`。
+    fn align_speakers(&self) {
+        let Some(slider) = self
+            .volume_view
+            .subviews()
+            .iter()
+            .find_map(|view| view.downcast::<UISlider>().ok())
+        else {
+            return;
+        };
+        let track = slider.trackRectForBounds(slider.bounds());
+        let middle = slider.frame().origin.y + track.origin.y + track.size.height / 2.0;
+        let offset = middle - self.volume_view.bounds().size.height / 2.0;
+        for speaker in &self.speakers {
+            speaker.setTransform(lifted(offset));
+        }
     }
 
     fn update_motion(&self) {
@@ -916,16 +932,12 @@ impl Views {
             return;
         }
         let player = Rc::new(NowPlaying::new(snapshot.station, owner.mtm()));
-        // 先按屏宽排一遍，第一次 update 就量得到音量条，喇叭从一开始就对着轨道，弹出来时不跳。
-        if let (Some(view), Some(owner_view)) = (player.controller.view(), owner.view()) {
-            view.setFrame(owner_view.bounds());
-            view.layoutIfNeeded();
-        }
         player.update(snapshot);
         let appeared = player.clone();
         // UIKit 布置新面板时会移除封面层的动画，进场之后再开始呼吸。
         let completion = RcBlock::new(move || {
             appeared.presented.set(true);
+            appeared.align_speakers();
             appeared.update_motion();
         });
         owner.presentViewController_animated_completion(
