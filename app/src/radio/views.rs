@@ -18,7 +18,7 @@ use objc2_quartz_core::{
     CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
 };
 use objc2_ui_kit::{
-    NSLayoutConstraint, NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
+    NSLineBreakMode, NSObjectUIAccessibility, NSTextAlignment,
     UIAccessibilityIsReduceMotionEnabled, UIAction, UIBezierPath, UIButton, UIColor,
     UIControlEvents, UIControlState, UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold,
     UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImageView, UILabel,
@@ -455,7 +455,6 @@ struct NowPlaying {
     toggle: Retained<UIButton>,
     output: Retained<UILabel>,
     volume_view: Retained<UIView>,
-    volume_height: Retained<NSLayoutConstraint>,
     speakers: [Retained<UIImageView>; 2],
     route_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     station: Cell<&'static Station>,
@@ -690,7 +689,7 @@ impl NowPlaying {
                 .constraintEqualToAnchor(&above.heightAnchor()),
             toggle.widthAnchor().constraintEqualToConstant(80.0),
             toggle.heightAnchor().constraintEqualToConstant(80.0),
-            volume_height.clone(),
+            volume_height,
             picker.widthAnchor().constraintEqualToConstant(44.0),
             picker.heightAnchor().constraintEqualToConstant(44.0),
         ];
@@ -713,7 +712,6 @@ impl NowPlaying {
             toggle,
             output,
             volume_view,
-            volume_height,
             speakers,
             route_observer,
             station: Cell::new(station),
@@ -738,37 +736,26 @@ impl NowPlaying {
         self.live.setText(Some(&NSString::from_str(&tr(live))));
         update_toggle(&self.toggle, snapshot.wants_play, 42.0);
         show_output(&self.output);
-        // MPVolumeView 把滑块贴着自己的顶边排，比滑块高出的部分全在下面，
-        // 喇叭图标按整块居中就会比滑块低。把整块的高度收到滑块的高度。
-        self.volume_view.layoutIfNeeded();
+        // MPVolumeView 不把滑块放在自己的中线上：iOS 27 真机实测，34pt 高的整块里滑块从 -5 排起，
+        // 轨道中线在 9，喇叭按整块居中在 17。喇叭跟着轨道中线挪。整块的高度不去动它，动了滑块会跟着重排、来回跳。
         if let Some(slider) = self
             .volume_view
             .subviews()
             .iter()
-            .find(|view| view.isKindOfClass(<UISlider as objc2::ClassType>::class()))
+            .find_map(|view| view.downcast::<UISlider>().ok())
         {
-            let height = slider.frame().size.height;
-            if height > 0.0 && self.volume_height.constant() != height {
-                self.volume_height.setConstant(height);
-                self.volume_view.layoutIfNeeded();
-            }
-            // 真机上 iOS 27 的音量条不在滑块中线上，喇叭对着轨道的中线摆，不对着整块。
-            if let Some(slider) = slider.downcast_ref::<UISlider>() {
-                // 整块的高度已经收成滑块的高度，滑块贴着顶边，所以只按滑块自己的尺寸算。
-                // 不读整块当下的 bounds：播放页弹出的过程中它还是旧值，算出来会来回跳。
-                let bounds = slider.bounds();
-                let track = slider.trackRectForBounds(bounds);
-                let offset = track.origin.y + track.size.height / 2.0 - bounds.size.height / 2.0;
-                for speaker in &self.speakers {
-                    speaker.setTransform(CGAffineTransform {
-                        a: 1.0,
-                        b: 0.0,
-                        c: 0.0,
-                        d: 1.0,
-                        tx: 0.0,
-                        ty: offset,
-                    });
-                }
+            let track = slider.trackRectForBounds(slider.bounds());
+            let middle = slider.frame().origin.y + track.origin.y + track.size.height / 2.0;
+            let offset = middle - self.volume_view.bounds().size.height / 2.0;
+            for speaker in &self.speakers {
+                speaker.setTransform(CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 0.0,
+                    ty: offset,
+                });
             }
         }
 
@@ -929,6 +916,11 @@ impl Views {
             return;
         }
         let player = Rc::new(NowPlaying::new(snapshot.station, owner.mtm()));
+        // 先按屏宽排一遍，第一次 update 就量得到音量条，喇叭从一开始就对着轨道，弹出来时不跳。
+        if let (Some(view), Some(owner_view)) = (player.controller.view(), owner.view()) {
+            view.setFrame(owner_view.bounds());
+            view.layoutIfNeeded();
+        }
         player.update(snapshot);
         let appeared = player.clone();
         // UIKit 布置新面板时会移除封面层的动画，进场之后再开始呼吸。
