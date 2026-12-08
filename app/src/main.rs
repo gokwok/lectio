@@ -101,6 +101,17 @@ fn inbox(home: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "ios")]
+fn inbox_copy_path(path: &Path) -> PathBuf {
+    // HOME 和系统 URL 对同一个 Inbox 可能分别用 /var 和 /private/var。
+    if let Some((parent, name)) = path.parent().zip(path.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "ios")]
 fn simulator_guest() -> bool {
     cfg!(all(debug_assertions, target_abi = "sim"))
         && std::env::var_os("LECTIO_SIMULATOR_GUEST").is_some_and(|value| value == "1")
@@ -126,11 +137,17 @@ fn main() {
         home
     };
     let library = home.join("Library/Application Support/Lectio/library.sqlite");
-    let imports = bundled_book
-        .into_iter()
-        .chain(book)
-        .chain(inbox(&home))
-        .collect();
+    let imports = bundled_book.into_iter().chain(book);
+    #[cfg(not(target_os = "ios"))]
+    let imports = imports.chain(inbox(&home));
+    let imports = imports.collect();
+    #[cfg(target_os = "ios")]
+    let launch_inbox = std::rc::Rc::new(std::cell::RefCell::new(
+        inbox(&home)
+            .iter()
+            .map(|path| inbox_copy_path(path))
+            .collect::<Vec<_>>(),
+    ));
     // run-device.sh --probe 带着 LECTIO_PROBE=1 启动：自己翻页，把帧间隔和字体写进 Documents/probe.log。
     let probe_log = std::env::var_os("LECTIO_PROBE")
         .filter(|value| value == "1")
@@ -141,15 +158,36 @@ fn main() {
     let application = gpui::Application::with_platform(platform);
     // App 开着时"用 Lectio 打开"一本书：系统交来的是 file:// 地址，百分号转义过。
     #[cfg(target_os = "ios")]
-    application.on_open_urls(|urls| {
-        let paths = urls
-            .iter()
-            .filter_map(|url| url.strip_prefix("file://"))
-            .map(|path| PathBuf::from(lectio_core::epub::percent_decode(path)))
-            .collect();
-        tabs::emit(shell::ShellEvent::Import(paths));
+    application.on_open_urls({
+        let launch_inbox = launch_inbox.clone();
+        move |urls| {
+            let paths: Vec<_> = urls
+                .iter()
+                .filter_map(|url| url.strip_prefix("file://"))
+                .map(|path| PathBuf::from(lectio_core::epub::percent_decode(path)))
+                .collect();
+            let mut pending = launch_inbox.borrow_mut();
+            if !pending.is_empty() {
+                for path in &paths {
+                    let copy = inbox_copy_path(path);
+                    pending.retain(|path| *path != copy);
+                }
+            }
+            tabs::emit(shell::ShellEvent::Import(paths));
+        }
     });
     application.run(move |cx| {
+        // GPUI 先交付冷启动 URL，再进入 Active。其余 Inbox 副本在这时补导入。
+        #[cfg(target_os = "ios")]
+        cx.on_app_lifecycle(move |phase, _| {
+            if phase == gpui::AppLifecyclePhase::Active {
+                let pending = std::mem::take(&mut *launch_inbox.borrow_mut());
+                if !pending.is_empty() {
+                    tabs::emit(shell::ShellEvent::Import(pending));
+                }
+            }
+        })
+        .detach();
         #[cfg(all(target_os = "ios", debug_assertions))]
         if let Ok(screen) = std::env::var("LECTIO_SCREEN")
             && screen.starts_with("store")

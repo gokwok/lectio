@@ -15,7 +15,7 @@ use gpui::{AsyncApp, Context, WeakEntity, Window};
 use lectio_core::library::{Collection, Tab};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSString, NSURL,
@@ -43,7 +43,7 @@ use crate::native::{serif_font, symbol};
 use crate::radio::{Snapshot as RadioSnapshot, views as fm};
 use crate::shelf::LibraryList;
 use crate::shell::{Shelf, Shell, ShellEvent};
-use crate::store::Store;
+use crate::store::{SearchScreen, Store};
 
 /// 标签栏的五项，按显示顺序：名字、SF Symbol、对应的 `Tab`（新录屏 `crops/tabbar.png`）。
 const TABS: [(&str, &str, Tab); 5] = [
@@ -74,6 +74,7 @@ struct Views {
     _delegate: Retained<TabsDelegate>,
     library: LibraryList,
     home: Retained<HomeController>,
+    search: Rc<SearchScreen>,
     /// Library 标签页的导航控制器：分类页推在它上面。
     navigation: Retained<UINavigationController>,
     _navigation_delegate: Retained<NavigationDelegate>,
@@ -297,6 +298,10 @@ pub fn sync(
     if changed {
         if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
             store.update_library(&shelf.books);
+        }
+        let search = VIEWS.with(|views| Some(views.borrow().as_ref()?.search.clone()));
+        if let Some(search) = search {
+            search.show_library(shelf.clone());
         }
         VIEWS.with(|views| {
             if let Some(views) = views.borrow().as_ref() {
@@ -559,6 +564,7 @@ fn build(
     library.show(shelf.clone());
     let home = HomeController::new(store.clone(), mtm);
     home.show(shelf.clone());
+    let (search_controller, search) = store.search_controller(Some(shelf.clone()), mtm);
     let mut library_navigation = None;
     let mut radio_navigation = None;
     let controllers: Vec<Retained<UIViewController>> = TABS
@@ -568,7 +574,7 @@ fn build(
             // 书店和搜索自带导航控制器和大标题（store/catalog.rs、store/search.rs）。
             let ready = match tab {
                 Tab::BookStore => Some(store.storefront(mtm)),
-                Tab::Search => Some(store.search_controller(mtm)),
+                Tab::Search => Some(search_controller.clone()),
                 _ => None,
             };
             if let Some(controller) = ready {
@@ -638,6 +644,7 @@ fn build(
         _delegate: delegate,
         library,
         home,
+        search,
         navigation,
         _navigation_delegate: navigation_delegate,
         sheet: None,
@@ -830,25 +837,34 @@ pub(crate) fn top_controller() -> Option<Retained<UIViewController>> {
 }
 
 pub fn alert(title: &str, message: &str) {
-    let _ = try_alert(title, message);
+    let _ = try_alert(title, message, None);
 }
 
-pub(crate) fn try_alert(title: &str, message: &str) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let Some(mut top) = VIEWS.with(|views| Some(views.borrow().as_ref()?.root.clone())) else {
-        return false;
-    };
-    while let Some(presented) = top.presentedViewController() {
+fn modal_presenter() -> Option<(MainThreadMarker, Retained<UIViewController>)> {
+    let mtm = MainThreadMarker::new()?;
+    let mut top = VIEWS.with(|views| Some(views.borrow().as_ref()?.root.clone()))?;
+    loop {
+        if top.isBeingPresented() || top.isBeingDismissed() {
+            return None;
+        }
+        let Some(presented) = top.presentedViewController() else {
+            break;
+        };
         top = presented;
     }
-    if top.isBeingPresented()
-        || top.isBeingDismissed()
+    if top.isKindOfClass(UIAlertController::class())
+        || top.isKindOfClass(UIDocumentPickerViewController::class())
         || top.viewIfLoaded().and_then(|view| view.window()).is_none()
     {
-        return false;
+        return None;
     }
+    Some((mtm, top))
+}
+
+pub(crate) fn try_alert(title: &str, message: &str, action: Option<(&str, fn())>) -> bool {
+    let Some((mtm, top)) = modal_presenter() else {
+        return false;
+    };
     let alert = UIAlertController::alertControllerWithTitle_message_preferredStyle(
         Some(&NSString::from_str(title)),
         Some(&NSString::from_str(message)),
@@ -857,21 +873,35 @@ pub(crate) fn try_alert(title: &str, message: &str) -> bool {
     );
     alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
         Some(&NSString::from_str(&tr("OK"))),
-        UIAlertActionStyle::Default,
+        if action.is_some() {
+            UIAlertActionStyle::Cancel
+        } else {
+            UIAlertActionStyle::Default
+        },
         None,
         mtm,
     ));
+    if let Some((label, run)) = action {
+        let handler = RcBlock::new(move |_: NonNull<UIAlertAction>| run());
+        alert.addAction(&UIAlertAction::actionWithTitle_style_handler(
+            Some(&NSString::from_str(label)),
+            UIAlertActionStyle::Default,
+            Some(&handler),
+            mtm,
+        ));
+    }
     top.presentViewController_animated_completion(&alert, true, None);
     true
 }
 
-/// 系统的文件选择器，可以多选图书。选的是副本（asCopy），不用申请安全作用域访问原文件。
 pub(crate) fn pick_books() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let Some(top) = top_controller() else {
-        return;
+    emit(ShellEvent::PickBooks);
+}
+
+/// 系统的文件选择器，可以多选图书。选的是副本（asCopy），不用申请安全作用域访问原文件。
+pub(crate) fn try_pick_books() -> bool {
+    let Some((mtm, top)) = modal_presenter() else {
+        return false;
     };
     let types: Vec<_> = [
         "org.idpf.epub-container",
@@ -894,6 +924,7 @@ pub(crate) fn pick_books() {
     picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     PICKER.with(|slot| *slot.borrow_mut() = Some(delegate));
     top.presentViewController_animated_completion(&picker, true, None);
+    true
 }
 
 define_class!(

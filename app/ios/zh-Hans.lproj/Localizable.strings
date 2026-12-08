@@ -574,3 +574,14 @@
 "Enable" = "启用"; /* lectio-only */
 "The listening setting couldn’t be saved." = "无法保存听书设置。"; /* lectio-only */
 "Dramatized listening needs a text model and Eleven v3 or v4. Until then, passages are read as written." = "演绎听书需要文本模型，并选用 Eleven v3 或 v4。设置好之前会照原文朗读。"; /* lectio-only */
+"Import Results" = "导入结果"; /* lectio-only */
+"{0} imported, {1} failed." = "导入成功 {0} 项，失败 {1} 项。"; /* lectio-only */
+"Choose Files…" = "选取文件…"; /* lectio-only */
+"This book is protected by DRM. Choose a DRM-free copy." = "这本书受 DRM 保护，请选取不受 DRM 保护的副本。"; /* lectio-only */
+"This PDF requires a password. Choose an unlocked copy." = "这份 PDF 需要密码，请选取已解除密码保护的副本。"; /* lectio-only */
+"The file couldn’t be accessed. Save a fresh copy in Files and try again." = "无法访问此文件。请在「文件」中另存一份，再试一次。"; /* lectio-only */
+"Free up storage on this device and try again." = "请释放设备上的储存空间，再试一次。"; /* lectio-only */
+"This format isn’t supported. Choose an EPUB, PDF, or DRM-free Kindle book." = "不支持此格式。请选择 EPUB、PDF 或不受 DRM 保护的 Kindle 图书。"; /* lectio-only */
+"The file couldn’t be read as a book. Download or export a fresh copy." = "无法将此文件作为图书读取。请重新下载或导出一份副本。"; /* lectio-only */
+"Title or Author" = "书名或作者"; /* lectio-only */
+"No matching books on this device." = "此设备上没有匹配的图书。"; /* lectio-only */

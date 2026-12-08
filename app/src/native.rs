@@ -79,7 +79,7 @@ pub enum Event {
     CloseSheet,
     /// 用户把面板拖下去关掉了。代码关面板时不发。
     SheetDismissed,
-    /// 点了目录里的一章或一张书签卡片。
+    JumpChapter(usize),
     Jump(Locator),
     ReturnFromJump,
     DeleteBookmarks(Vec<Locator>),
@@ -1523,19 +1523,22 @@ define_class!(
             }
             table.deselectRowAtIndexPath_animated(index_path, true);
             let row = index_path.row() as usize;
-            let target = {
+            let event = {
                 let contents = self.ivars().contents.borrow();
                 match self.ivars().tab.get() {
-                    Tab::Chapters => contents.chapters.get(row).map(|chapter| chapter.target),
-                    Tab::Bookmarks => contents.bookmarks.get(row).map(|card| card.target),
+                    Tab::Chapters => contents.chapters.get(row).map(|_| Event::JumpChapter(row)),
+                    Tab::Bookmarks => contents
+                        .bookmarks
+                        .get(row)
+                        .map(|card| Event::Jump(card.target)),
                     Tab::Highlights => contents
                         .highlights
                         .get(row)
-                        .map(|card| card.location.target),
+                        .map(|card| Event::Jump(card.location.target)),
                 }
             };
-            if let Some(target) = target {
-                emit(Event::Jump(target));
+            if let Some(event) = event {
+                emit(event);
             }
         }
 

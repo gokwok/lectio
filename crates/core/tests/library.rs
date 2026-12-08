@@ -42,7 +42,8 @@ fn counts(library: &Library) -> Vec<(String, usize)> {
 #[test]
 fn import_sort_collect_and_remove_books() {
     let dir = temp_dir("library");
-    let library = Library::open(&dir.join("library.sqlite")).unwrap();
+    let path = dir.join("library.sqlite");
+    let library = Library::open(&path).unwrap();
     let now = 1_796_389_200;
     let lantern = library
         .import(&fixture("lantern-keeper.epub"), now)
@@ -109,12 +110,17 @@ fn import_sort_collect_and_remove_books() {
                 char_offset: 0,
             },
             Some(0.5),
+            Some("Two"),
         )
         .unwrap();
-    library.save_progress(&lantern, chapter_two, None).unwrap();
+    library
+        .save_progress(&lantern, chapter_two, None, Some("Two"))
+        .unwrap();
     library
         .import(&fixture("lantern-keeper.epub"), now + 20)
         .unwrap();
+    drop(library);
+    let library = Library::open(&path).unwrap();
     let reopened = library
         .open_book(&lantern, "The Lantern Keeper", now + 30)
         .unwrap();
@@ -126,6 +132,7 @@ fn import_sort_collect_and_remove_books() {
         .find(|book| book.id == lantern)
         .unwrap();
     assert_eq!(lantern_book.progress, 0.5, "算不出百分比时留着上次的");
+    assert_eq!(lantern_book.chapter_title.as_deref(), Some("Two"));
     assert_eq!(lantern_book.added_at, now, "再导入不改加入时间");
 
     assert_eq!(
@@ -405,12 +412,15 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
         spine_index: 1,
         char_offset: 7,
     };
-    library.save_progress(&id, progress, Some(0.5)).unwrap();
+    library
+        .save_progress(&id, progress, Some(0.5), None)
+        .unwrap();
     drop(library);
 
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE page_folios;
+        "ALTER TABLE books DROP COLUMN chapter_title;
+         DROP TABLE page_folios;
          DROP TABLE download_settings;
          DELETE FROM collections WHERE system = 'downloaded';
          ALTER TABLE books DROP COLUMN managed_download;
@@ -455,7 +465,7 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let other_file = books[1].file.as_ref().unwrap();
     let other_cover = books[1].cover.as_ref().unwrap();
     library
-        .save_progress(&other_id, progress, Some(0.5))
+        .save_progress(&other_id, progress, Some(0.5), None)
         .unwrap();
     let downloaded = library
         .collections()
@@ -505,7 +515,7 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let reminder = db.query_row(
         "SELECT coaching_hour, coaching_minute FROM reading_goals WHERE id = 0",
         [],
@@ -545,7 +555,8 @@ fn continue_reading_and_finish_a_book_this_year() {
     // A v3 library can already contain reading sessions.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE page_folios;
+        "ALTER TABLE books DROP COLUMN chapter_title;
+         DROP TABLE page_folios;
          DROP TABLE download_settings;
          DELETE FROM collections WHERE system = 'downloaded';
          ALTER TABLE books DROP COLUMN managed_download;
@@ -560,6 +571,10 @@ fn continue_reading_and_finish_a_book_this_year() {
     .unwrap();
     drop(db);
     let library = Library::open(&path).unwrap();
+    assert_eq!(
+        library.books(Sort::Recent, None).unwrap()[0].chapter_title,
+        None
+    );
     let goals = library.reading_goals(sunday + 180, local_day).unwrap();
     assert_eq!(goals.settings.daily_minutes, 5);
     assert_eq!(goals.week_seconds, [180, 0, 0, 0, 0, 0, 0]);

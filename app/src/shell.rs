@@ -2,7 +2,9 @@
 //! Shell 是外壳唯一的状态持有者：它握着书库，把要显示的内容整理成 `Shelf` 交给 UIKit（tabs.rs、shelf.rs），
 //! 用户的操作作为 `ShellEvent` 交回来。阅读器开着时 Shell 只是把它画出来。
 
-use std::path::PathBuf;
+#[cfg(target_os = "ios")]
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,9 +24,11 @@ use lectio_core::library::{
 use lectio_core::library::{BookFormat, PdfImport, StoreEdition};
 
 #[cfg(target_os = "ios")]
-use lectio_core::mobi::{DRM_MESSAGE, DrmProtected};
+use lectio_core::mobi::DrmProtected;
 
 use crate::localization::tr;
+#[cfg(target_os = "ios")]
+use crate::localization::tr_numbers;
 use crate::reader::{CloseBook, Reader, unix_now};
 
 /// 交给 UIKit 显示的书库快照。每次书库变了整份换掉，UIKit 那边按指针是否相同判断要不要刷新。
@@ -66,6 +70,8 @@ pub enum ShellEvent {
     OpenBook(String),
     /// 从文件选择器或"用 Lectio 打开"来的图书。
     Import(Vec<PathBuf>),
+    #[cfg(target_os = "ios")]
+    PickBooks,
     /// 书店下载到临时文件的书：导入后删掉临时文件。
     #[cfg(target_os = "ios")]
     Downloaded {
@@ -149,11 +155,53 @@ struct BookMedia {
     cover: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-struct StagedPdf {
-    edition: StoreEdition,
-    filename: Option<String>,
-    _file: Rc<tempfile::TempPath>,
+#[cfg(target_os = "ios")]
+struct ImportBatch {
+    total: usize,
+    failures: Vec<(usize, String, &'static str)>,
+}
+
+#[cfg(target_os = "ios")]
+impl ImportBatch {
+    fn record_failure(&mut self, index: usize, path: &Path, error: &anyhow::Error) {
+        use std::io::ErrorKind;
+
+        let fresh_copy = "The file couldn’t be read as a book. Download or export a fresh copy.";
+        let filename = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let reason = if error.is::<DrmProtected>() {
+            "This book is protected by DRM. Choose a DRM-free copy."
+        } else if error.is::<pdf::PasswordRequired>() {
+            "This PDF requires a password. Choose an unlocked copy."
+        } else if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            match error.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => {
+                    "The file couldn’t be accessed. Save a fresh copy in Files and try again."
+                }
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                    "Free up storage on this device and try again."
+                }
+                _ => fresh_copy,
+            }
+        } else if path
+            .extension()
+            .and_then(|ext| lectio_core::mobi::import_extension(ext.to_str()?))
+            .is_none()
+        {
+            "This format isn’t supported. Choose an EPUB, PDF, or DRM-free Kindle book."
+        } else {
+            fresh_copy
+        };
+        self.failures.push((index, filename.into_owned(), reason));
+    }
+}
+
+#[cfg(target_os = "ios")]
+enum ImportPresentation {
+    Report(String),
+    FilePicker,
 }
 
 pub struct Shell {
@@ -171,7 +219,7 @@ pub struct Shell {
     /// 书库本身打不开时显示的说明。
     error: Option<SharedString>,
     #[cfg(target_os = "ios")]
-    protected_import: Option<String>,
+    import_presentations: VecDeque<ImportPresentation>,
     #[cfg(target_os = "ios")]
     radio: crate::radio::Radio,
     #[cfg(target_os = "ios")]
@@ -181,7 +229,6 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// `imports` 是启动时要放进书库的书：包里的 book.epub、LECTIO_BOOK，和"用 Lectio 打开"留在 Inbox 里的文件。
     pub fn new(
         library_path: PathBuf,
         imports: Vec<PathBuf>,
@@ -219,7 +266,7 @@ impl Shell {
             probe_log,
             error: None,
             #[cfg(target_os = "ios")]
-            protected_import: None,
+            import_presentations: VecDeque::new(),
             #[cfg(target_os = "ios")]
             radio: crate::radio::Radio::new(
                 objc2::MainThreadMarker::new().expect("UIKit main thread"),
@@ -384,21 +431,20 @@ impl Shell {
                 Ok(())
             }
             #[cfg(target_os = "ios")]
+            ShellEvent::PickBooks => {
+                self.import_presentations
+                    .push_front(ImportPresentation::FilePicker);
+                cx.notify();
+                return;
+            }
+            #[cfg(target_os = "ios")]
             ShellEvent::Downloaded {
                 path,
                 edition,
                 filename,
             } => {
                 if pdf::is_pdf_path(path.as_ref()) {
-                    self.import_pdf(
-                        path.to_path_buf(),
-                        Some(StagedPdf {
-                            edition,
-                            filename,
-                            _file: path,
-                        }),
-                        cx,
-                    );
+                    self.import_store_pdf(path, edition, filename, cx);
                     return;
                 }
                 let result = self
@@ -553,50 +599,101 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let now = unix_now();
-        for path in paths {
+        #[cfg(target_os = "ios")]
+        let mut batch = ImportBatch {
+            total: paths.len(),
+            failures: Vec::new(),
+        };
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        let mut pdf_paths = Vec::new();
+        for (_index, path) in paths.into_iter().enumerate() {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             if pdf::is_pdf_path(&path) {
-                self.import_pdf(path, None, cx);
+                pdf_paths.push((_index, path));
                 continue;
             }
             if let Err(error) = self.library.import(&path, now) {
                 eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
                 #[cfg(target_os = "ios")]
-                if error.is::<DrmProtected>() && self.protected_import.is_none() {
-                    self.protected_import = Some(
-                        path.file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                }
+                batch.record_failure(_index, &path, &error);
             }
             remove_inbox_copy(&path);
         }
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            if pdf_paths.is_empty() {
+                #[cfg(target_os = "ios")]
+                self.finish_import(batch);
+                return;
+            }
+            let library_path = self.library_path.clone();
+            let task = cx.background_spawn(async move {
+                pdf_paths
+                    .into_iter()
+                    .map(|(index, path)| {
+                        let result = import_pdf(&library_path, &path, None, None);
+                        remove_inbox_copy(&path);
+                        (index, path, result)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            cx.spawn(async move |shell, cx| {
+                let results = task.await;
+                let _ = shell.update(cx, |shell, cx| {
+                    for (_index, path, result) in results {
+                        if let Err(error) = &result {
+                            eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
+                            #[cfg(target_os = "ios")]
+                            batch.record_failure(_index, &path, error);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if shell.reader.is_none()
+                            && let Ok(id) = result
+                        {
+                            shell.open_book(&id, cx);
+                        }
+                    }
+                    #[cfg(target_os = "ios")]
+                    shell.finish_import(batch);
+                    shell.refresh();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    fn import_pdf(&self, path: PathBuf, staged: Option<StagedPdf>, cx: &mut Context<Self>) {
-        let source = path.clone();
+    #[cfg(target_os = "ios")]
+    fn finish_import(&mut self, mut batch: ImportBatch) {
+        if batch.failures.is_empty() {
+            return;
+        }
+        let failed = batch.failures.len();
+        let mut message = tr_numbers("{0} imported, {1} failed.", &[batch.total - failed, failed]);
+        batch.failures.sort_unstable_by_key(|(index, _, _)| *index);
+        for (_, filename, reason) in batch.failures {
+            message.push_str("\n\n");
+            message.push_str(&filename);
+            message.push('\n');
+            message.push_str(&tr(reason));
+        }
+        self.import_presentations
+            .push_back(ImportPresentation::Report(message));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn import_store_pdf(
+        &self,
+        path: Rc<tempfile::TempPath>,
+        edition: StoreEdition,
+        filename: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let source = path.to_path_buf();
         let library_path = self.library_path.clone();
-        let store_edition = staged.as_ref().map(|staged| staged.edition.clone());
-        let filename = staged.as_ref().and_then(|staged| staged.filename.clone());
-        let task = cx.background_spawn(async move {
-            let imported = pdf::Import::open(&source)?;
-            let filename_title = filename
-                .as_deref()
-                .and_then(|filename| std::path::Path::new(filename).file_stem()?.to_str());
-            Library::open(&library_path)?.import_pdf(
-                &source,
-                unix_now(),
-                PdfImport {
-                    title: imported.title.as_deref().or(filename_title),
-                    author: imported.author.as_deref(),
-                    pages: imported.pages,
-                    cover_png: &imported.cover_png,
-                },
-                store_edition.as_ref(),
-            )
+        let task = cx.background_spawn({
+            let edition = edition.clone();
+            async move { import_pdf(&library_path, &source, filename.as_deref(), Some(&edition)) }
         });
         cx.spawn(async move |shell, cx| {
             let result = task.await;
@@ -604,21 +701,11 @@ impl Shell {
                 if let Err(error) = &result {
                     eprintln!("lectio: 导入 {} 失败：{error:#}", path.display());
                 }
-                #[cfg(target_os = "ios")]
-                if let Some(staged) = &staged {
-                    crate::tabs::store_download_finished(&staged.edition, &result);
-                }
-                remove_inbox_copy(&path);
+                crate::tabs::store_download_finished(&edition, &result);
+                remove_inbox_copy(path.as_ref());
                 shell.refresh();
-                #[cfg(target_os = "macos")]
-                if shell.reader.is_none()
-                    && let Ok(id) = result
-                {
-                    shell.open_book(&id, cx);
-                }
                 cx.notify();
             });
-            drop(staged);
         })
         .detach();
     }
@@ -1035,7 +1122,29 @@ fn local_reading_day(time: i64) -> ReadingDay {
     }
 }
 
-fn remove_inbox_copy(path: &std::path::Path) {
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn import_pdf(
+    library_path: &Path,
+    source: &Path,
+    filename: Option<&str>,
+    edition: Option<&StoreEdition>,
+) -> Result<String> {
+    let imported = pdf::Import::open(source)?;
+    let filename_title = filename.and_then(|name| Path::new(name).file_stem()?.to_str());
+    Library::open(library_path)?.import_pdf(
+        source,
+        unix_now(),
+        PdfImport {
+            title: imported.title.as_deref().or(filename_title),
+            author: imported.author.as_deref(),
+            pages: imported.pages,
+            cover_png: &imported.cover_png,
+        },
+        edition,
+    )
+}
+
+fn remove_inbox_copy(path: &Path) {
     let in_inbox = path
         .parent()
         .and_then(|parent| parent.file_name())
@@ -1065,16 +1174,20 @@ impl Render for Shell {
             self.radio.snapshot(),
         );
         #[cfg(target_os = "ios")]
-        if self.protected_import.is_some() {
+        if self.foreground && !self.import_presentations.is_empty() {
             window.request_animation_frame();
             _cx.defer_in(window, |shell, _, _| {
-                if let Some(book) = &shell.protected_import
-                    && crate::tabs::try_alert(
-                        &tr("Can't Open “{0}”").replace("{0}", book),
-                        &tr(DRM_MESSAGE),
-                    )
-                {
-                    shell.protected_import = None;
+                let presented = match shell.import_presentations.front() {
+                    Some(ImportPresentation::Report(message)) => crate::tabs::try_alert(
+                        &tr("Import Results"),
+                        message,
+                        Some((&tr("Choose Files…"), crate::tabs::pick_books)),
+                    ),
+                    Some(ImportPresentation::FilePicker) => crate::tabs::try_pick_books(),
+                    None => false,
+                };
+                if presented {
+                    shell.import_presentations.pop_front();
                 }
             });
         }

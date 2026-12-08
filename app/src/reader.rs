@@ -248,6 +248,23 @@ struct ChapterLayout {
     /// 照翻页排法的各页起始偏移。
     folios: Vec<usize>,
     links: Vec<Link>,
+    anchors: Vec<(String, usize)>,
+}
+
+struct TocChapter {
+    title: SharedString,
+    spine: usize,
+    fragment: Option<String>,
+    offset: Option<usize>,
+}
+
+impl TocChapter {
+    fn target(&self) -> Option<Locator> {
+        Some(Locator {
+            spine_index: self.spine,
+            char_offset: self.offset?,
+        })
+    }
 }
 
 /// 点了界面栏上的 ✕：外壳收起阅读器，回到书库。
@@ -259,12 +276,9 @@ pub struct Reader {
     library: Library,
     book_id: String,
     epub_modified: Option<SystemTime>,
-    /// 书库里存着的位置和百分比，和现在算出来的不同时才写。打开时还不知道存着的百分比可不可信（None），
-    /// 全书排完、算得出来就写一次。
-    saved: (Locator, Option<f64>),
+    saved: (Locator, Option<f64>, Option<usize>),
     title: SharedString,
-    /// 目录项的标题和它指向的 spine 项。
-    toc: Vec<(SharedString, usize)>,
+    toc: Vec<TocChapter>,
     epub: Arc<Mutex<Epub>>,
     latin_layout: bool,
     serif_family: SharedString,
@@ -406,7 +420,13 @@ impl Reader {
             .iter()
             .filter_map(|entry| {
                 let spine = epub.spine.iter().position(|item| item.href == entry.href)?;
-                Some((SharedString::from(entry.title.clone()), spine))
+                let fragment = entry.fragment.as_deref().filter(|value| !value.is_empty());
+                Some(TocChapter {
+                    title: entry.title.clone().into(),
+                    spine,
+                    fragment: fragment.map(str::to_owned),
+                    offset: fragment.is_none().then_some(0),
+                })
             })
             .collect();
         let names = cx.text_system().all_font_names();
@@ -423,7 +443,7 @@ impl Reader {
             library,
             book_id,
             epub_modified,
-            saved: (saved, None),
+            saved: (saved, None, None),
             title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
             folios: vec![None; epub.spine.len()],
@@ -911,15 +931,30 @@ impl Reader {
             .page_number(self.reading_at())
             .zip(self.total_pages())
             .map(|(page, total)| page as f64 / total as f64);
-        let (saved, saved_progress) = self.saved;
-        if self.anchor == saved && (progress.is_none() || progress == saved_progress) {
+        let (saved, saved_progress, saved_chapter) = self.saved;
+        let mut chapter = self.current_toc(self.anchor);
+        if self.toc.iter().any(|entry| {
+            entry.fragment.is_some()
+                && entry.spine <= self.anchor.spine_index
+                && chapter.is_none_or(|index| entry.spine >= self.toc[index].spine)
+        }) {
+            if self.anchor == saved {
+                return;
+            }
+            chapter = None;
+        }
+        if self.anchor == saved
+            && (progress.is_none() || progress == saved_progress)
+            && chapter == saved_chapter
+        {
             return;
         }
+        let title = chapter.map(|index| self.toc[index].title.as_ref());
         match self
             .library
-            .save_progress(&self.book_id, self.anchor, progress)
+            .save_progress(&self.book_id, self.anchor, progress, title)
         {
-            Ok(()) => self.saved = (self.anchor, progress.or(saved_progress)),
+            Ok(()) => self.saved = (self.anchor, progress.or(saved_progress), chapter),
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
         }
     }
@@ -939,11 +974,30 @@ impl Reader {
         }
     }
 
-    /// 当前页所在的目录项：spine 不超过当前页的最后一项。
-    fn current_toc(&self) -> Option<usize> {
+    fn current_toc(&self, at: Locator) -> Option<usize> {
         self.toc
             .iter()
-            .rposition(|(_, spine)| *spine <= self.at.spine)
+            .enumerate()
+            .filter(|(_, entry)| !entry.title.is_empty())
+            .filter_map(|(index, entry)| {
+                let target = entry.target()?;
+                (target <= at).then_some((index, target))
+            })
+            .max_by_key(|(_, target)| *target)
+            .map(|(index, _)| index)
+    }
+
+    fn resolve_toc(&mut self, spine: usize, anchors: &[(String, usize)]) {
+        for entry in &mut self.toc {
+            if entry.spine == spine
+                && let Some(fragment) = entry.fragment.take()
+            {
+                entry.offset = anchors
+                    .iter()
+                    .find(|(id, _)| *id == fragment)
+                    .map(|(_, offset)| *offset);
+            }
+        }
     }
 
     fn relayout(&mut self, key: LayoutKey, cx: &mut Context<Self>) {
@@ -1173,6 +1227,7 @@ impl Reader {
                 images: Vec::new(),
                 folios: Vec::new(),
                 links: Vec::new(),
+                anchors: Vec::new(),
             }
         });
         // 新一轮的第一章（读者所在的那章）到了才换掉旧结果，重排期间屏幕上不会空白。
@@ -1187,6 +1242,7 @@ impl Reader {
         }
         self.images.extend(layout.images);
         self.links[spine] = layout.links;
+        self.resolve_toc(spine, &layout.anchors);
         let mut pages = layout.pages;
         if pages.is_empty() {
             pages.push(Page {
@@ -2197,10 +2253,11 @@ impl Reader {
         let width = self.leaf_width();
         let bottom = self.page_height - 32.0;
         let title = if right {
-            self.toc
-                .iter()
-                .rfind(|(_, spine)| *spine <= at.spine)
-                .map_or(&self.title, |(title, _)| title)
+            self.current_toc(Locator {
+                spine_index: at.spine,
+                char_offset: self.page(at).map_or(0, |page| page.start),
+            })
+            .map_or(&self.title, |index| &self.toc[index].title)
         } else {
             self.notice
                 .as_ref()
@@ -3248,10 +3305,15 @@ fn lay_out(
         ChapterFonts::Theme(fonts) => (fonts, false),
         ChapterFonts::PublisherElse(fonts) => (fonts, true),
     };
-    let (blocks, images, families, links) = {
+    let (blocks, images, families, links, anchors) = {
         let mut epub = epub.lock().map_err(|_| anyhow!("EPUB 锁已损坏"))?;
         let chapter = read_chapter(&mut epub, spine)?;
-        let (blocks, families, links) = (chapter.blocks, chapter.families, chapter.links);
+        let (blocks, families, links, anchors) = (
+            chapter.blocks,
+            chapter.families,
+            chapter.links,
+            chapter.anchors,
+        );
         let mut images = Vec::new();
         let hrefs = blocks.iter().flat_map(|block| {
             let figure = match &block.kind {
@@ -3282,7 +3344,7 @@ fn lay_out(
             };
             images.push((href.clone(), Arc::new(Image::from_bytes(format, bytes))));
         }
-        (blocks, images, families, links)
+        (blocks, images, families, links, anchors)
     };
     let publisher_fonts = if use_publisher_font && !families.is_empty() {
         let installed = text_system.all_font_names();
@@ -3349,5 +3411,6 @@ fn lay_out(
         images,
         folios,
         links,
+        anchors,
     })
 }

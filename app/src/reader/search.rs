@@ -77,10 +77,11 @@ impl Reader {
             .iter()
             .map(|found| crate::native::SearchResult {
                 chapter: self
-                    .toc
-                    .iter()
-                    .rfind(|(_, spine)| *spine <= found.spine)
-                    .map_or_else(|| self.title.clone(), |(title, _)| title.clone()),
+                    .current_toc(Locator {
+                        spine_index: found.spine,
+                        char_offset: found.start,
+                    })
+                    .map_or_else(|| self.title.clone(), |index| self.toc[index].title.clone()),
                 page: self.page_number(Locator {
                     spine_index: found.spine,
                     char_offset: found.start,

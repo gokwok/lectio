@@ -35,6 +35,7 @@ pub struct Book {
     pub last_opened_at: Option<i64>,
     /// 读到全书的几分之几，0 到 1。
     pub progress: f64,
+    pub chapter_title: Option<String>,
     pub finished_at: Option<i64>,
     pub hidden_from_continue: bool,
     pub store_edition: Option<StoreEdition>,
@@ -624,6 +625,14 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 9 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN chapter_title TEXT;
+                 PRAGMA user_version = 9;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面几张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -991,7 +1000,7 @@ impl Library {
         let sql = format!(
             "SELECT id, file, COALESCE(display_title, books.title) AS title, author, cover,
                     added_at, last_opened_at, progress, finished_at, hidden_from_continue,
-                    store_id, store_hash, managed_download, format, pdf_pages
+                    store_id, store_hash, managed_download, format, pdf_pages, chapter_title
              FROM books WHERE (file IS NOT NULL OR store_id IS NOT NULL)
              {filter} ORDER BY {order}, books.id"
         );
@@ -1010,6 +1019,7 @@ impl Library {
                 added_at: row.get(5)?,
                 last_opened_at: row.get(6)?,
                 progress: row.get(7)?,
+                chapter_title: row.get(15)?,
                 finished_at: row.get(8)?,
                 hidden_from_continue: row.get(9)?,
                 store_edition: store_id.zip(store_hash).map(|(id, hash)| StoreEdition {
@@ -1526,21 +1536,28 @@ impl Library {
     }
 
     /// `progress` 是读到全书的几分之几；阅读器还没排完全书、算不出来时给 None，保留上次存的。
-    pub fn save_progress(&self, id: &str, locator: Locator, progress: Option<f64>) -> Result<()> {
+    pub fn save_progress(
+        &self,
+        id: &str,
+        locator: Locator,
+        progress: Option<f64>,
+        chapter_title: Option<&str>,
+    ) -> Result<()> {
         self.db.execute(
-            "UPDATE books SET spine_index = ?2, char_offset = ?3, progress = COALESCE(?4, progress)
+            "UPDATE books SET spine_index = ?2, char_offset = ?3, progress = COALESCE(?4, progress),
+                              chapter_title = ?5
              WHERE id = ?1",
-            params![id, locator.spine_index, locator.char_offset, progress],
+            params![id, locator.spine_index, locator.char_offset, progress, chapter_title],
         )?;
         Ok(())
     }
 
-    pub fn save_pdf_page(&self, id: &str, page: usize) -> Result<()> {
+    pub fn save_pdf_page(&self, id: &str, page: usize, chapter_title: Option<&str>) -> Result<()> {
         self.db.execute(
             "UPDATE books SET spine_index = ?2, char_offset = 0,
-                              progress = (?2 + 1.0) / pdf_pages
+                              progress = (?2 + 1.0) / pdf_pages, chapter_title = ?3
              WHERE id = ?1 AND format = 'pdf' AND ?2 < pdf_pages",
-            params![id, page],
+            params![id, page, chapter_title],
         )?;
         Ok(())
     }

@@ -393,7 +393,7 @@ pub(crate) fn parent_dir(path: &str) -> String {
 
 fn split_fragment(href: &str) -> (&str, Option<String>) {
     match href.split_once('#') {
-        Some((path, fragment)) => (path, Some(fragment.to_string())),
+        Some((path, fragment)) => (path, Some(percent_decode(fragment))),
         None => (href, None),
     }
 }

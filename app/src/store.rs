@@ -50,6 +50,7 @@ pub(crate) use account::{
 };
 pub(crate) use catalog::{HERO_BAND_HEIGHT, HomeShelf, band_backdrop};
 use product::Siblings;
+pub(crate) use search::SearchScreen;
 
 #[cfg(debug_assertions)]
 pub(crate) mod debug;

@@ -91,7 +91,9 @@ fn main() {
             spine_index: 1,
             char_offset: 0,
         };
-        library.save_progress(&reader_id, place, Some(0.5)).unwrap();
+        library
+            .save_progress(&reader_id, place, Some(0.5), None)
+            .unwrap();
         if let Some(staged) = staged {
             library.remove_downloads(std::slice::from_ref(&id)).unwrap();
             assert!(!epub_path.exists());

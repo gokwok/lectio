@@ -51,7 +51,7 @@ fn mount(window: &objc2_ui_kit::UIWindow, store: Rc<Store>, screen: &str) {
             next = Some(Box::new(search));
             root
         }
-        "store-discover" => store.search_controller(mtm),
+        "store-discover" => store.search_controller(None, mtm).0,
         _ => store.storefront(mtm),
     };
     window.setRootViewController(Some(&root));

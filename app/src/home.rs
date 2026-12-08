@@ -1282,13 +1282,16 @@ fn book_card(
     press_feedback(&open, &cover);
 
     let byline = book.author.as_deref().unwrap_or("");
+    let chapter = book.chapter_title.as_deref().filter(|title| {
+        menu_source.is_some_and(|(_, in_continue)| in_continue) && !title.is_empty()
+    });
+    let percent = (100.0 * book.progress).clamp(0.0, 100.0).round() as usize;
     let progress = if book.finished_at.is_some() {
         tr("Book · Finished")
+    } else if let Some(chapter) = chapter {
+        localized_fields("{0} · {1}%", &[chapter, &percent.to_string()])
     } else {
-        tr_numbers(
-            "Book · {0}%",
-            &[(100.0 * book.progress).clamp(0.0, 100.0).round() as usize],
-        )
+        tr_numbers("Book · {0}%", &[percent])
     };
     // 三行字都是 13pt：书名半粗、最多两行、行距 15pt，作者和进度各隔 19pt。字是白色的三档透明度。
     let text_x = 59.0;
@@ -1340,6 +1343,9 @@ fn book_card(
         &tertiary_ink,
         mtm,
     );
+    if chapter.is_some() {
+        kind.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    }
     place(&open, &kind, rect(text_x, y, text_width, 17.0));
     let description = if byline.is_empty() {
         localized_fields("{0}, {1}", &[&book.title, &progress])

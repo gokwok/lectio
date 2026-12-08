@@ -210,6 +210,7 @@ impl Reader {
                 | Event::PageTap(..)
                 | Event::PagePress(..)
                 | Event::Jump(..)
+                | Event::JumpChapter(..)
                 | Event::OpenHit(..)
                 | Event::ReturnFromJump
         ) {
@@ -300,6 +301,27 @@ impl Reader {
                 }
             }
             Event::Jump(target) => {
+                self.jump_to(target, cx);
+                crate::native::close_sheet();
+                self.set_overlay(Overlay::None);
+            }
+            Event::JumpChapter(index) => {
+                let Some(chapter) = self.toc.get(index) else {
+                    return;
+                };
+                let spine = chapter.spine;
+                if chapter.fragment.is_some() {
+                    let parsed = self.epub.lock().ok().and_then(|mut epub| {
+                        lectio_core::flow::read_chapter(&mut epub, spine).ok()
+                    });
+                    if let Some(parsed) = parsed {
+                        self.resolve_toc(spine, &parsed.anchors);
+                    }
+                }
+                let target = self.toc[index].target().unwrap_or(Locator {
+                    spine_index: spine,
+                    char_offset: 0,
+                });
                 self.jump_to(target, cx);
                 crate::native::close_sheet();
                 self.set_overlay(Overlay::None);
@@ -409,25 +431,23 @@ impl Reader {
         let chapters = self
             .toc
             .iter()
-            .map(|(title, spine)| Chapter {
-                title: title.clone(),
-                depth: 0,
-                page: self.page_number(Locator {
-                    spine_index: *spine,
+            .map(|chapter| {
+                let target = chapter.target().unwrap_or(Locator {
+                    spine_index: chapter.spine,
                     char_offset: 0,
-                }),
-                target: Locator {
-                    spine_index: *spine,
-                    char_offset: 0,
-                },
+                });
+                Chapter {
+                    title: chapter.title.clone(),
+                    depth: 0,
+                    page: self.page_number(target),
+                    target,
+                }
             })
             .collect();
         let location = |target: Locator, created_at| {
             let title = self
-                .toc
-                .iter()
-                .rfind(|(_, spine)| *spine <= target.spine_index)
-                .map_or_else(|| self.title.clone(), |(title, _)| title.clone());
+                .current_toc(target)
+                .map_or_else(|| self.title.clone(), |index| self.toc[index].title.clone());
             let page = self.page_number(target);
             BookmarkCard {
                 title,
@@ -456,7 +476,7 @@ impl Reader {
             title: self.title.clone(),
             position: self.page_number(self.reading_at()).zip(self.total_pages()),
             chapters,
-            current_chapter: self.current_toc(),
+            current_chapter: self.current_toc(self.anchor),
             bookmarks,
             highlights,
             chapters_only: false,

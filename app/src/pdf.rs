@@ -49,6 +49,17 @@ pub struct Import {
     pub cover_png: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) struct PasswordRequired;
+
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PDF requires a password")
+    }
+}
+
+impl std::error::Error for PasswordRequired {}
+
 impl Import {
     pub fn open(path: &Path) -> Result<Self> {
         let document = open_document(path)?;
@@ -80,7 +91,7 @@ fn open_document(path: &Path) -> Result<CFRetained<CGPDFDocument>> {
     let document = CGPDFDocument::with_url(Some(&url)).context("Could not open PDF")?;
     ensure!(
         CGPDFDocument::is_unlocked(Some(&document)),
-        "PDF requires a password"
+        PasswordRequired
     );
     ensure!(
         CGPDFDocument::number_of_pages(Some(&document)) > 0,
@@ -412,7 +423,10 @@ impl PdfReader {
         let saved = library.open_book(&book.id, &book.title, unix_now())?;
         let page = saved.spine_index.min(total - 1);
         let settings = library.book_settings(&book.id, Reader::default_settings())?;
-        library.save_pdf_page(&book.id, page)?;
+        let saved_chapter = (page == saved.spine_index)
+            .then_some(book.chapter_title.as_deref())
+            .flatten();
+        library.save_pdf_page(&book.id, page, saved_chapter)?;
         Ok(Self {
             library,
             id: book.id.clone(),
@@ -453,12 +467,34 @@ impl PdfReader {
             Ok(chapters) => {
                 let _ = this.update(cx, |reader, cx| {
                     reader.chapters = chapters;
+                    reader.save_page();
                     cx.notify();
                 });
             }
             Err(error) => eprintln!("lectio: PDF 目录读取失败：{error:#}"),
         })
         .detach();
+    }
+
+    fn save_page(&self) {
+        #[cfg(target_os = "ios")]
+        let title = self
+            .current_chapter()
+            .map(|(_, chapter)| chapter.title.as_ref());
+        #[cfg(not(target_os = "ios"))]
+        let title = None;
+        if let Err(error) = self.library.save_pdf_page(&self.id, self.page, title) {
+            eprintln!("lectio: PDF 阅读进度没有存上：{error:#}");
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn current_chapter(&self) -> Option<(usize, &crate::native::Chapter)> {
+        self.chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, chapter)| chapter.target.spine_index <= self.page)
+            .max_by_key(|(_, chapter)| chapter.target.spine_index)
     }
 
     #[cfg(target_os = "ios")]
@@ -671,9 +707,7 @@ impl Render for PdfReader {
             self.shown = Some(key);
             if self.page != key.page {
                 self.page = key.page;
-                if let Err(error) = self.library.save_pdf_page(&self.id, self.page) {
-                    eprintln!("lectio: PDF 阅读进度没有存上：{error:#}");
-                }
+                self.save_page();
             }
         }
         if self.cleanup.is_none() {
@@ -902,13 +936,7 @@ impl PdfReader {
                 native::open_contents(Contents {
                     title: self.title.clone(),
                     position: Some((self.page + 1, self.total)),
-                    current_chapter: self
-                        .chapters
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, chapter)| chapter.target.spine_index <= self.page)
-                        .max_by_key(|(_, chapter)| chapter.target.spine_index)
-                        .map(|(index, _)| index),
+                    current_chapter: self.current_chapter().map(|(index, _)| index),
                     chapters: self.chapters.clone(),
                     bookmarks: Vec::new(),
                     highlights: Vec::new(),
@@ -920,6 +948,13 @@ impl PdfReader {
                 self.desired = locator.spine_index.min(self.total - 1);
                 self.contents = false;
                 native::close_sheet();
+            }
+            Event::JumpChapter(index) => {
+                if let Some(chapter) = self.chapters.get(index) {
+                    self.desired = chapter.target.spine_index.min(self.total - 1);
+                    self.contents = false;
+                    native::close_sheet();
+                }
             }
             Event::CloseSheet | Event::SheetDismissed => {
                 self.contents = false;

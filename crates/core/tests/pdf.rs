@@ -83,7 +83,9 @@ fn import_pdf_and_reopen_on_the_saved_page() {
         cover_png
     );
     library.open_book(&id, &book.title, 101).unwrap();
-    library.save_pdf_page(&id, 3).unwrap();
+    library
+        .save_pdf_page(&id, 3, Some("Across the inlet"))
+        .unwrap();
     drop(library);
 
     let library = Library::open(&database).unwrap();
@@ -95,10 +97,9 @@ fn import_pdf_and_reopen_on_the_saved_page() {
             char_offset: 0,
         }
     );
-    assert_eq!(
-        library.books(Sort::Recent, None).unwrap()[0].progress,
-        4.0 / 6.0
-    );
+    let books = library.books(Sort::Recent, None).unwrap();
+    assert_eq!(books[0].progress, 4.0 / 6.0);
+    assert_eq!(books[0].chapter_title.as_deref(), Some("Across the inlet"));
 
     let renamed = directory.path().join("renamed.PDF");
     std::fs::copy(&source, &renamed).unwrap();
@@ -110,4 +111,9 @@ fn import_pdf_and_reopen_on_the_saved_page() {
     assert_eq!(books.len(), 1);
     assert_eq!(books[0].added_at, 100);
     assert_eq!(books[0].progress, 4.0 / 6.0);
+
+    library.save_pdf_page(&id, 0, None).unwrap();
+    let books = library.books(Sort::Recent, None).unwrap();
+    assert_eq!(books[0].progress, 1.0 / 6.0);
+    assert_eq!(books[0].chapter_title, None);
 }
