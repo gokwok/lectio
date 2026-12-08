@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -9,7 +10,7 @@ use dispatch2::DispatchQueue;
 use gpui::{Context, Task};
 use lectio_core::dubbing::Failure;
 use lectio_core::flow::{Locator, load_chapter};
-use lectio_core::listening::{self, SpokenPassage, Timeline};
+use lectio_core::listening::{self, Passage, SpokenPassage, Timeline};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class};
@@ -25,12 +26,27 @@ use crate::tabs;
 pub(super) struct Listening {
     state: Option<State>,
     clock: Option<Task<()>>,
-    request: Arc<AtomicBool>,
+    requests: ListeningRequests,
     generation: u64,
     foreground: bool,
     background_position: Option<Locator>,
     background_task: Option<BackgroundTask>,
     media: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ListeningRequests {
+    prepare: Arc<AtomicBool>,
+    speech: Arc<AtomicBool>,
+}
+
+impl ListeningRequests {
+    pub(crate) fn new() -> Self {
+        Self {
+            prepare: Arc::new(AtomicBool::new(false)),
+            speech: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 enum State {
@@ -49,10 +65,41 @@ struct Voice {
 struct Session {
     voice: Arc<Voice>,
     current: Option<Segment>,
-    next: Next,
+    ready: VecDeque<Segment>,
+    next: NextPassage,
+    speaking: Option<Request>,
     paused: bool,
     heard: Option<Locator>,
     activity: Instant,
+}
+
+impl Session {
+    fn needs_audio(&self) -> bool {
+        const BUFFER_SECONDS: f64 = 30.0;
+        const MAX_READY: usize = 6;
+        let remaining = self.current.as_ref().map_or(0.0, |segment| {
+            (segment.duration - unsafe { segment.audio.currentTime() }).max(0.0)
+        });
+        self.ready.len() < MAX_READY
+            && remaining
+                + self
+                    .ready
+                    .iter()
+                    .map(|segment| segment.duration)
+                    .sum::<f64>()
+                < BUFFER_SECONDS
+    }
+
+    fn drained(&self) -> bool {
+        self.current.is_none() && self.ready.is_empty() && self.speaking.is_none()
+    }
+
+    fn playback_failed(&mut self, request: Request) {
+        self.current = None;
+        self.ready.clear();
+        self.speaking = None;
+        self.next = NextPassage::Failed(request, Status::PlaybackError);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,12 +108,18 @@ struct Request {
     first: bool,
 }
 
-enum Next {
+enum NextPassage {
     Needed(Request),
     Loading(Request),
-    Ready(Segment),
+    Ready(Prepared),
     Failed(Request, Status),
     End,
+}
+
+struct Prepared {
+    request: Request,
+    passage: Passage,
+    performed: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -79,11 +132,12 @@ enum Playback {
 
 struct Segment {
     request: Request,
-    next: Locator,
     audio: Retained<AVAudioPlayer>,
+    duration: f64,
     delegate: Retained<ListeningCompletion>,
     timeline: Timeline,
     playback: Playback,
+    stopped_at: Option<Instant>,
 }
 
 define_class!(
@@ -111,7 +165,7 @@ define_class!(
 );
 
 impl Segment {
-    fn new(request: Request, next: Locator, spoken: SpokenPassage) -> Option<Self> {
+    fn new(request: Request, spoken: SpokenPassage) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let data = NSData::with_bytes(&spoken.audio);
         let audio =
@@ -128,11 +182,12 @@ impl Segment {
         }
         .then_some(Self {
             request,
-            next,
+            duration: unsafe { audio.duration() },
             audio,
             delegate,
             timeline: spoken.timeline,
             playback: Playback::Ready,
+            stopped_at: None,
         })
     }
 }
@@ -144,11 +199,11 @@ impl Drop for Segment {
 }
 
 impl Listening {
-    pub(super) fn new(request: Arc<AtomicBool>, foreground: bool) -> Self {
+    pub(super) fn new(requests: ListeningRequests, foreground: bool) -> Self {
         Self {
             state: None,
             clock: None,
-            request,
+            requests,
             generation: 0,
             foreground,
             background_position: None,
@@ -164,15 +219,16 @@ impl Listening {
         }
     }
 
-    pub(super) fn layout_target(&self) -> Option<usize> {
+    pub(super) fn layout_target(&self, needs_layout: impl Fn(usize) -> bool) -> Option<usize> {
         let Some(State::Active(session)) = &self.state else {
             return None;
         };
-        let segment = match &session.next {
-            Next::Ready(segment) => Some(segment),
-            _ => session.current.as_ref(),
-        }?;
-        Some(segment.timeline.first()?.0.spine_index)
+        session
+            .current
+            .iter()
+            .chain(&session.ready)
+            .filter_map(|segment| segment.timeline.first().map(|(at, _)| at.spine_index))
+            .find(|&spine| needs_layout(spine))
     }
 
     pub(super) fn status(&self) -> Option<Status> {
@@ -180,7 +236,7 @@ impl Listening {
             State::At(_) => Status::Paused,
             State::Setup(_) => Status::Setup,
             State::Active(session) => match (&session.current, &session.next) {
-                (None, Next::Failed(_, error)) => *error,
+                (_, NextPassage::Failed(_, error)) if session.drained() => *error,
                 _ if session.paused => Status::Paused,
                 (Some(segment), _) if segment.playback == Playback::Playing => Status::Playing,
                 _ if session.heard.is_some() => Status::Buffering,
@@ -238,8 +294,10 @@ impl Reader {
                 }
                 Some(State::Active(session)) => {
                     session.paused = false;
-                    if let Next::Failed(request, _) = session.next {
-                        session.next = Next::Needed(request);
+                    if let NextPassage::Failed(request, _) = session.next
+                        && session.drained()
+                    {
+                        session.next = NextPassage::Needed(request);
                     }
                     self.drive_listening(cx);
                     self.listening_clock(cx);
@@ -286,7 +344,9 @@ impl Reader {
                 director,
             }),
             current: None,
-            next: Next::Needed(Request { at, first: true }),
+            ready: VecDeque::new(),
+            next: NextPassage::Needed(Request { at, first: true }),
+            speaking: None,
             paused: false,
             heard: None,
             activity: Instant::now(),
@@ -309,12 +369,13 @@ impl Reader {
                     let keep = matches!(
                         &reader.listening.state,
                         Some(State::Active(session)) if !session.paused
-                            && (session.current.is_some() || !matches!(session.next, Next::Failed(..)))
+                            && (!session.drained() || !matches!(session.next, NextPassage::Failed(..)))
                     );
                     if !keep {
                         reader.listening.clock = None;
                     }
-                    delay = Duration::from_millis(if reader.listening.foreground { 35 } else { 250 });
+                    delay =
+                        Duration::from_millis(if reader.listening.foreground { 35 } else { 250 });
                     keep
                 });
                 if !matches!(keep, Ok(true)) {
@@ -350,11 +411,11 @@ impl Reader {
                 2 => Some(false),
                 _ => None,
             };
-            let seconds = unsafe { segment.audio.currentTime() };
-            let spoken = if completed == Some(true) {
-                segment.timeline.last()
-            } else {
-                segment.timeline.at(seconds)
+            let playing = unsafe { segment.audio.isPlaying() };
+            let spoken = match completed {
+                Some(true) => segment.timeline.last(),
+                None if playing => segment.timeline.at(unsafe { segment.audio.currentTime() }),
+                _ => None,
             };
             if let Some((at, sentence)) = spoken {
                 session.heard = Some(at);
@@ -383,13 +444,17 @@ impl Reader {
                 Some(true) => session.current = None,
                 Some(false) => {
                     let request = segment.request;
-                    session.current = None;
-                    session.next = Next::Failed(request, Status::PlaybackError);
+                    session.playback_failed(request);
+                    self.listening.generation += 1;
                 }
-                None if !unsafe { segment.audio.isPlaying() } => {
-                    session.paused = true;
-                    segment.playback = Playback::Paused;
-                    self.save_listening_position(session.heard);
+                None if !playing => {
+                    // The player can stop reporting playback before it delivers the finish callback.
+                    let stopped_at = segment.stopped_at.get_or_insert_with(Instant::now);
+                    if stopped_at.elapsed() >= Duration::from_millis(250) {
+                        session.paused = true;
+                        segment.playback = Playback::Paused;
+                        self.save_listening_position(session.heard);
+                    }
                 }
                 None if changing_layout
                     || foreground
@@ -399,6 +464,7 @@ impl Reader {
                     segment.playback = Playback::Paused;
                 }
                 None => {
+                    segment.stopped_at = None;
                     if session.activity.elapsed() >= Duration::from_secs(30) {
                         tabs::emit(ShellEvent::ReadingActivity);
                         session.activity = Instant::now();
@@ -407,15 +473,8 @@ impl Reader {
             }
         }
 
-        if session.current.is_none()
-            && matches!(session.next, Next::Ready(_))
-            && let Next::Ready(segment) = std::mem::replace(&mut session.next, Next::End)
-        {
-            session.next = Next::Needed(Request {
-                at: segment.next,
-                first: false,
-            });
-            session.current = Some(segment);
+        if session.current.is_none() {
+            session.current = session.ready.pop_front();
         }
         if !session.paused
             && !interacting
@@ -432,26 +491,14 @@ impl Reader {
             tabs::emit(ShellEvent::PlayListening(segment.audio.clone()));
         }
 
-        if !session.paused
-            && let Next::Needed(request) = session.next
-            && (session.current.is_none()
-                || session
-                    .current
-                    .as_ref()
-                    .is_some_and(|segment| segment.playback == Playback::Playing))
-            && !self.listening.request.swap(true, Ordering::AcqRel)
-        {
-            self.synthesize(request, session.voice.clone(), cx);
-            session.next = Next::Loading(request);
-        }
-
-        if session.current.is_none() && matches!(session.next, Next::End) {
+        if session.drained() && matches!(session.next, NextPassage::End) {
             self.finish_listening(Some(*session));
             cx.notify();
             return;
         }
         if !foreground
             && session.current.is_none()
+            && !matches!(session.next, NextPassage::Failed(..))
             && self
                 .listening
                 .background_task
@@ -461,8 +508,30 @@ impl Reader {
             session.paused = true;
             self.save_listening_position(session.heard);
         }
-        if session.current.is_none()
-            && let Next::Failed(request, Status::InvalidKey) = session.next
+        if !session.paused && session.needs_audio() {
+            if session.speaking.is_none()
+                && matches!(session.next, NextPassage::Ready(_))
+                && let Some(slot) = RequestSlot::take(&self.listening.requests.speech)
+                && let NextPassage::Ready(prepared) =
+                    std::mem::replace(&mut session.next, NextPassage::End)
+            {
+                session.speaking = Some(prepared.request);
+                session.next = NextPassage::Needed(Request {
+                    at: prepared.passage.next,
+                    first: false,
+                });
+                self.synthesize(prepared, session.voice.clone(), slot, cx);
+            }
+            if let NextPassage::Needed(request) = session.next
+                && let Some(slot) = RequestSlot::take(&self.listening.requests.prepare)
+            {
+                session.next = NextPassage::Loading(request);
+                self.prepare_listening(request, session.voice.clone(), slot, cx);
+            }
+        }
+
+        if session.drained()
+            && let NextPassage::Failed(request, Status::InvalidKey) = session.next
         {
             self.save_listening_position(session.heard);
             self.listening.state = Some(State::Setup(Some(request.at)));
@@ -482,11 +551,16 @@ impl Reader {
         }
     }
 
-    fn synthesize(&mut self, request: Request, voice: Arc<Voice>, cx: &mut Context<Self>) {
+    fn prepare_listening(
+        &self,
+        request: Request,
+        voice: Arc<Voice>,
+        slot: RequestSlot,
+        cx: &mut Context<Self>,
+    ) {
         let epub = self.epub.clone();
         let count = self.chapters.len();
         let generation = self.listening.generation;
-        let slot = RequestSlot(self.listening.request.clone());
         let title = (voice.director.is_some()
             && self
                 .library
@@ -520,23 +594,17 @@ impl Reader {
                 }
                 passage
             };
-            passage
-                .map(|(passage, prompt)| {
-                    let next = passage.next;
-                    let performed = direction
-                        .zip(prompt.as_deref())
-                        .and_then(|((director, _), prompt)| director.write(prompt).ok())
-                        .and_then(|reply| passage.render_script(&reply));
-                    listening::speak(
-                        &voice.key,
-                        &voice.id,
-                        &voice.model,
-                        passage,
-                        performed.as_deref(),
-                    )
-                    .map(|spoken| (next, spoken))
-                })
-                .transpose()
+            Ok::<_, Failure>(passage.map(|(passage, prompt)| {
+                let performed = direction
+                    .zip(prompt.as_deref())
+                    .and_then(|((director, _), prompt)| director.write(prompt).ok())
+                    .and_then(|reply| passage.render_script(&reply));
+                Prepared {
+                    request,
+                    passage,
+                    performed,
+                }
+            }))
         });
         cx.spawn(async move |reader, cx| {
             let result = work.await;
@@ -547,17 +615,69 @@ impl Reader {
                 let Some(State::Active(session)) = reader.listening.state.as_mut() else {
                     return;
                 };
-                if !matches!(session.next, Next::Loading(pending) if pending == request) {
+                if !matches!(session.next, NextPassage::Loading(pending) if pending == request) {
                     return;
                 }
                 session.next = match result {
-                    Ok(Some((next, spoken))) => Segment::new(request, next, spoken)
-                        .map_or(Next::Failed(request, Status::PlaybackError), Next::Ready),
-                    Ok(None) => Next::End,
-                    Err(error) => Next::Failed(request, Status::from_failure(&error)),
+                    Ok(Some(prepared)) => NextPassage::Ready(prepared),
+                    Ok(None) => NextPassage::End,
+                    Err(error) => NextPassage::Failed(request, Status::from_failure(&error)),
                 };
                 reader.drive_listening(cx);
-                cx.notify();
+                if reader.listening.foreground {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn synthesize(
+        &self,
+        prepared: Prepared,
+        voice: Arc<Voice>,
+        slot: RequestSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.listening.generation;
+        let request = prepared.request;
+        let work = cx.background_executor().spawn(async move {
+            let _slot = slot;
+            listening::speak(
+                &voice.key,
+                &voice.id,
+                &voice.model,
+                prepared.passage,
+                prepared.performed.as_deref(),
+            )
+        });
+        cx.spawn(async move |reader, cx| {
+            let result = work.await;
+            let _ = reader.update(cx, |reader, cx| {
+                if reader.listening.generation != generation {
+                    return;
+                }
+                let Some(State::Active(session)) = reader.listening.state.as_mut() else {
+                    return;
+                };
+                if session.speaking != Some(request) {
+                    return;
+                }
+                session.speaking = None;
+                match result
+                    .map_err(|error| Status::from_failure(&error))
+                    .and_then(|spoken| Segment::new(request, spoken).ok_or(Status::PlaybackError))
+                {
+                    Ok(segment) => session.ready.push_back(segment),
+                    Err(status) => {
+                        session.next = NextPassage::Failed(request, status);
+                        reader.listening.generation += 1;
+                    }
+                }
+                reader.drive_listening(cx);
+                if reader.listening.foreground {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -588,10 +708,12 @@ impl Reader {
         crate::dubbing::activate_audio_session();
         if unsafe { audio.play() } {
             segment.playback = Playback::Playing;
+            segment.stopped_at = None;
             self.listening.media = true;
         } else {
-            session.next = Next::Failed(segment.request, Status::PlaybackError);
-            session.current = None;
+            let request = segment.request;
+            session.playback_failed(request);
+            self.listening.generation += 1;
         }
         self.drive_listening(cx);
         cx.notify();
@@ -738,9 +860,9 @@ impl Reader {
             && matches!(
                 &self.listening.state,
                 Some(State::Active(session)) if !session.paused
-                    && !matches!(session.next, Next::Failed(..))
+                    && (!session.drained() || !matches!(session.next, NextPassage::Failed(..) | NextPassage::End))
                     && (!session.current.as_ref().is_some_and(|segment| segment.playback == Playback::Playing)
-                        || matches!(session.next, Next::Needed(_) | Next::Loading(_)))
+                        || session.speaking.is_some() || matches!(session.next, NextPassage::Loading(_)))
             );
         if !needs_time {
             self.listening.background_task = None;
@@ -763,7 +885,10 @@ impl Reader {
         {
             return;
         }
-        if self.listening_media() != Some(true) {
+        if matches!(&self.listening.state, Some(State::Active(session))
+            if session.current.is_none() && session.ready.is_empty()
+                && (!session.drained() || !matches!(session.next, NextPassage::Failed(..) | NextPassage::End)))
+        {
             self.pause_listening();
             cx.notify();
         }
@@ -810,6 +935,12 @@ impl Drop for BackgroundTask {
 }
 
 struct RequestSlot(Arc<AtomicBool>);
+
+impl RequestSlot {
+    fn take(busy: &Arc<AtomicBool>) -> Option<Self> {
+        (!busy.swap(true, Ordering::AcqRel)).then(|| Self(busy.clone()))
+    }
+}
 
 impl Drop for RequestSlot {
     fn drop(&mut self) {

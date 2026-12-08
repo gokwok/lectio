@@ -177,7 +177,7 @@ pub struct Shell {
     #[cfg(target_os = "ios")]
     now_playing: crate::now_playing::NowPlaying,
     #[cfg(target_os = "ios")]
-    listening_request: Arc<std::sync::atomic::AtomicBool>,
+    listening_requests: crate::reader::ListeningRequests,
 }
 
 impl Shell {
@@ -227,7 +227,7 @@ impl Shell {
             #[cfg(target_os = "ios")]
             now_playing: crate::now_playing::NowPlaying::new(),
             #[cfg(target_os = "ios")]
-            listening_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            listening_requests: crate::reader::ListeningRequests::new(),
         };
         shell.import(imports, cx);
         shell.refresh();
@@ -711,7 +711,7 @@ impl Shell {
             &self.library_path,
             self.text_system.clone(),
             #[cfg(target_os = "ios")]
-            self.listening_request.clone(),
+            self.listening_requests.clone(),
             #[cfg(target_os = "ios")]
             self.foreground,
             cx,

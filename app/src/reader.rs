@@ -40,6 +40,8 @@ pub use highlights::SelectionAction;
 #[cfg(target_os = "ios")]
 mod listening;
 #[cfg(target_os = "ios")]
+pub(crate) use listening::ListeningRequests;
+#[cfg(target_os = "ios")]
 mod probe;
 mod search;
 #[cfg(target_os = "ios")]
@@ -363,7 +365,7 @@ impl Reader {
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))] text_system: Arc<
             dyn PlatformTextSystem,
         >,
-        #[cfg(target_os = "ios")] listening_request: Arc<std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "ios")] listening_requests: ListeningRequests,
         #[cfg(target_os = "ios")] foreground: bool,
         cx: &App,
     ) -> Result<Reader> {
@@ -504,7 +506,7 @@ impl Reader {
             #[cfg(target_os = "ios")]
             dubbing: None,
             #[cfg(target_os = "ios")]
-            listening: listening::Listening::new(listening_request, foreground),
+            listening: listening::Listening::new(listening_requests, foreground),
         })
     }
 
@@ -1111,8 +1113,7 @@ impl Reader {
                 if let Ok(Some(spine)) = this.read_with(cx, |reader, _| {
                     reader
                         .listening
-                        .layout_target()
-                        .filter(|&spine| reader.pages(spine).is_none())
+                        .layout_target(|spine| reader.pages(spine).is_none())
                 }) && let Some(index) = order.iter().position(|queued| *queued == spine)
                 {
                     order.remove(index);
