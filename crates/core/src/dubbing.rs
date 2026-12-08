@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use ureq::Agent;
 use url::Url;
 
-use crate::flow::Block;
+use crate::flow::{Block, INLINE_IMAGE};
 use crate::selection::Selection;
 
 /// 配音的设置里不是秘密的部分；两把 API Key 只在钥匙串里。
@@ -284,12 +284,21 @@ pub struct Passage {
 pub fn passage(selection: Selection, blocks: &[Block]) -> Passage {
     let mut text = String::new();
     let mut starts: Vec<(usize, usize)> = Vec::new();
-    for (index, (offset, piece)) in selection.pieces(blocks).into_iter().enumerate() {
-        if index > 0 {
+    for (offset, piece) in selection.pieces(blocks) {
+        if !piece.chars().any(|c| c != INLINE_IMAGE) {
+            continue;
+        }
+        if !text.is_empty() {
             text.push('\n');
         }
         starts.push((text.len(), offset));
-        text.push_str(piece);
+        for (index, character) in piece.chars().enumerate() {
+            if character == INLINE_IMAGE {
+                starts.push((text.len(), offset + index + 1));
+            } else {
+                text.push(character);
+            }
+        }
     }
     let chapter_offset = |byte: usize| {
         let index = starts

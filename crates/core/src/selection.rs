@@ -4,7 +4,7 @@ use objc2_core_foundation::{
     CFIndex, CFLocale, CFRange, CFString, CFStringTokenizer, kCFStringTokenizerUnitWordBoundary,
 };
 
-use crate::flow::{Block, BlockKind, Locator};
+use crate::flow::{Block, BlockKind, INLINE_IMAGE, Locator};
 
 /// 一章内的半开字符区间，使用与 `Locator` 和 `Page` 相同的偏移。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ impl Selection {
             .into_iter()
             .map(|(_, text)| text)
             .collect();
-        pieces.join("\n")
+        pieces.join("\n").replace(INLINE_IMAGE, "")
     }
 
     /// 选区落在各段文字里的几截，每截带着它第一个字的章内偏移。`text` 用换行把它们接起来，

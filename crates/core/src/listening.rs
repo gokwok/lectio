@@ -5,7 +5,7 @@ use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::dubbing::{self, Failure};
-use crate::flow::{Block, Locator};
+use crate::flow::{Block, INLINE_IMAGE, Locator};
 use crate::selection::Selection;
 
 #[derive(Debug)]
@@ -130,18 +130,27 @@ pub fn passage(start: Locator, blocks: &[Block], first: bool) -> Option<Passage>
     let remainder = Selection::new(start.spine_index, start.char_offset..usize::MAX)?;
     for (mut offset, mut piece) in remainder.piece_iter(blocks) {
         if text.is_empty() {
-            let trimmed = piece.trim_start();
+            let trimmed =
+                piece.trim_start_matches(|c: char| c.is_whitespace() || c == INLINE_IMAGE);
             offset += piece[..piece.len() - trimmed.len()].chars().count();
             piece = trimmed;
         }
-        if piece.is_empty() {
+        if !piece
+            .chars()
+            .any(|c| !c.is_whitespace() && c != INLINE_IMAGE)
+        {
             continue;
         }
         if !text.is_empty() {
             text.push('\n');
             offsets.push(None);
         }
-        for (index, character) in piece.chars().take(limit - offsets.len()).enumerate() {
+        for (index, character) in piece
+            .chars()
+            .enumerate()
+            .filter(|&(_, character)| character != INLINE_IMAGE)
+            .take(limit - offsets.len())
+        {
             text.push(character);
             offsets.push(Some(offset + index));
         }

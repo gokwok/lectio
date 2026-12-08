@@ -4,7 +4,7 @@ use objc2_core_foundation::{
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::flow::{Block, BlockKind, TextIndent};
+use crate::flow::{Block, BlockKind, InlineImage, TextIndent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -209,20 +209,28 @@ pub fn layout_chapter(
                 grey,
                 words,
             } => {
-                let align = match (
-                    *centered,
-                    spec.justify && words.as_ref().is_none_or(|p| p.justify),
-                ) {
-                    (true, _) => Align::Center,
-                    (false, true) => Align::Justify,
-                    (false, false) => Align::Start,
+                let align = if block.note {
+                    Align::Start
+                } else {
+                    match (
+                        *centered,
+                        spec.justify && words.as_ref().is_none_or(|p| p.justify),
+                    ) {
+                        (true, _) => Align::Center,
+                        (false, true) => Align::Justify,
+                        (false, false) => Align::Start,
+                    }
                 };
-                let indent = match (centered, words.as_ref().map(|p| p.indent)) {
-                    (true, None) => 0.0,
-                    (false, None) => INDENT_EMS * em,
-                    (_, Some(TextIndent::Em(indent))) => indent * em,
-                    (_, Some(TextIndent::Px(indent))) => indent,
-                    (_, Some(TextIndent::Fraction(indent))) => indent * width,
+                let indent = if block.note {
+                    0.0
+                } else {
+                    match (centered, words.as_ref().map(|p| p.indent)) {
+                        (true, None) => 0.0,
+                        (false, None) => INDENT_EMS * em,
+                        (_, Some(TextIndent::Em(indent))) => indent * em,
+                        (_, Some(TextIndent::Px(indent))) => indent,
+                        (_, Some(TextIndent::Fraction(indent))) => indent * width,
+                    }
                 };
                 let style = TextStyle {
                     font: spec.body_font,
@@ -237,6 +245,12 @@ pub fn layout_chapter(
                         .filter(|_| words.is_some() && align == Align::Justify),
                     letter_spacing: spec.letter_spacing,
                     word_spacing: spec.word_spacing,
+                    inset: if block.note {
+                        (1.6 * em).min(width * 0.2)
+                    } else {
+                        0.0
+                    },
+                    inline_images: &block.inline_images,
                 };
                 let lines = set_text(text, block.offset, &style, width, shape);
                 pager.add_gap(em * spec.paragraph_spacing);
@@ -277,6 +291,8 @@ pub fn layout_chapter(
                         hyphenation: None,
                         letter_spacing: spec.letter_spacing,
                         word_spacing: spec.word_spacing,
+                        inset: 0.0,
+                        inline_images: &block.inline_images,
                     };
                     lines.extend(set_text(number, offset, &style, width, shape));
                     offset += number.chars().count();
@@ -301,6 +317,8 @@ pub fn layout_chapter(
                     hyphenation: None,
                     letter_spacing: spec.letter_spacing,
                     word_spacing: spec.word_spacing,
+                    inset: 0.0,
+                    inline_images: &block.inline_images,
                 };
                 let title_lines = set_text(title, offset, &style, width, shape);
                 let first_title_line = lines.len();
@@ -340,6 +358,8 @@ pub fn layout_chapter(
                         hyphenation: None,
                         letter_spacing: spec.letter_spacing,
                         word_spacing: spec.word_spacing,
+                        inset: 0.0,
+                        inline_images: &block.inline_images,
                     };
                     caption_lines = set_text(caption, block.offset + 1, &style, width, shape);
                     if let Some(first) = caption_lines.first_mut() {
@@ -391,6 +411,8 @@ struct TextStyle<'a> {
     hyphenation: Option<&'a CFLocale>,
     letter_spacing: f32,
     word_spacing: f32,
+    inset: f32,
+    inline_images: &'a [InlineImage],
 }
 
 /// 一行排好的字。`x` 和 `carets` 相对正文区左缘，`baseline` 相对行框顶部。
@@ -406,6 +428,7 @@ struct Line {
     end: usize,
     glyphs: Vec<LineGlyph>,
     carets: Vec<f32>,
+    images: Vec<PageImage>,
 }
 
 struct LineGlyph {
@@ -510,8 +533,8 @@ fn set_segment(
     let char_count = chars.len();
     if char_count == 0 {
         let x = match style.align {
-            Align::Center => (width + first_indent) / 2.0,
-            Align::Justify | Align::Start => first_indent,
+            Align::Center => (width + first_indent + style.inset) / 2.0,
+            Align::Justify | Align::Start => first_indent + style.inset,
         };
         lines.push(Line {
             space_before: 0.0,
@@ -525,10 +548,31 @@ fn set_segment(
             end: offset,
             glyphs: Vec::new(),
             carets: vec![x],
+            images: Vec::new(),
         });
         return;
     }
     let char_of_byte = |byte: usize| chars.partition_point(|&(b, _)| b < byte);
+    let mut images = Vec::new();
+    let image_gap = style.size * 0.1;
+    for image in style
+        .inline_images
+        .iter()
+        .filter(|image| (offset..offset + char_count).contains(&image.offset))
+    {
+        images.resize(char_count, None);
+        let image_width = image.width.and_then(|length| length.points(style.size));
+        let image_height = image.height.and_then(|length| length.points(style.size));
+        let (w, h) = match (image_width, image_height) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w / image.aspect),
+            (None, Some(h)) => (h * image.aspect, h),
+            (None, None) => (style.size * 0.65 * image.aspect, style.size * 0.65),
+        };
+        let scale = (style.size * 0.9 / h).min(style.size * 1.5 / w).min(1.0);
+        images[image.offset - offset] = Some((image, w * scale, h * scale));
+    }
+    let image_at = |index| images.get(index).copied().flatten();
 
     // 每个字符起点的 x；连字内部的字符取连字之后的位置，所以不会从连字中间断开后量错宽度。
     let mut char_x = vec![f32::NAN; char_count + 1];
@@ -548,7 +592,8 @@ fn set_segment(
             cluster_starts[index] = !char_x[index].is_nan();
         }
     }
-    let can_break = |index| !style.word_based || cluster_starts[index];
+    let can_break =
+        |index| image_at(index).is_none() && (!style.word_based || cluster_starts[index]);
     for index in (0..char_count).rev() {
         if char_x[index].is_nan() {
             char_x[index] = char_x[index + 1];
@@ -566,6 +611,9 @@ fn set_segment(
     let mut spacing = 0.0;
     for (index, x) in char_x.iter_mut().enumerate() {
         *x += spacing;
+        if let Some((_, w, _)) = image_at(index) {
+            spacing += w + 2.0 * image_gap - (glyph_origin[index + 1] - glyph_origin[index]);
+        }
         if cluster_starts.get(index + 1) == Some(&true) {
             spacing += style.letter_spacing * style.size;
         }
@@ -605,7 +653,7 @@ fn set_segment(
     let mut next_break = 0;
     let mut previous_hyphenated = false;
     while start < char_count {
-        let indent = if start == 0 { first_indent } else { 0.0 };
+        let indent = style.inset + if start == 0 { first_indent } else { 0.0 };
         let available = width - indent;
         let natural_width = |end: usize| char_x[trim_end(end, start)] - char_x[start];
         let fits = |end| natural_width(end) <= available + 0.01;
@@ -621,6 +669,7 @@ fn set_segment(
         }
         let stretchable = |c: usize| {
             c > start
+                && image_at(c).is_none()
                 && if style.word_based {
                     chars[c - 1].1 == ' '
                 } else {
@@ -628,7 +677,7 @@ fn set_segment(
                 }
         };
         // 缩进的两个全角位也参与中日韩字间的分配，量自 Apple 图书（t008 首行缩进约 2.1em）。
-        let indent_slots = if !style.word_based && indent > 0.0 {
+        let indent_slots = if !style.word_based && indent > style.inset {
             INDENT_EMS
         } else {
             0.0
@@ -702,7 +751,11 @@ fn set_segment(
         carets.resize(end - start + 1, indent + shift + natural + extra * slots);
 
         let mut glyphs: Vec<_> = (0..shaped.glyphs.len())
-            .filter(|&g| glyph_chars[g] >= start && glyph_chars[g] < visible_end)
+            .filter(|&g| {
+                glyph_chars[g] >= start
+                    && glyph_chars[g] < visible_end
+                    && image_at(glyph_chars[g]).is_none()
+            })
             .map(|g| {
                 let glyph = &shaped.glyphs[g];
                 let c = glyph_chars[g];
@@ -734,6 +787,20 @@ fn set_segment(
             start: offset + start,
             end: offset + end,
             glyphs,
+            images: (start..visible_end)
+                .filter_map(|index| {
+                    let (image, w, h) = image_at(index)?;
+                    Some(PageImage {
+                        href: image.href.clone(),
+                        rect: Rect {
+                            x: carets[index - start] + image_gap,
+                            y: (baseline - h - style.size * 0.2).max(0.0),
+                            width: w,
+                            height: h,
+                        },
+                    })
+                })
+                .collect(),
             carets,
         });
         start = end;
@@ -869,6 +936,13 @@ impl Pager {
             descent: line.descent,
             carets: line.carets.iter().map(|x| left + x).collect(),
         });
+        self.page
+            .images
+            .extend(line.images.into_iter().map(|mut image| {
+                image.rect.x += left;
+                image.rect.y += top;
+                image
+            }));
         for glyph in line.glyphs {
             let placed = Glyph {
                 id: glyph.id,

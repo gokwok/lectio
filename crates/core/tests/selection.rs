@@ -110,6 +110,8 @@ fn keep_character_offsets_at_utf16_boundary() {
     let blocks = [Block {
         offset: 0,
         container_margin_top: None,
+        inline_images: Vec::new(),
+        note: false,
         kind: BlockKind::Paragraph {
             text: "😀黑暗的𠀀城市".to_string(),
             centered: false,

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::flow::{Block, BlockKind};
+use crate::flow::{Block, BlockKind, INLINE_IMAGE};
 
 /// 一处命中。`start..end` 是章内字符偏移，和 `Page`、`Locator` 同一套；
 /// `sentence` 是命中所在的那一句，`hit` 是命中在句中的字节范围，列表里加粗这一段。
@@ -21,16 +21,29 @@ pub fn search_chapter(blocks: &[Block], query: &str) -> Vec<Hit> {
     }
     let mut hits = Vec::new();
     for block in blocks {
-        let text: Vec<char> = match &block.kind {
+        let mut text: Vec<char> = match &block.kind {
             BlockKind::Heading { number, title, .. } => number
                 .iter()
                 .flat_map(|number| number.chars())
                 .chain(title.chars())
                 .collect(),
             BlockKind::Paragraph { text, .. } => text.chars().collect(),
-            BlockKind::Image { caption, .. } => std::iter::once('\u{FFFC}')
+            BlockKind::Image { caption, .. } => std::iter::once(INLINE_IMAGE)
                 .chain(caption.iter().flat_map(|caption| caption.chars()))
                 .collect(),
+        };
+        for image in block.inline_images.iter().rev() {
+            text.remove(image.offset - block.offset);
+        }
+        let source_offset = |index: usize| {
+            let mut offset = block.offset + index;
+            for image in &block.inline_images {
+                if image.offset > offset {
+                    break;
+                }
+                offset += 1;
+            }
+            offset
         };
         let mut at = 0;
         while at + query.len() <= text.len() {
@@ -48,8 +61,8 @@ pub fn search_chapter(blocks: &[Block], query: &str) -> Vec<Hit> {
             let found: String = text[at..end].iter().collect();
             let after: String = text[end..to].iter().collect();
             hits.push(Hit {
-                start: block.offset + at,
-                end: block.offset + end,
+                start: source_offset(at),
+                end: source_offset(end - 1) + 1,
                 hit: before.len()..before.len() + found.len(),
                 sentence: before + &found + &after,
             });

@@ -52,16 +52,17 @@ def cover(title, author, color):
     return data.getvalue()
 
 
-def epub(slug, title, author, color, chapters, stylesheet, language):
+def epub(slug, title, author, color, chapters, stylesheet, language, images):
     stylesheet_item = (
         '<item id="style" href="stylesheet.css" media-type="text/css"/>\n'
         if stylesheet else ""
     )
     stylesheet_link = '<link rel="stylesheet" href="stylesheet.css"/>' if stylesheet else ""
-    manifest = "\n".join(
+    manifest = "\n".join([
         f'<item id="ch{i}" href="ch{i}.xhtml" media-type="application/xhtml+xml"/>'
         for i in range(len(chapters))
-    )
+    ] + [f'<item id="image{i}" href="{name}" media-type="image/png"/>'
+         for i, (name, _) in enumerate(images)])
     spine = "\n".join(f'<itemref idref="ch{i}"/>' for i in range(len(chapters)))
     nav_items = "\n".join(
         f'<li><a href="ch{i}.xhtml">{heading}</a></li>' for i, (heading, _) in enumerate(chapters)
@@ -113,6 +114,8 @@ def epub(slug, title, author, color, chapters, stylesheet, language):
         put("OEBPS/cover.jpg", cover(title, author, color))
         if stylesheet:
             put("OEBPS/stylesheet.css", stylesheet)
+        for name, data in images:
+            put(f"OEBPS/{name}", data)
         for i, (heading, body) in enumerate(chapters):
             put(f"OEBPS/ch{i}.xhtml", f"""<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>{heading}</title>{stylesheet_link}</head>
@@ -122,10 +125,10 @@ def epub(slug, title, author, color, chapters, stylesheet, language):
 
 for book in BOOKS:
     epub(*book, [(heading, f"<h1>{heading}</h1><p>{text}</p>") for heading, text in CHAPTERS],
-         "", "en")
+         "", "en", ())
 
 epub("anonymous-blocks", "The Harbour Light", "Mara Quill", (38, 70, 120),
-     [("The Harbour Light", ANONYMOUS_BODY)], ANONYMOUS_CSS, "en")
+     [("The Harbour Light", ANONYMOUS_BODY)], ANONYMOUS_CSS, "en", ())
 
 epub("undetermined-language", "A Light Across the Harbour", "Mara Quill", (52, 75, 94), [
     ("扉頁", "<p>燈塔守夜人的故事，獻給從海上回家的人，也獻給在岸邊等候的人。"
@@ -134,7 +137,7 @@ epub("undetermined-language", "A Light Across the Harbour", "Mara Quill", (52, 7
      "At the café, the keeper watched a little boat turn towards the harbour. "
      "He fetched his coat and went down to the quay, where the fishermen were "
      "already tying their lines in the fading light.</p>"),
-], "", "und")
+], "", "und", ())
 
 window_chapters = []
 for name, title, cargo in [
@@ -171,7 +174,7 @@ for name, title, cargo in [
     window_chapters.append((title, f"<h1>{title}</h1>" + "".join(
         f"<p>{paragraph}</p>" for paragraph in paragraphs * 3)))
 epub("window-layout", "The Harbour Ledger", "Mara Quill", (43, 71, 92),
-     window_chapters, "", "en")
+     window_chapters, "", "en", ())
 
 epub("listening", "The Tide Chart", "Mara Quill", (30, 63, 83), [
     ("Cover", '<img src="cover.jpg" alt="The Tide Chart"/>'),
@@ -179,4 +182,24 @@ epub("listening", "The Tide Chart", "Mara Quill", (30, 63, 83), [
      '<figure><img src="cover.jpg" alt="The Tide Chart"/><p>圖注。</p></figure>'
      '<p>After “high tide.” Next dawn.</p>'),
     ("Long text", f'<p>{"a" * 239}e\u0301{"b" * 11}。</p>'),
-], "", "zh")
+], "", "zh", ())
+
+note_icon = Image.new("RGBA", (242, 242))
+draw = ImageDraw.Draw(note_icon)
+draw.ellipse((4, 4, 237, 237), fill="#857982")
+draw.ellipse((21, 21, 220, 220), outline="white", width=10)
+draw.ellipse((94, 94, 147, 147), fill="white")
+note_icon_data = io.BytesIO()
+note_icon.save(note_icon_data, "PNG")
+epub("inline-notes", "灯塔旁的注记", "Mara Quill", (53, 69, 93), [
+    ("灯塔", '<h1>灯塔</h1><p>潮水漫过礁石<sup><a type="noteref" href="#tide">'
+     '<img class="epub-footnote" src="note.png" width="242" height="242" alt="注"/></a></sup>，守塔人点亮了灯。</p>'
+     '<aside type="footnote" id="tide"><ol><li>这里的潮汐记录来自一份旧航海日志。'
+     '守塔人在每一次涨潮前都会在窗台放一盏灯，给夜间经过礁石的渔船指明安全航道。'
+     '</li></ol></aside>'
+     '<p>钟声从航道上传来<sup><a xmlns:epub="http://www.idpf.org/2007/ops" '
+     'epub:type="noteref" href="ch1.xhtml#%E9%92%9F"><img src="note.png" '
+     'style="height: 0.6em" alt="注"/></a></sup>。</p>'
+     '<figure><img src="note.png" alt="圆形标记"/><figcaption>独立插图</figcaption></figure>'),
+    ("附注", '<aside role="doc-endnote"><a name="钟"></a><p>钟声来自港口的小船。</p></aside>'),
+], ".epub-footnote { width: 10px; height: auto; }", "zh-Hans", [("note.png", note_icon_data.getvalue())])

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use quick_xml::events::{BytesStart, BytesText, Event};
 
-use crate::epub::{Epub, attr, parent_dir, resolve};
+use crate::epub::{Epub, attr, parent_dir, percent_decode, resolve};
 
 /// 书中的一个位置：spine 项加上该项纯文本里的字符偏移。它不依赖排版，改字号后仍指向同一处。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,6 +20,53 @@ pub struct Block {
     /// 百分比边距按包含块的宽度算，竖直方向也一样（CSS 2.1 §8.3）。
     pub container_margin_top: Option<f32>,
     pub kind: BlockKind,
+    pub inline_images: Vec<InlineImage>,
+    pub note: bool,
+}
+
+pub(crate) const INLINE_IMAGE: char = '\u{fffc}';
+
+pub struct InlineImage {
+    pub offset: usize,
+    pub href: String,
+    pub aspect: f32,
+    pub(crate) width: Option<ImageLength>,
+    pub(crate) height: Option<ImageLength>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ImageLength {
+    Auto,
+    Points(f32),
+    Em(f32),
+}
+
+impl ImageLength {
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value == "auto" {
+            return Some(Self::Auto);
+        }
+        let (number, unit) = value.split_at(value.trim_end_matches(char::is_alphabetic).len());
+        let number = number
+            .parse::<f32>()
+            .ok()
+            .filter(|&n| n.is_finite() && n > 0.0)?;
+        match unit {
+            "" | "px" => Some(Self::Points(number)),
+            "pt" => Some(Self::Points(number * (4.0 / 3.0))),
+            "em" | "rem" => Some(Self::Em(number)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn points(self, em: f32) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Points(points) => Some(points),
+            Self::Em(size) => Some(size * em),
+        }
+    }
 }
 
 /// `grey` 是出版方 CSS 给的灰字，`color: #666` 记作 0x66。
@@ -180,6 +227,7 @@ fn parse_chapter(
     let mut open_link: Option<(String, Option<String>, usize)> = None;
     let mut raw_links: Vec<(usize, Range<usize>, String, Option<String>)> = Vec::new();
     let mut raw_anchors: Vec<(String, usize, usize)> = Vec::new();
+    let mut inline_images = Vec::new();
 
     let mut reader = quick_xml::Reader::from_reader(xhtml.as_slice());
     loop {
@@ -188,8 +236,19 @@ fn parse_chapter(
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 let mut element = Element::parse(&e, &rules, &stack)?;
+                let inline_note =
+                    in_body
+                        && matches!(element.name.as_str(), "img" | "image")
+                        && (element.note_ref
+                            || element.classes.iter().any(|c| c == "epub-footnote")
+                            || attr(&e, b"zy-footnote")?.is_some()
+                            || stack.iter().rev().take_while(|parent| !parent.block).any(
+                                |parent| {
+                                    parent.note_ref || (parent.name == "sup" && open_link.is_some())
+                                },
+                            ));
                 // 标题和编号由排版器一起处理，包括 CSS 另起一行的编号。
-                if matches!(building, Some(Building::Heading { .. })) {
+                if inline_note || matches!(building, Some(Building::Heading { .. })) {
                     element.block = false;
                 }
                 // CSS 2.1 §9.2.1.1：块级子元素隔开前后的匿名段落。
@@ -198,7 +257,11 @@ fn parse_chapter(
                 {
                     unfinished.finish(&mut blocks, &mut stack);
                 }
-                if let Some(id) = attr(&e, b"id")? {
+                let mut id = attr(&e, b"id")?;
+                if id.is_none() && element.name == "a" {
+                    id = attr(&e, b"name")?;
+                }
+                if let Some(id) = id {
                     raw_anchors.push((
                         id,
                         blocks.len(),
@@ -217,7 +280,7 @@ fn parse_chapter(
                     })
                 {
                     let (path, fragment) = match target.split_once('#') {
-                        Some((path, fragment)) => (path, Some(fragment.to_string())),
+                        Some((path, fragment)) => (path, Some(percent_decode(fragment))),
                         None => (target.as_str(), None),
                     };
                     let path = if path.is_empty() {
@@ -271,7 +334,7 @@ fn parse_chapter(
                             rules.extend(parse_rules(&String::from_utf8_lossy(&css)));
                         }
                     }
-                    "style" if language.is_some() && !is_empty => stylesheet = Some(String::new()),
+                    "style" if !is_empty => stylesheet = Some(String::new()),
                     "body" if !is_empty => in_body = true,
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                         if element.block && in_body && !is_empty =>
@@ -305,7 +368,8 @@ fn parse_chapter(
                         };
                         if let Some(source) = source {
                             // 段落里夹的图片：先把已有的文字收成一段，再放图片。
-                            if matches!(building, Some(Building::Paragraph { .. }))
+                            if !inline_note
+                                && matches!(building, Some(Building::Paragraph { .. }))
                                 && let Some(paragraph) = building.take()
                             {
                                 paragraph.finish(&mut blocks, &mut stack);
@@ -315,19 +379,55 @@ fn parse_chapter(
                                 let bytes = book.read(&path)?;
                                 let size = imagesize::blob_size(&bytes)
                                     .with_context(|| format!("读不出图片尺寸 {path}"))?;
-                                push_block(
-                                    &mut blocks,
-                                    &mut stack,
-                                    BlockKind::Image {
-                                        href: path,
-                                        width: size.width as u32,
-                                        height: size.height as u32,
-                                        caption: None,
-                                        caption_centered: false,
-                                    },
-                                );
+                                if inline_note {
+                                    if building.is_none() {
+                                        building = Building::paragraph(
+                                            &stack,
+                                            language.as_ref(),
+                                            figure_depth,
+                                        );
+                                    }
+                                    if let Some(active) = &mut building
+                                        && !matches!(active, Building::Caption { .. })
+                                    {
+                                        let text = match active {
+                                            Building::Heading {
+                                                number: Some(number),
+                                                in_number: true,
+                                                ..
+                                            } => number,
+                                            other => other.text(),
+                                        };
+                                        text.push(INLINE_IMAGE);
+                                        inline_images.push((
+                                            blocks.len(),
+                                            InlineImage {
+                                                offset: 0,
+                                                href: path,
+                                                aspect: size.width.max(1) as f32
+                                                    / size.height.max(1) as f32,
+                                                width: element.image_width,
+                                                height: element.image_height,
+                                            },
+                                        ));
+                                    }
+                                } else {
+                                    push_block(
+                                        &mut blocks,
+                                        &mut stack,
+                                        BlockKind::Image {
+                                            href: path,
+                                            width: size.width as u32,
+                                            height: size.height as u32,
+                                            caption: None,
+                                            caption_centered: false,
+                                        },
+                                    );
+                                }
                             }
-                            figure_depth = Some(stack.len());
+                            if !inline_note {
+                                figure_depth = Some(stack.len());
+                            }
                         }
                     }
                     _ => {}
@@ -445,6 +545,32 @@ fn parse_chapter(
     for block in &mut blocks {
         block.offset = offset;
         offset += block.char_len();
+    }
+    for (index, mut image) in inline_images {
+        let Some(block) = blocks.get_mut(index) else {
+            continue;
+        };
+        let (first, second) = match &block.kind {
+            BlockKind::Heading { number, title, .. } => {
+                (number.as_deref().unwrap_or(""), title.as_str())
+            }
+            BlockKind::Paragraph { text, .. } => (text.as_str(), ""),
+            BlockKind::Image { .. } => continue,
+        };
+        let from = block
+            .inline_images
+            .last()
+            .map_or(0, |previous| previous.offset - block.offset + 1);
+        if let Some((position, _)) = first
+            .chars()
+            .chain(second.chars())
+            .enumerate()
+            .skip(from)
+            .find(|&(_, c)| c == INLINE_IMAGE)
+        {
+            image.offset = block.offset + position;
+            block.inline_images.push(image);
+        }
     }
     let chapter_end = offset;
     let at = |block: usize, within: usize| {
@@ -631,6 +757,8 @@ fn push_block(blocks: &mut Vec<Block>, stack: &mut [Element], kind: BlockKind) {
         offset: 0,
         container_margin_top,
         kind,
+        inline_images: Vec::new(),
+        note: stack.iter().any(|element| element.note_body),
     });
 }
 
@@ -661,6 +789,10 @@ struct Element {
     classes: Vec<String>,
     block: bool,
     style: Style,
+    note_ref: bool,
+    note_body: bool,
+    image_width: Option<ImageLength>,
+    image_height: Option<ImageLength>,
 }
 
 #[derive(Clone, Copy)]
@@ -725,10 +857,23 @@ impl Element {
         let inherited = ancestors.last().map(|parent| parent.style);
         let inherit_alignment = !heading && name != "p";
         let indent = inherited.map_or(TextIndent::Em(0.0), |style| style.indent);
+        let kind = attr(e, b"type")?.unwrap_or_default();
+        let role = attr(e, b"role")?.unwrap_or_default();
+        let is_image = matches!(name.as_str(), "img" | "image");
         let mut element = Self {
             name,
             classes,
             block,
+            note_ref: kind.split_ascii_whitespace().any(|t| t == "noteref")
+                || role.split_ascii_whitespace().any(|r| r == "doc-noteref"),
+            note_body: kind
+                .split_ascii_whitespace()
+                .any(|t| matches!(t, "footnote" | "endnote"))
+                || role
+                    .split_ascii_whitespace()
+                    .any(|r| matches!(r, "doc-footnote" | "doc-endnote")),
+            image_width: None,
+            image_height: None,
             style: Style {
                 centered: inherit_alignment && inherited.is_some_and(|style| style.centered),
                 bold: heading,
@@ -739,6 +884,10 @@ impl Element {
                 indent,
             },
         };
+        if is_image {
+            element.image_width = attr(e, b"width")?.as_deref().and_then(ImageLength::parse);
+            element.image_height = attr(e, b"height")?.as_deref().and_then(ImageLength::parse);
+        }
         // 同特指度的规则按出现顺序覆盖。
         let mut matching: Vec<&Rule> = rules
             .iter()
@@ -746,6 +895,10 @@ impl Element {
             .collect();
         matching.sort_by_key(|rule| rule.selector.specificity());
         for rule in matching {
+            if is_image {
+                element.image_width = rule.image_width.or(element.image_width);
+                element.image_height = rule.image_height.or(element.image_height);
+            }
             if let Some(block) = rule.block
                 && !matches!(element.name.as_str(), "body" | "br")
             {
@@ -772,6 +925,19 @@ impl Element {
                 style.indent = indent;
             }
         }
+        if is_image && let Some(inline) = attr(e, b"style")? {
+            for (key, value) in inline.split(';').filter_map(|d| d.split_once(':')) {
+                match key.trim() {
+                    "width" => {
+                        element.image_width = ImageLength::parse(value).or(element.image_width)
+                    }
+                    "height" => {
+                        element.image_height = ImageLength::parse(value).or(element.image_height)
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(element)
     }
 }
@@ -786,6 +952,8 @@ struct Rule {
     margin_top: Option<f32>,
     text_indent: Option<String>,
     font_family: Option<String>,
+    image_width: Option<ImageLength>,
+    image_height: Option<ImageLength>,
 }
 
 fn css_font_family(rules: &[Rule], ancestors: &[Element], element: &Element) -> Option<String> {
@@ -856,6 +1024,7 @@ fn parse_rules(css: &str) -> Vec<Rule> {
         let (mut centered, mut bold, mut grey, mut margin_top) = (None, None, None, None);
         let mut text_indent = None;
         let mut font_family = None;
+        let (mut image_width, mut image_height) = (None, None);
         for declaration in declarations.split(';') {
             let Some((property, value)) = declaration.split_once(':') else {
                 continue;
@@ -879,6 +1048,8 @@ fn parse_rules(css: &str) -> Vec<Rule> {
                     text_indent = Some(value.to_string());
                 }
                 "font-family" if !value.is_empty() => font_family = Some(value.to_string()),
+                "width" => image_width = ImageLength::parse(value).or(image_width),
+                "height" => image_height = ImageLength::parse(value).or(image_height),
                 "margin-top" => {
                     let percent = value.strip_suffix('%').and_then(|p| p.parse::<f32>().ok());
                     margin_top = percent.map(|p| p / 100.0).or(margin_top);
@@ -911,6 +1082,8 @@ fn parse_rules(css: &str) -> Vec<Rule> {
                     margin_top,
                     text_indent: text_indent.clone(),
                     font_family: font_family.clone(),
+                    image_width,
+                    image_height,
                 });
             }
         }

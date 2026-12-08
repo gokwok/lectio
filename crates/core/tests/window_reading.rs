@@ -2,8 +2,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{FontWeight, TextRun, TextSystem, WindowTextSystem, black, font, px};
+use lectio_core::dubbing;
 use lectio_core::epub::Epub;
-use lectio_core::flow::{BlockKind, load_chapter};
+use lectio_core::flow::{BlockKind, load_chapter, read_chapter, resolve_link};
+use lectio_core::search::search_chapter;
+use lectio_core::selection::Selection;
 use lectio_core::typeset::{Page, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter};
 
 fn main() {
@@ -104,4 +107,86 @@ fn main() {
         leaf_index + 1,
         leaves.len()
     );
+    inline_notes(&portrait, &mut shape);
+}
+
+fn inline_notes(spec: &PageSpec, shape: &mut dyn FnMut(&str, usize, f32) -> Shaped) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/inline-notes.epub");
+    let mut book = Epub::open(&path).unwrap();
+    let chapter = read_chapter(&mut book, 0).unwrap();
+    let body = &chapter.blocks[1];
+    assert_eq!(body.inline_images.len(), 1);
+    let offset = body.inline_images[0].offset;
+    let link = &chapter.links[0];
+    assert_eq!(link.range, offset..offset + 1);
+
+    let selected = Selection::new(0, body.offset..body.offset + body.char_len()).unwrap();
+    assert_eq!(
+        selected.text(&chapter.blocks),
+        "潮水漫过礁石，守塔人点亮了灯。"
+    );
+    let spoken = dubbing::passage(selected, &chapter.blocks);
+    assert_eq!(spoken.text, selected.text(&chapter.blocks));
+    assert_eq!(spoken.anchors, [selected.range()]);
+    let hits = search_chapter(&chapter.blocks, "礁石，守塔人");
+    assert_eq!(hits[0].start..hits[0].end, offset - 2..offset + 5);
+
+    let note = resolve_link(&mut book, link).unwrap().unwrap();
+    assert_eq!(note.spine_index, 0);
+    assert_eq!(note.char_offset, chapter.blocks[2].offset);
+    let endnote = resolve_link(&mut book, &chapter.links[1]).unwrap().unwrap();
+    assert_eq!(endnote.spine_index, 1);
+    let appendix = read_chapter(&mut book, endnote.spine_index).unwrap();
+    assert_eq!(appendix.anchors, [("钟".to_string(), endnote.char_offset)]);
+    assert!(appendix.blocks[0].note);
+
+    let compact = PageSpec {
+        content: Rect {
+            width: 285.0,
+            ..spec.content
+        },
+        ..*spec
+    };
+    for spec in [spec, &compact] {
+        let pages = layout_chapter(&chapter.blocks, spec, shape);
+        let page = &pages[Page::index_at(&pages, offset)];
+        let line = page
+            .lines
+            .iter()
+            .find(|line| (line.start..line.end).contains(&offset))
+            .unwrap();
+        let target = page.rects(offset, offset + 1)[0];
+        let icon = page
+            .images
+            .iter()
+            .find(|image| (image.rect.width - 10.0).abs() < 0.01)
+            .unwrap();
+        assert!((icon.rect.height - 10.0).abs() < 0.01);
+        assert!(
+            icon.rect.x >= target.x && icon.rect.x + icon.rect.width <= target.x + target.width
+        );
+        assert!(icon.rect.y >= line.top && icon.rect.y + icon.rect.height < line.baseline);
+        assert!(line.start < offset && line.end > offset + 1);
+        assert!(
+            pages
+                .iter()
+                .flat_map(|page| &page.images)
+                .any(|image| image.rect.width > 200.0)
+        );
+        assert!(
+            pages
+                .iter()
+                .flat_map(|page| &page.images)
+                .any(|image| { (image.rect.height - spec.font_size * 0.6).abs() < 0.01 })
+        );
+        assert!(
+            pages
+                .iter()
+                .flat_map(|page| &page.lines)
+                .filter(|line| (note.char_offset..chapter.blocks[3].offset).contains(&line.start))
+                .all(
+                    |line| (line.carets[0] - (spec.content.x + spec.font_size * 1.6)).abs() < 0.01
+                )
+        );
+    }
 }

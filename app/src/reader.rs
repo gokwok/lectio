@@ -196,7 +196,7 @@ impl LayoutKey {
             scroll: false,
             ..self.clone()
         };
-        format!("2:{paged:?}")
+        format!("3:{paged:?}")
     }
 
     fn leaf_width(&self) -> f32 {
@@ -3253,11 +3253,18 @@ fn lay_out(
         let chapter = read_chapter(&mut epub, spine)?;
         let (blocks, families, links) = (chapter.blocks, chapter.families, chapter.links);
         let mut images = Vec::new();
-        for block in &blocks {
-            let BlockKind::Image { href, .. } = &block.kind else {
-                continue;
+        let hrefs = blocks.iter().flat_map(|block| {
+            let figure = match &block.kind {
+                BlockKind::Image { href, .. } => Some(href),
+                _ => None,
             };
-            if known_images.contains(href) {
+            figure
+                .into_iter()
+                .chain(block.inline_images.iter().map(|image| &image.href))
+        });
+        let mut seen = HashSet::new();
+        for href in hrefs {
+            if known_images.contains(href) || !seen.insert(href) {
                 continue;
             }
             let bytes = epub.read(href)?;
