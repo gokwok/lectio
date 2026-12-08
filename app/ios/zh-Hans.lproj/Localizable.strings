@@ -480,6 +480,8 @@
 "Connecting…" = "正在连接…";
 "Signal interrupted" = "信号中断";
 "Live" = "直播";
+"LIVE" = "直播";
+"PAUSED" = "已暂停";
 "Stop" = "停止";
 "Radio Style" = "电台样式";
 "CD Player" = "CD机";

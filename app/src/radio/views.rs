@@ -110,6 +110,36 @@ fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
                 &action(move || emit(Event::Select(station)), mtm),
                 UIControlEvents::TouchUpInside,
             );
+            for (events, scale, bounce) in [
+                (
+                    UIControlEvents::TouchDown | UIControlEvents::TouchDragEnter,
+                    0.95,
+                    0.0,
+                ),
+                (
+                    UIControlEvents::TouchUpInside
+                        | UIControlEvents::TouchUpOutside
+                        | UIControlEvents::TouchCancel
+                        | UIControlEvents::TouchDragExit,
+                    1.0,
+                    0.28,
+                ),
+            ] {
+                let pressed = Weak::from(&*button);
+                button.addAction_forControlEvents(
+                    &action(
+                        move || {
+                            if let Some(pressed) = pressed.load()
+                                && !UIAccessibilityIsReduceMotionEnabled()
+                            {
+                                spring(&pressed, scale, bounce);
+                            }
+                        },
+                        mtm,
+                    ),
+                    events,
+                );
+            }
 
             let card = vertical(3.0, mtm);
             card.setUserInteractionEnabled(false);
@@ -162,7 +192,17 @@ fn station_list(mtm: MainThreadMarker) -> Retained<UIViewController> {
 
 fn station_cover(station: &'static Station, mtm: MainThreadMarker) -> Retained<UIView> {
     let cover = UIView::new(mtm);
-    pin(&art(station, 15.0, mtm), &cover);
+    let shadow = cover.layer();
+    shadow.setShadowColor(Some(&*unsafe { UIColor::blackColor().CGColor() }));
+    shadow.setShadowOpacity(0.18);
+    shadow.setShadowOffset(CGSize::new(0.0, 6.0));
+    shadow.setShadowRadius(12.0);
+    let image = art(station, 15.0, mtm);
+    image.layer().setBorderWidth(0.5);
+    image
+        .layer()
+        .setBorderColor(Some(&*unsafe { white(0.14).CGColor() }));
+    pin(&image, &cover);
     cover
 }
 
@@ -219,28 +259,42 @@ fn crossfade(container: &UIView, view: &UIView, animated: bool) {
     );
 }
 
-/// 播放页的底色：上面是这台的中间色，往下沉到墨色。竖着画 64 行，拉伸铺满整张面板。
+/// 播放页的底色：上面是这台的中间色叠一团柔和纸色微光，往下顺滑沉到深邃墨色。画 160×160 的柔光渐变贴图拉伸铺满面板。
 fn backdrop(station: &'static Station, mtm: MainThreadMarker) -> Retained<UIImageView> {
-    let (top, bottom) = (station.cover.mid, station.cover.ink);
+    let (ink, mid, paper) = (station.cover.ink, station.cover.mid, station.cover.paper);
+    let size = 128;
     let renderer = UIGraphicsImageRenderer::initWithSize(
         UIGraphicsImageRenderer::alloc(),
-        CGSize::new(1.0, 64.0),
+        CGSize::new(f64::from(size), f64::from(size)),
     );
     let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
-        for row in 0..64 {
-            let t = f64::from(row) / 63.0;
-            let channel = |shift: u32| {
-                let from = f64::from((top >> shift) & 0xFF);
-                let to = f64::from((bottom >> shift) & 0xFF);
-                (from + (to - from) * t) / 255.0
-            };
-            UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+        let ch = |rgb: u32, shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
+        let (ir, ig, ib) = (ch(ink, 16), ch(ink, 8), ch(ink, 0));
+        let (mr, mg, mb) = (ch(mid, 16), ch(mid, 8), ch(mid, 0));
+        let (pr, pg, pb) = (ch(paper, 16), ch(paper, 8), ch(paper, 0));
+        for row in 0..size {
+            let y = f64::from(row) / f64::from(size - 1);
+            // S 曲线纵向过渡，底部稳稳沉入墨色托住白色的播放按钮和音量条
+            let v = (1.0 - y).powf(1.35);
+            for col in 0..size {
+                let x = f64::from(col) / f64::from(size - 1);
+                let halo = (-(((x - 0.5) / 0.52).powi(2) + ((y - 0.24) / 0.34).powi(2))).exp();
+                let r = ir + (mr - ir) * v * 0.88 + (pr - mr).max(0.0) * halo * 0.22;
+                let g = ig + (mg - ig) * v * 0.88 + (pg - mg).max(0.0) * halo * 0.22;
+                let b = ib + (mb - ib) * v * 0.88 + (pb - mb).max(0.0) * halo * 0.22;
+                UIColor::colorWithRed_green_blue_alpha(
+                    r.clamp(0.0, 1.0),
+                    g.clamp(0.0, 1.0),
+                    b.clamp(0.0, 1.0),
+                    1.0,
+                )
                 .setFill();
-            UIBezierPath::bezierPathWithRect(CGRect::new(
-                CGPoint::new(0.0, f64::from(row)),
-                CGSize::new(1.0, 1.0),
-            ))
-            .fill();
+                UIBezierPath::bezierPathWithRect(CGRect::new(
+                    CGPoint::new(f64::from(col), f64::from(row)),
+                    CGSize::new(1.0, 1.0),
+                ))
+                .fill();
+            }
         }
     });
     // SAFETY: 画图的块在这次调用里同步跑完。
@@ -447,7 +501,12 @@ impl MiniPlayer {
         let previous = self.station.replace(Some(station));
         if previous.is_none_or(|previous| previous.id != station.id) {
             let mtm = self.thumbnail.mtm();
-            crossfade(&self.thumbnail, &art(station, 7.0, mtm), previous.is_some());
+            let thumb = art(station, 8.0, mtm);
+            thumb.layer().setBorderWidth(0.5);
+            thumb
+                .layer()
+                .setBorderColor(Some(&*unsafe { white(0.16).CGColor() }));
+            crossfade(&self.thumbnail, &thumb, previous.is_some());
             let name = NSString::from_str(&tr(station.name));
             self.name.setText(Some(&name));
             self.body.setAccessibilityLabel(Some(&name), mtm);
@@ -506,12 +565,17 @@ impl NowPlaying {
         let cover = UIView::new(mtm);
         let shadow = cover.layer();
         shadow.setShadowColor(Some(&*unsafe { UIColor::blackColor().CGColor() }));
-        shadow.setShadowOpacity(0.35);
-        shadow.setShadowOffset(CGSize::new(0.0, 14.0));
-        shadow.setShadowRadius(26.0);
+        shadow.setShadowOpacity(0.42);
+        shadow.setShadowOffset(CGSize::new(0.0, 18.0));
+        shadow.setShadowRadius(30.0);
         let art = UIView::new(mtm);
         pin(&art, &cover);
-        crossfade(&art, &self::art(station, 14.0, mtm), false);
+        let initial_art = self::art(station, 16.0, mtm);
+        initial_art.layer().setBorderWidth(0.5);
+        initial_art
+            .layer()
+            .setBorderColor(Some(&*unsafe { white(0.18).CGColor() }));
+        crossfade(&art, &initial_art, false);
 
         let title = label(
             &tr(station.name),
@@ -743,14 +807,29 @@ impl NowPlaying {
         let mtm = self.controller.mtm();
         if self.station.replace(station).id != station.id {
             crossfade(&self.background, &backdrop(station, mtm), true);
-            crossfade(&self.art, &art(station, 14.0, mtm), true);
+            let next_art = art(station, 16.0, mtm);
+            next_art.layer().setBorderWidth(0.5);
+            next_art
+                .layer()
+                .setBorderColor(Some(&*unsafe { white(0.18).CGColor() }));
+            crossfade(&self.art, &next_art, true);
             self.title
                 .setText(Some(&NSString::from_str(&tr(station.name))));
         }
         self.subtitle
             .setText(Some(&NSString::from_str(&subtitle(snapshot))));
-        let live = status_message(snapshot.status).unwrap_or("Live");
-        self.live.setText(Some(&NSString::from_str(&tr(live))));
+        let live = match snapshot.status {
+            Status::Playing => format!("●  {}", tr("LIVE")),
+            Status::Paused => tr("PAUSED"),
+            other => tr(status_message(other).unwrap_or("LIVE")).to_uppercase(),
+        };
+        self.live.setText(Some(&NSString::from_str(&live)));
+        let live_color = if snapshot.status == Status::Playing {
+            super::cover::color(station.cover.paper)
+        } else {
+            white(0.62)
+        };
+        unsafe { self.live.setTextColor(Some(&live_color)) };
         update_toggle(&self.toggle, snapshot.wants_play, 42.0);
         show_output(&self.output);
         self.align_speakers();
@@ -945,56 +1024,6 @@ impl Views {
             true,
             Some(&completion),
         );
-        // PROBE-BEGIN
-        {
-            let watched = player.clone();
-            let ticks = Rc::new(Cell::new(0u32));
-            let started = std::time::Instant::now();
-            let tick = RcBlock::new(move |timer: NonNull<objc2::runtime::AnyObject>| {
-                let count = ticks.get() + 1;
-                ticks.set(count);
-                let window = |view: &UIView| {
-                    let frame = view.convertRect_toView(view.bounds(), None);
-                    (frame.origin.y + frame.size.height / 2.0, frame.origin.x)
-                };
-                let slider = watched
-                    .volume_view
-                    .subviews()
-                    .iter()
-                    .find_map(|view| view.downcast::<UISlider>().ok())
-                    .map(|slider| {
-                        let track = slider.trackRectForBounds(slider.bounds());
-                        let mid = slider.convertPoint_toView(
-                            CGPoint::new(0.0, track.origin.y + track.size.height / 2.0),
-                            None,
-                        );
-                        (mid.y, slider.frame().origin.y)
-                    });
-                let line = format!(
-                    "{:>4}ms left={:?} right={:?} ty={:.1} volume={:?} track={:?}\n",
-                    started.elapsed().as_millis(),
-                    window(&watched.speakers[0]),
-                    window(&watched.speakers[1]),
-                    watched.speakers[0].transform().ty,
-                    window(&watched.volume_view),
-                    slider
-                );
-                let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                    .join("Documents/probe.log");
-                let mut log = std::fs::read_to_string(&path).unwrap_or_default();
-                log.push_str(&line);
-                let _ = std::fs::write(path, log);
-                if count >= 90 {
-                    let _: () = unsafe { msg_send![timer.as_ptr(), invalidate] };
-                }
-            });
-            if let Some(class) = objc2::runtime::AnyClass::get(c"NSTimer") {
-                let _: *mut objc2::runtime::AnyObject = unsafe {
-                    msg_send![class, scheduledTimerWithTimeInterval: 1.0f64 / 60.0, repeats: true, block: &*tick]
-                };
-            }
-        }
-        // PROBE-END
         *sheet = Some(player);
     }
 }

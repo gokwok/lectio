@@ -13,7 +13,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSDictionary, NSNumber, NSString};
 use objc2_ui_kit::{
     NSAttributedStringNSStringDrawing, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSKernAttributeName, UIBezierPath, UIColor, UIFont, UIFontWeightRegular,
+    NSKernAttributeName, UIBezierPath, UIColor, UIFont, UIFontWeightMedium, UIFontWeightRegular,
     UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIImage, UIImageView,
     UIViewContentMode,
 };
@@ -21,7 +21,7 @@ use objc2_ui_kit::{
 use crate::native::serif_font;
 
 /// 改了版式或配色就换版本号，旧缓存自然作废。
-const VERSION: &str = "a4";
+const VERSION: &str = "a5";
 /// 封面按 342pt 排字：3 倍屏上约 1024 像素，迷你条和播放页的大封面都够清楚。
 const SIDE: f64 = 342.0;
 const PIXELS: u32 = 1024;
@@ -181,65 +181,95 @@ fn typeset(station: &'static Station, backdrop: &[u8]) -> Option<Retained<UIImag
     let backdrop = UIImage::imageWithData(&NSData::with_bytes(backdrop))?;
     let cover = station.cover;
     let paper = color(cover.paper);
+    let paper_rule = color_alpha(cover.paper, 0.34);
+    let paper_subtle = color_alpha(cover.paper, 0.86);
     let renderer = UIGraphicsImageRenderer::initWithSize(
         UIGraphicsImageRenderer::alloc(),
         CGSize::new(SIDE, SIDE),
     );
     let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
         backdrop.drawInRect(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDE, SIDE)));
-        let margin = 21.0;
-        let mono = UIFont::monospacedSystemFontOfSize_weight(10.0, unsafe { UIFontWeightRegular });
-        let small = |text: &str, x: f64, y: f64, right: bool| {
-            let text = attributed(text, &mono, &paper, 0.6);
+        let margin = 22.0;
+
+        // 杂志印张微边框：极细的半透明内框线让纸张质感更利落。
+        let frame_inset = 7.5;
+        let frame_path = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+            CGRect::new(
+                CGPoint::new(frame_inset, frame_inset),
+                CGSize::new(SIDE - frame_inset * 2.0, SIDE - frame_inset * 2.0),
+            ),
+            10.0,
+        );
+        frame_path.setLineWidth(0.5);
+        color_alpha(cover.paper, 0.14).setStroke();
+        frame_path.stroke();
+
+        let mono = UIFont::monospacedSystemFontOfSize_weight(9.5, unsafe { UIFontWeightMedium });
+        let small = |text: &str, x: f64, y: f64, right: bool, tint: &UIColor| {
+            let text = attributed(text, &mono, tint, 0.95);
             let width = text.size().width;
             text.drawAtPoint(CGPoint::new(if right { x - width } else { x }, y));
         };
-        small(cover.eyebrow, margin, 18.0, false);
-        small(&format!("N°{:02}", cover.number), SIDE - margin, 18.0, true);
-        paper.setFill();
+        small(cover.eyebrow, margin, 18.5, false, &paper_subtle);
+        small(
+            &format!("N°{:02}", cover.number),
+            SIDE - margin,
+            18.5,
+            true,
+            &paper,
+        );
+
+        // 眉标分隔细线 + 两端极小刻度点
+        paper_rule.setFill();
         UIBezierPath::bezierPathWithRect(CGRect::new(
             CGPoint::new(margin, 36.0),
-            CGSize::new(SIDE - margin * 2.0, 0.7),
+            CGSize::new(SIDE - margin * 2.0, 0.65),
+        ))
+        .fill();
+        paper.setFill();
+        UIBezierPath::bezierPathWithRect(CGRect::new(
+            CGPoint::new(margin, 35.75),
+            CGSize::new(14.0, 1.15),
         ))
         .fill();
 
         // 标题一行放得下就一行，太小就把最后一个词折到第二行。
         let width = SIDE - margin * 2.0 + 2.0;
-        let white = UIColor::whiteColor();
+        let white = UIColor::colorWithWhite_alpha(0.985, 1.0);
         let fits = |lines: &[&str], size: f64| {
             let font = serif_font(size, unsafe { UIFontWeightRegular });
             lines
                 .iter()
-                .all(|line| attributed(line, &font, &white, -0.02 * size).size().width <= width)
+                .all(|line| attributed(line, &font, &white, -0.024 * size).size().width <= width)
         };
         let single = [cover.title];
         let mut lines: Vec<&str> = single.to_vec();
-        let mut size = 76.0;
-        while !fits(&lines, size) && size > 50.0 {
+        let mut size = 74.0;
+        while !fits(&lines, size) && size > 48.0 {
             size -= 1.0;
         }
         if !fits(&lines, size) {
             if let Some((head, tail)) = cover.title.rsplit_once(' ') {
                 lines = vec![head, tail];
             }
-            size = 66.0;
+            size = 64.0;
             while !fits(&lines, size) && size > 20.0 {
                 size -= 1.0;
             }
         }
         let font = serif_font(size, unsafe { UIFontWeightRegular });
-        let leading = size * 0.92;
+        let leading = size * 0.90;
         // 最后一行的基线离底 23pt；New York 的升部约是字号的 0.78。
         let baseline = SIDE - 23.0;
         for (index, line) in lines.iter().rev().enumerate() {
-            let text = attributed(line, &font, &white, -0.02 * size);
+            let text = attributed(line, &font, &white, -0.024 * size);
             let top = baseline - index as f64 * leading - unsafe { font.ascender() };
-            text.drawAtPoint(CGPoint::new(margin - 2.0, top));
+            text.drawAtPoint(CGPoint::new(margin - 1.5, top));
         }
         let first_top = baseline - (lines.len() - 1) as f64 * leading - size * 0.78;
-        let tag = UIFont::monospacedSystemFontOfSize_weight(9.0, unsafe { UIFontWeightRegular });
-        attributed(cover.tag, &tag, &paper, 0.6)
-            .drawAtPoint(CGPoint::new(margin, first_top - 20.0));
+        let tag = UIFont::monospacedSystemFontOfSize_weight(9.0, unsafe { UIFontWeightMedium });
+        attributed(cover.tag, &tag, &paper, 0.85)
+            .drawAtPoint(CGPoint::new(margin, first_top - 20.5));
     });
     // SAFETY: 画图的块在这次调用里同步跑完。
     let png = unsafe { renderer.PNGDataWithActions(RcBlock::as_ptr(&draw)) };
@@ -277,8 +307,12 @@ pub(super) fn attributed(
 }
 
 pub(super) fn color(rgb: u32) -> Retained<UIColor> {
+    color_alpha(rgb, 1.0)
+}
+
+pub(super) fn color_alpha(rgb: u32, alpha: f64) -> Retained<UIColor> {
     let channel = |shift: u32| f64::from((rgb >> shift) & 0xFF) / 255.0;
-    UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+    UIColor::colorWithRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
 }
 
 fn art_path(station: &Station) -> PathBuf {
