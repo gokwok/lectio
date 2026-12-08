@@ -610,8 +610,14 @@ mod actions {
                         let lines_for = passage.clone();
                         let written = background
                             .spawn(async move {
-                                dubbing::write_script(&base, &text_key, &text_model, &user)
-                                    .and_then(|reply| dubbing::script_lines(&reply, &lines_for))
+                                dubbing::write_script(
+                                    &base,
+                                    &text_key,
+                                    &text_model,
+                                    &user,
+                                    Duration::from_secs(120),
+                                )
+                                .and_then(|reply| dubbing::script_lines(&reply, &lines_for))
                             })
                             .await;
                         // 台本写不出来就照原文念：配音照样有，只是少了语气标签。

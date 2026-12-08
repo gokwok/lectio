@@ -685,7 +685,8 @@ impl Library {
                  voice_model TEXT NOT NULL,
                  voice_id TEXT,
                  voice_name TEXT,
-                 scene INTEGER NOT NULL DEFAULT 1 CHECK (scene IN (0, 1))
+                 scene INTEGER NOT NULL DEFAULT 1 CHECK (scene IN (0, 1)),
+                 scene_listening INTEGER NOT NULL DEFAULT 0 CHECK (scene_listening IN (0, 1))
              );",
         )?;
         // 配音的锚点和高亮一样是选区；音频文件在 `Dubbing/<id>.mp3`，删书时一起删。
@@ -728,6 +729,12 @@ impl Library {
                  UPDATE dubbing_settings SET voice_model = 'eleven_v4'
                      WHERE voice_model = 'eleven_v3';
                  COMMIT;",
+            )?;
+        }
+        if !has_column("dubbing_settings", "scene_listening")? {
+            db.execute_batch(
+                "ALTER TABLE dubbing_settings ADD COLUMN scene_listening INTEGER NOT NULL DEFAULT 0
+                     CHECK (scene_listening IN (0, 1));",
             )?;
         }
         if !has_column("clips", "scene")? {
@@ -1593,7 +1600,7 @@ impl Library {
         let stored = self
             .db
             .query_row(
-                "SELECT text_base, text_model, voice_model, voice_id, voice_name, scene
+                "SELECT text_base, text_model, voice_model, voice_id, voice_name, scene, scene_listening
                  FROM dubbing_settings WHERE id = 0",
                 [],
                 |row| {
@@ -1604,6 +1611,7 @@ impl Library {
                         voice_id: row.get(3)?,
                         voice_name: row.get(4)?,
                         scene: row.get(5)?,
+                        scene_listening: row.get(6)?,
                     })
                 },
             )
@@ -1615,18 +1623,19 @@ impl Library {
             voice_id: None,
             voice_name: None,
             scene: true,
+            scene_listening: false,
         }))
     }
 
     pub fn save_dubbing_settings(&self, settings: &DubbingSettings) -> Result<()> {
         self.db.execute(
             "INSERT INTO dubbing_settings (id, text_base, text_model, voice_model, voice_id, voice_name,
-                 scene)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)
+                 scene, scene_listening)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (id) DO UPDATE SET text_base = excluded.text_base,
                  text_model = excluded.text_model, voice_model = excluded.voice_model,
                  voice_id = excluded.voice_id, voice_name = excluded.voice_name,
-                 scene = excluded.scene",
+                 scene = excluded.scene, scene_listening = excluded.scene_listening",
             params![
                 settings.text_base,
                 settings.text_model,
@@ -1634,6 +1643,7 @@ impl Library {
                 settings.voice_id,
                 settings.voice_name,
                 settings.scene,
+                settings.scene_listening,
             ],
         )?;
         Ok(())

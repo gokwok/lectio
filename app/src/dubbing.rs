@@ -26,8 +26,9 @@ use objc2_ui_kit::{
     UIGlassEffect, UIGlassEffectStyle, UIImageView, UIKeyboardType, UILabel,
     UILayoutConstraintAxis, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIReturnKeyType, UIScrollView, UIStackView,
-    UIStackViewAlignment, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UIView, UIViewAutoresizing, UIViewContentMode, UIViewController, UIVisualEffectView,
+    UIStackViewAlignment, UISwitch, UITextAutocapitalizationType, UITextAutocorrectionType,
+    UITextField, UIView, UIViewAutoresizing, UIViewContentMode, UIViewController,
+    UIVisualEffectView,
 };
 
 use crate::localization::tr;
@@ -134,6 +135,7 @@ pub(crate) fn stored_settings(library: &Path) -> DubbingSettings {
             voice_id: None,
             voice_name: None,
             scene: true,
+            scene_listening: false,
         })
 }
 
@@ -163,6 +165,42 @@ pub(crate) fn voice_key() -> Option<String> {
     String::from_utf8(bytes).ok().filter(|key| !key.is_empty())
 }
 
+pub(crate) struct ListeningDirector {
+    pub(crate) voice: String,
+    base: String,
+    key: String,
+    model: String,
+}
+
+impl ListeningDirector {
+    pub(crate) fn configured(settings: &DubbingSettings) -> Option<Self> {
+        if !settings.scene_listening || !dubbing::performs_tags(&settings.voice_model) {
+            return None;
+        }
+        let base = settings.text_base.clone()?;
+        let key = text_key(&base)?;
+        Some(Self {
+            voice: settings
+                .voice_name
+                .clone()
+                .unwrap_or_else(|| "Narrator".to_owned()),
+            base,
+            key,
+            model: settings.text_model.clone()?,
+        })
+    }
+
+    pub(crate) fn write(&self, prompt: &str) -> Result<String, Failure> {
+        dubbing::write_script(
+            &self.base,
+            &self.key,
+            &self.model,
+            prompt,
+            std::time::Duration::from_secs(15),
+        )
+    }
+}
+
 fn voice_model_name(model: &str) -> &str {
     VOICE_MODELS
         .iter()
@@ -180,8 +218,10 @@ fn failure_text(failure: &Failure) -> String {
     }
 }
 
-/// 账户页的「配音」分组：两行，值是选好的模型，没配好时是「未设置」。
-pub(crate) fn account_section(owner: &UIViewController, pages: Rc<Pages>) -> Retained<UIStackView> {
+pub(crate) fn account_sections(
+    owner: &UIViewController,
+    pages: Rc<Pages>,
+) -> [Retained<UIStackView>; 2] {
     let mtm = owner.mtm();
     let settings = stored_settings(&pages.library);
     let text_value = match (&settings.text_base, &settings.text_model) {
@@ -265,13 +305,101 @@ pub(crate) fn account_section(owner: &UIViewController, pages: Rc<Pages>) -> Ret
         button.setShowsMenuAsPrimaryAction(true);
     }
     let group = section(&tr("Dubbing"), &[text, voice, style], mtm);
-    if settings.scene && !scene_ready(&settings) {
+    let listening = section(
+        &tr("Listening"),
+        &[scene_listening_row(owner, pages, &settings)],
+        mtm,
+    );
+    let ready = scene_ready(&settings);
+    if settings.scene && !ready {
         group.addArrangedSubview(&note(
             &tr("Scene dubbing needs a text model and Eleven v3 or v4. Until then, passages are read as written."),
             mtm,
         ));
     }
-    group
+    if settings.scene_listening && !ready {
+        listening.addArrangedSubview(&note(
+            &tr("Dramatized listening needs a text model and Eleven v3 or v4. Until then, passages are read as written."),
+            mtm,
+        ));
+    }
+    [group, listening]
+}
+
+fn scene_listening_row(
+    owner: &UIViewController,
+    pages: Rc<Pages>,
+    settings: &DubbingSettings,
+) -> Retained<UIView> {
+    let mtm = owner.mtm();
+    let title = tr("Dramatized Listening");
+    let row = horizontal(16.0, mtm);
+    row.setAlignment(UIStackViewAlignment::Center);
+    row.setDirectionalLayoutMargins(insets(12.0, 18.0, 12.0, 18.0));
+    row.setLayoutMarginsRelativeArrangement(true);
+    let title_label = label(&title, 17.0, unsafe { UIFontWeightRegular }, &ink(), mtm);
+    title_label.setNumberOfLines(0);
+    title_label.setIsAccessibilityElement(false, mtm);
+    row.addArrangedSubview(&title_label);
+    let switch = UISwitch::new(mtm);
+    switch.setOn(settings.scene_listening);
+    switch.setAccessibilityLabel(Some(&NSString::from_str(&title)), mtm);
+    switch.setContentHuggingPriority_forAxis(751.0, UILayoutConstraintAxis::Horizontal);
+    switch
+        .setContentCompressionResistancePriority_forAxis(751.0, UILayoutConstraintAxis::Horizontal);
+    row.addArrangedSubview(&switch);
+    let control = Weak::from_retained(&switch);
+    let owner = Weak::from(owner);
+    switch.addAction_forControlEvents(
+        &action(move || {
+            let (Some(control), Some(owner)) = (control.load(), owner.load()) else { return };
+                let enabling = control.isOn();
+                control.setOn_animated(!enabling, true);
+                if !enabling {
+                save_scene_listening(&owner, &pages, false);
+                return;
+            }
+            let dialog = UIAlertController::alertControllerWithTitle_message_preferredStyle(
+                Some(&NSString::from_str(&tr("Enable Dramatized Listening?"))),
+                Some(&NSString::from_str(&tr("Each passage and its surrounding text are sent to your text model. Listening to a whole book can result in substantial additional API charges."))),
+                UIAlertControllerStyle::Alert,
+                mtm,
+            );
+            dialog.addAction(&UIAlertAction::actionWithTitle_style_handler(
+                Some(&NSString::from_str(&tr("Cancel"))), UIAlertActionStyle::Cancel, None, mtm,
+            ));
+            let pages = pages.clone();
+            let presenter = Weak::from(&*owner);
+            let enable = RcBlock::new(move |_: NonNull<UIAlertAction>| {
+                if let Some(presenter) = presenter.load() {
+                    save_scene_listening(&presenter, &pages, true);
+                }
+            });
+            dialog.addAction(&UIAlertAction::actionWithTitle_style_handler(
+                Some(&NSString::from_str(&tr("Enable"))), UIAlertActionStyle::Default, Some(&enable), mtm,
+            ));
+            crate::store::modal(&owner, &dialog, None);
+        }, mtm),
+        UIControlEvents::ValueChanged,
+    );
+    row.into_super()
+}
+
+fn save_scene_listening(owner: &UIViewController, pages: &Pages, enabled: bool) {
+    let result = Library::open(&pages.library).and_then(|library| {
+        let mut settings = library.dubbing_settings()?;
+        settings.scene_listening = enabled;
+        library.save_dubbing_settings(&settings)
+    });
+    if result.is_ok() {
+        (pages.changed)();
+    } else {
+        alert(
+            owner,
+            &tr("Couldn’t Save"),
+            &tr("The listening setting couldn’t be saved."),
+        );
+    }
 }
 
 /// 一页配音设置。行上的回调各持一份 `Rc<Page>`，页面只弱引用自己的视图，所以页面关掉后一起释放。

@@ -567,3 +567,9 @@
 "Couldn’t Sync Audio" = "语音与正文无法对齐"; /* lectio-only */
 "Couldn’t Play Audio" = "无法播放语音"; /* lectio-only */
 "Retry Listening" = "重试听书"; /* lectio-only */
+"Dramatized Listening" = "演绎听书"; /* lectio-only */
+"Enable Dramatized Listening?" = "要启用演绎听书吗？"; /* lectio-only */
+"Each passage and its surrounding text are sent to your text model. Listening to a whole book can result in substantial additional API charges." = "听书时，每段正文和前后文都会发给文本模型。听完整本书可能产生大量额外的 API 费用。"; /* lectio-only */
+"Enable" = "启用"; /* lectio-only */
+"The listening setting couldn’t be saved." = "无法保存听书设置。"; /* lectio-only */
+"Dramatized listening needs a text model and Eleven v3 or v4. Until then, passages are read as written." = "演绎听书需要文本模型，并选用 Eleven v3 或 v4。设置好之前会照原文朗读。"; /* lectio-only */

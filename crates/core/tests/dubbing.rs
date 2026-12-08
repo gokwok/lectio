@@ -21,6 +21,7 @@ fn configure_text_and_voice_models() {
     let fresh = library.dubbing_settings().unwrap();
     assert_eq!(fresh.voice_model, "eleven_v4");
     assert!(fresh.scene);
+    assert!(!fresh.scene_listening);
     assert_eq!((fresh.text_base, fresh.voice_id), (None, None));
     assert!(dubbing::performs_tags("eleven_v4") && dubbing::performs_tags("eleven_v4_turbo"));
 
@@ -72,6 +73,7 @@ fn configure_text_and_voice_models() {
         voice_id: Some(page.voices[0].id.clone()),
         voice_name: Some(page.voices[0].name.clone()),
         scene: false,
+        scene_listening: true,
     };
     library.save_dubbing_settings(&chosen).unwrap();
     drop(library);
@@ -99,6 +101,7 @@ fn configure_text_and_voice_models() {
         (upgraded.voice_model.as_str(), upgraded.scene),
         ("eleven_v4", true)
     );
+    assert!(!upgraded.scene_listening);
 }
 
 #[test]

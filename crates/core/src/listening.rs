@@ -16,6 +16,106 @@ pub struct Passage {
     sentences: Vec<Sentence>,
 }
 
+impl Passage {
+    fn dubbing_passage(&self) -> dubbing::Passage {
+        let mut bytes: Vec<_> = self.text.char_indices().map(|(byte, _)| byte).collect();
+        bytes.push(self.text.len());
+        dubbing::Passage {
+            text: self.text.clone(),
+            sentences: self
+                .sentences
+                .iter()
+                .map(|sentence| bytes[sentence.characters.start]..bytes[sentence.characters.end])
+                .collect(),
+            anchors: self
+                .sentences
+                .iter()
+                .map(|sentence| sentence.selection.range())
+                .collect(),
+        }
+    }
+
+    pub fn script_request(&self, blocks: &[Block], title: &str, voice: &str) -> Option<String> {
+        let first = self.sentences.first()?;
+        let range = first.selection.range().start..self.next.char_offset;
+        let selection = Selection::new(self.next.spine_index, range)?;
+        let (before, after) = dubbing::surroundings(selection, blocks);
+        Some(dubbing::script_request(
+            &self.dubbing_passage(),
+            title,
+            voice,
+            &before,
+            &after,
+        ))
+    }
+
+    pub fn render_script(&self, reply: &str) -> Option<String> {
+        let passage = self.dubbing_passage();
+        let mut lines = dubbing::script_lines(reply, &passage).ok()?;
+        for (line, sentence) in lines.iter_mut().zip(&passage.sentences) {
+            let original = &passage.text[sentence.clone()];
+            let spoken: String = dubbing::untagged(line)
+                .map(|(_, character)| character)
+                .collect();
+            if !spoken_content(original).eq(spoken_content(&spoken)) {
+                *line = original.to_owned();
+            }
+        }
+        let spoken = dubbing::join(&passage, &lines);
+        (spoken != self.text
+            && self.text.chars().any(char::is_alphanumeric)
+            && same_words(
+                self.text.chars(),
+                dubbing::untagged(&spoken).map(|(_, c)| c),
+            ))
+        .then_some(spoken)
+    }
+}
+
+fn spoken_content(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '.' | ','
+                        | '!'
+                        | '?'
+                        | ':'
+                        | ';'
+                        | '\''
+                        | '"'
+                        | '-'
+                        | '…'
+                        | '—'
+                        | '。'
+                        | '，'
+                        | '、'
+                        | '！'
+                        | '？'
+                        | '：'
+                        | '；'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                )
+        })
+        .map(|c| c.to_ascii_lowercase())
+}
+
+fn same_words(left: impl Iterator<Item = char>, right: impl Iterator<Item = char>) -> bool {
+    left.filter(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .eq(right
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| c.to_ascii_lowercase()))
+}
+
 #[derive(Debug)]
 struct Sentence {
     characters: Range<usize>,
@@ -156,19 +256,25 @@ pub fn speak(
     voice_id: &str,
     model: &str,
     passage: Passage,
+    performed: Option<&str>,
 ) -> Result<SpokenPassage, Failure> {
     let (status, reply) = dubbing::request_speech(
         key,
         voice_id,
         model,
-        &passage.text,
+        performed.unwrap_or(&passage.text),
         Duration::from_secs(25),
         2 * 1024 * 1024,
     )?;
-    parse_speech(status, &reply, passage)
+    parse_speech(status, &reply, passage, performed.is_some())
 }
 
-fn parse_speech(status: u16, body: &[u8], passage: Passage) -> Result<SpokenPassage, Failure> {
+fn parse_speech(
+    status: u16,
+    body: &[u8],
+    passage: Passage,
+    performed: bool,
+) -> Result<SpokenPassage, Failure> {
     #[derive(Deserialize)]
     struct Alignment {
         characters: Vec<char>,
@@ -183,9 +289,8 @@ fn parse_speech(status: u16, body: &[u8], passage: Passage) -> Result<SpokenPass
         character_start_times_seconds: starts,
         character_end_times_seconds: ends,
     } = serde_json::from_value(alignment.take()).map_err(|_| Failure::Malformed)?;
-    if !characters.into_iter().eq(passage.text.chars())
-        || starts.len() != passage.offsets.len()
-        || ends.len() != passage.offsets.len()
+    if starts.len() != characters.len()
+        || ends.len() != characters.len()
         || !starts.is_sorted()
         || !ends.is_sorted()
         || starts.iter().zip(&ends).any(|(&start, &end)| {
@@ -199,12 +304,41 @@ fn parse_speech(status: u16, body: &[u8], passage: Passage) -> Result<SpokenPass
         return Err(Failure::Malformed);
     }
 
-    let mut characters = Vec::with_capacity(starts.len());
+    let mut times = if performed {
+        let echoed: String = characters.into_iter().collect();
+        let words: Vec<_> = dubbing::untagged(&echoed)
+            .filter(|(_, c)| c.is_alphanumeric())
+            .collect();
+        if !same_words(passage.text.chars(), words.iter().map(|&(_, c)| c)) {
+            return Err(Failure::Malformed);
+        }
+        words
+            .into_iter()
+            .map(|(index, _)| starts[index])
+            .collect::<Vec<_>>()
+            .into_iter()
+    } else {
+        if !characters.into_iter().eq(passage.text.chars()) {
+            return Err(Failure::Malformed);
+        }
+        starts.into_iter()
+    };
+    let mut located = Vec::with_capacity(times.len());
+    let mut original = passage
+        .text
+        .chars()
+        .enumerate()
+        .filter(|&(_, character)| !performed || character.is_alphanumeric())
+        .peekable();
     for sentence in passage.sentences {
-        for index in sentence.characters {
-            if let Some(char_offset) = passage.offsets[index] {
-                characters.push(TimedCharacter {
-                    start: starts[index],
+        while let Some((index, _)) = original.next_if(|(index, _)| *index < sentence.characters.end)
+        {
+            let start = times.next().ok_or(Failure::Malformed)?;
+            if index >= sentence.characters.start
+                && let Some(char_offset) = passage.offsets[index]
+            {
+                located.push(TimedCharacter {
+                    start,
                     source: (
                         Locator {
                             spine_index: sentence.selection.spine_index(),
@@ -218,7 +352,9 @@ fn parse_speech(status: u16, body: &[u8], passage: Passage) -> Result<SpokenPass
     }
     Ok(SpokenPassage {
         audio,
-        timeline: Timeline { characters },
+        timeline: Timeline {
+            characters: located,
+        },
     })
 }
 
@@ -262,7 +398,7 @@ mod tests {
         assert!(passage(next.next, &blocks, false).is_none());
 
         let body = include_bytes!("../../../fixtures/dubbing/listening.json");
-        let spoken = parse_speech(200, body, text).unwrap();
+        let spoken = parse_speech(200, body, text, false).unwrap();
         assert!(spoken.audio.starts_with(b"ID3"));
         let first_sentence = Selection::new(1, 6..18).unwrap();
         let caption = Selection::new(1, 19..22).unwrap();
@@ -306,7 +442,7 @@ mod tests {
             let body = serde_json::to_vec(&reply).unwrap();
             let text = passage(start, &blocks, true).unwrap();
             assert_eq!(
-                parse_speech(200, &body, text).unwrap_err(),
+                parse_speech(200, &body, text, false).unwrap_err(),
                 Failure::Malformed,
                 "{pointer}"
             );
@@ -324,5 +460,58 @@ mod tests {
         assert_eq!(next.text, "e\u{301}bbbbbbbbbbb。");
         assert_eq!(next.next, locator(2, 253));
         assert!(passage(next.next, &blocks, false).is_none());
+    }
+
+    #[test]
+    fn follow_a_directed_passage_with_or_without_echoed_tags() {
+        let blocks = load_chapter(&mut book(), 1).unwrap();
+        let start = locator(1, search_chapter(&blocks, "3.14")[0].start);
+        let text = passage(start, &blocks, true).unwrap();
+        let request: Value = serde_json::from_str(
+            &text
+                .script_request(&blocks, "The Tide Chart", "Narrator")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(request["before"].as_str().unwrap().contains("前言"));
+        assert!(request["after"].as_str().unwrap().contains("high tide"));
+        assert_eq!(request["lines"][0]["text"], "3.14，Cafe\u{301}好。");
+        let script = json!({ "lines": [
+            { "n": 1, "text": "[tense] 3.14，Cafe\u{301}好！" },
+            { "n": 2, "text": "[hushed] 圖注。" }
+        ]});
+        let rendered = text.render_script(&script.to_string()).unwrap();
+        assert_eq!(rendered, "[tense] 3.14，Cafe\u{301}好！\n[hushed] 圖注。");
+        let dropped_word = json!({ "lines": [{ "n": 1, "text": "[tense] 3.14" }] });
+        assert!(text.render_script(&dropped_word.to_string()).is_none());
+
+        let fixture: Value =
+            serde_json::from_slice(include_bytes!("../../../fixtures/dubbing/listening.json"))
+                .unwrap();
+        for alignment in [rendered.as_str(), "3.14，Cafe\u{301}好！\n圖注。"] {
+            let mut reply = fixture.clone();
+            let n = alignment.chars().count();
+            reply["alignment"] = json!({
+                "characters": alignment.chars().collect::<Vec<_>>(),
+                "character_start_times_seconds": (0..n).map(|i| i as f64 / 100.0).collect::<Vec<_>>(),
+                "character_end_times_seconds": (1..=n).map(|i| i as f64 / 100.0).collect::<Vec<_>>(),
+            });
+            let spoken = parse_speech(
+                200,
+                &serde_json::to_vec(&reply).unwrap(),
+                passage(start, &blocks, true).unwrap(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                spoken.timeline.first(),
+                Some((start, Selection::new(1, 6..18).unwrap()))
+            );
+            let caption_at = alignment.chars().position(|c| c == '圖').unwrap() as f64 / 100.0;
+            assert_eq!(
+                spoken.timeline.at(caption_at),
+                Some((locator(1, 19), Selection::new(1, 19..22).unwrap()))
+            );
+        }
     }
 }

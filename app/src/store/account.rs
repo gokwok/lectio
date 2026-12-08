@@ -582,7 +582,9 @@ fn render(page: &AccountController) {
             }
         }),
     });
-    content.addArrangedSubview(&crate::dubbing::account_section(page, pages));
+    for section in crate::dubbing::account_sections(page, pages) {
+        content.addArrangedSubview(&section);
+    }
     if let Some(sign_out) = signed_in_footer {
         content.addArrangedSubview(&section("", &[sign_out], mtm));
     }

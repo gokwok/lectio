@@ -23,6 +23,7 @@ pub struct DubbingSettings {
     pub voice_name: Option<String>,
     /// 新配音默认用情景配音：文本模型先读懂前后文、写带语气标签的台本。关掉就照原文直接念。
     pub scene: bool,
+    pub scene_listening: bool,
 }
 
 pub const DEFAULT_VOICE_MODEL: &str = "eleven_v4";
@@ -377,18 +378,20 @@ pub fn segments(text: &str) -> Vec<Range<usize>> {
 }
 
 /// 去掉方括号里的语气标签。
-fn strip(text: &str) -> String {
-    let mut plain = String::new();
+pub(crate) fn untagged(text: &str) -> impl Iterator<Item = (usize, char)> {
     let mut depth = 0;
-    for character in text.chars() {
+    text.chars().enumerate().filter(move |&(_, character)| {
         match character {
             '[' => depth += 1,
             ']' if depth > 0 => depth -= 1,
-            _ if depth == 0 => plain.push(character),
-            _ => {}
+            _ => return depth == 0,
         }
-    }
-    plain
+        false
+    })
+}
+
+fn strip(text: &str) -> String {
+    untagged(text).map(|(_, character)| character).collect()
 }
 
 // 照 quiet.md 的配音导演提示（prototypes/ios/voice.rs），去掉了只配对话和翻译的部分：书只照原文念。
@@ -503,7 +506,13 @@ pub fn join(passage: &Passage, lines: &[String]) -> String {
     spoken
 }
 
-pub fn write_script(base: &str, key: &str, model: &str, user: &str) -> Result<String, Failure> {
+pub fn write_script(
+    base: &str,
+    key: &str,
+    model: &str,
+    user: &str,
+    timeout: Duration,
+) -> Result<String, Failure> {
     let base = text_base(base).ok_or(Failure::Malformed)?;
     let body = json!({
         "model": model,
@@ -514,7 +523,7 @@ pub fn write_script(base: &str, key: &str, model: &str, user: &str) -> Result<St
         "stream": false,
     });
     let (status, reply) = call(
-        agent(Duration::from_secs(120))
+        agent(timeout)
             .post(format!("{base}/chat/completions"))
             .header("authorization", format!("Bearer {key}"))
             .header("content-type", "application/json")

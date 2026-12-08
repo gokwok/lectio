@@ -43,6 +43,7 @@ struct Voice {
     key: String,
     id: String,
     model: String,
+    director: Option<crate::dubbing::ListeningDirector>,
 }
 
 struct Session {
@@ -264,6 +265,7 @@ impl Reader {
 
     fn start_listening(&mut self, at: Locator, cx: &mut Context<Self>) {
         let settings = crate::dubbing::stored_settings(&self.library_path);
+        let director = crate::dubbing::ListeningDirector::configured(&settings);
         let (Some(key), Some(id)) = (crate::dubbing::voice_key(), settings.voice_id) else {
             self.listening.state = Some(State::Setup(Some(at)));
             if std::mem::take(&mut self.listening.media) {
@@ -281,6 +283,7 @@ impl Reader {
                 key,
                 id,
                 model: settings.voice_model,
+                director,
             }),
             current: None,
             next: Next::Needed(Request { at, first: true }),
@@ -484,8 +487,15 @@ impl Reader {
         let count = self.chapters.len();
         let generation = self.listening.generation;
         let slot = RequestSlot(self.listening.request.clone());
+        let title = (voice.director.is_some()
+            && self
+                .library
+                .dubbing_settings()
+                .is_ok_and(|settings| settings.scene_listening))
+        .then(|| self.title.to_string());
         let work = cx.background_executor().spawn(async move {
             let _slot = slot;
+            let direction = voice.director.as_ref().zip(title.as_deref());
             let passage = {
                 let mut epub = epub.lock().map_err(|_| Failure::Malformed)?;
                 let mut passage = None;
@@ -500,18 +510,31 @@ impl Reader {
                             0
                         },
                     };
-                    passage = listening::passage(at, &blocks, request.first);
-                    if passage.is_some() {
+                    if let Some(text) = listening::passage(at, &blocks, request.first) {
+                        let prompt = direction.and_then(|(director, title)| {
+                            text.script_request(&blocks, title, &director.voice)
+                        });
+                        passage = Some((text, prompt));
                         break;
                     }
                 }
                 passage
             };
             passage
-                .map(|passage| {
+                .map(|(passage, prompt)| {
                     let next = passage.next;
-                    listening::speak(&voice.key, &voice.id, &voice.model, passage)
-                        .map(|spoken| (next, spoken))
+                    let performed = direction
+                        .zip(prompt.as_deref())
+                        .and_then(|((director, _), prompt)| director.write(prompt).ok())
+                        .and_then(|reply| passage.render_script(&reply));
+                    listening::speak(
+                        &voice.key,
+                        &voice.id,
+                        &voice.model,
+                        passage,
+                        performed.as_deref(),
+                    )
+                    .map(|spoken| (next, spoken))
                 })
                 .transpose()
         });
