@@ -364,6 +364,7 @@ impl Reader {
             dyn PlatformTextSystem,
         >,
         #[cfg(target_os = "ios")] listening_request: Arc<std::sync::atomic::AtomicBool>,
+        #[cfg(target_os = "ios")] foreground: bool,
         cx: &App,
     ) -> Result<Reader> {
         let epub_modified = path
@@ -503,7 +504,7 @@ impl Reader {
             #[cfg(target_os = "ios")]
             dubbing: None,
             #[cfg(target_os = "ios")]
-            listening: listening::Listening::new(listening_request),
+            listening: listening::Listening::new(listening_request, foreground),
         })
     }
 

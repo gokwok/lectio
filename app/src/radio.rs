@@ -12,7 +12,7 @@ use dispatch2::DispatchQueue;
 use gpui::{Context, Task};
 use lectio_core::radio::{self, Broadcast, Source, Station};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_av_foundation::{
     AVMetadataIdentifierIcyMetadataStreamTitle, AVPlayer, AVPlayerItem,
@@ -22,18 +22,9 @@ use objc2_av_foundation::{
     AVPlayerTimeControlStatus, AVTimedMetadataGroup,
 };
 use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
-use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue,
-    NSString, NSURL,
+    NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL,
 };
-use objc2_media_player::{
-    MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork, MPMediaItemPropertyTitle,
-    MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyIsLiveStream,
-    MPNowPlayingInfoPropertyPlaybackRate, MPRemoteCommand, MPRemoteCommandCenter,
-    MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
-};
-use objc2_ui_kit::UIImage;
 use rand::seq::SliceRandom;
 use url::Url;
 
@@ -101,7 +92,6 @@ pub struct Radio {
     relay: Option<LiveRelay>,
     websdr: Option<websdr::Playback>,
     broadcast: Option<Broadcast>,
-    commands: Vec<(Retained<MPRemoteCommand>, Retained<AnyObject>)>,
     clock: Option<Task<()>>,
     #[cfg(debug_assertions)]
     last_log: Option<(Instant, String)>,
@@ -127,7 +117,6 @@ impl Radio {
             relay: None,
             websdr: None,
             broadcast: None,
-            commands: Vec::new(),
             clock: None,
             #[cfg(debug_assertions)]
             last_log: None,
@@ -195,9 +184,6 @@ impl Radio {
         } else {
             self.apply_playback();
         }
-        if self.commands.is_empty() {
-            self.register_commands();
-        }
         self.start_clock(cx);
     }
 
@@ -250,12 +236,6 @@ impl Radio {
         self.last_url = None;
         self.broadcast = None;
         self.clock = None;
-        unsafe {
-            for (command, token) in self.commands.drain(..) {
-                command.removeTarget(Some(&token));
-            }
-            MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(None);
-        }
     }
 
     fn clear_item(&mut self) {
@@ -535,92 +515,25 @@ impl Radio {
         }
     }
 
-    fn register_commands(&mut self) {
-        unsafe {
-            let center = MPRemoteCommandCenter::sharedCommandCenter();
-            for (command, playing) in [
-                (center.playCommand(), Some(true)),
-                (center.pauseCommand(), Some(false)),
-                (center.stopCommand(), Some(false)),
-                (center.togglePlayPauseCommand(), None),
-            ] {
-                let handler = RcBlock::new(move |_: NonNull<MPRemoteCommandEvent>| {
-                    DispatchQueue::main().exec_async(move || {
-                        emit(playing.map_or(Event::Toggle, Event::SetPlaying));
-                    });
-                    MPRemoteCommandHandlerStatus::Success
-                });
-                command.setEnabled(true);
-                let token = command.addTargetWithHandler(&handler);
-                self.commands.push((command, token));
-            }
-        }
-    }
-
-    pub fn update_now_playing(&self) {
+    pub fn update_now_playing(&self, now_playing: &mut crate::now_playing::NowPlaying) {
         let Some(snapshot) = &self.snapshot else {
+            now_playing.clear();
             return;
         };
-        unsafe {
-            let center = MPNowPlayingInfoCenter::defaultCenter();
-            if snapshot.status == Status::Interrupted {
-                center.setNowPlayingInfo(None);
-                return;
-            }
-            let title = NSString::from_str(&tr(snapshot.station.name));
-            let rate = NSNumber::new_f64(if snapshot.status == Status::Playing {
-                1.0
-            } else {
-                0.0
-            });
-            let live = NSNumber::new_bool(!self.is_archive());
-            let mut keys = vec![
-                MPMediaItemPropertyTitle,
-                MPNowPlayingInfoPropertyPlaybackRate,
-                MPNowPlayingInfoPropertyIsLiveStream,
-            ];
-            let mut values: Vec<Retained<AnyObject>> = vec![title.into(), rate.into(), live.into()];
-            if let Some(song) = &snapshot.title {
-                keys.push(MPMediaItemPropertyArtist);
-                values.push(NSString::from_str(song).into());
-            }
-            // MPMediaItemArtwork 的 iOS 构造在 objc2 里只给了 macOS，按类名发消息。
-            // 系统可能在别的线程按尺寸要图，块里一直持有这张图，返回的指针就一直有效。
-            if let Some(image) = cover::cover_still(snapshot.station)
-                && let Some(class) = AnyClass::get(c"MPMediaItemArtwork")
-            {
-                let size = image.size();
-                let hand = image.clone();
-                let request = RcBlock::new(move |_: CGSize| -> *mut UIImage {
-                    Retained::as_ptr(&hand).cast_mut()
-                });
-                let artwork: Option<Retained<AnyObject>> = msg_send![
-                    msg_send![class, alloc],
-                    initWithBoundsSize: size,
-                    requestHandler: &*request
-                ];
-                if let Some(artwork) = artwork {
-                    keys.push(MPMediaItemPropertyArtwork);
-                    values.push(artwork);
-                }
-            }
-            let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
-            center.setNowPlayingInfo(Some(&NSDictionary::from_slices(&keys, &values)));
-        }
+        now_playing.show(
+            crate::now_playing::Source::Radio(snapshot.station.id),
+            &tr(snapshot.station.name),
+            snapshot.title.as_deref(),
+            (snapshot.status != Status::Interrupted).then_some(snapshot.status == Status::Playing),
+            !self.is_archive(),
+            || cover::cover_still(snapshot.station),
+        );
     }
 }
 
 impl Drop for Radio {
     fn drop(&mut self) {
         self.clear_item();
-        unsafe {
-            for (command, token) in &self.commands {
-                command.removeTarget(Some(token));
-            }
-            if self.snapshot.is_some() {
-                MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(None);
-            }
-        }
     }
 }
 

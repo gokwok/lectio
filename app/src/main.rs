@@ -18,6 +18,8 @@ mod ios;
 mod localization;
 #[cfg(target_os = "ios")]
 mod native;
+#[cfg(target_os = "ios")]
+mod now_playing;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod pdf;
 #[cfg(target_os = "ios")]

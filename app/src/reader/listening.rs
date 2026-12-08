@@ -1,8 +1,11 @@
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use gpui::{Context, Task};
 use lectio_core::dubbing::Failure;
 use lectio_core::flow::{Locator, load_chapter};
@@ -11,7 +14,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class};
 use objc2_avf_audio::{AVAudioPlayer, AVAudioPlayerDelegate};
-use objc2_foundation::{NSData, NSError};
+use objc2_foundation::{NSData, NSError, NSString};
+use objc2_ui_kit::{UIApplication, UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
 
 use super::Reader;
 use crate::native::listening::{Command, Status};
@@ -23,6 +27,10 @@ pub(super) struct Listening {
     clock: Option<Task<()>>,
     request: Arc<AtomicBool>,
     generation: u64,
+    foreground: bool,
+    background_position: Option<Locator>,
+    background_task: Option<BackgroundTask>,
+    media: bool,
 }
 
 enum State {
@@ -42,7 +50,6 @@ struct Session {
     current: Option<Segment>,
     next: Next,
     paused: bool,
-    owns_audio: bool,
     heard: Option<Locator>,
     activity: Instant,
 }
@@ -73,7 +80,7 @@ struct Segment {
     request: Request,
     next: Locator,
     audio: Retained<AVAudioPlayer>,
-    delegate: Retained<Completion>,
+    delegate: Retained<ListeningCompletion>,
     timeline: Timeline,
     playback: Playback,
 }
@@ -81,20 +88,23 @@ struct Segment {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Option<bool>>]
-    struct Completion;
+    #[ivars = AtomicU8]
+    struct ListeningCompletion;
 
-    unsafe impl NSObjectProtocol for Completion {}
+    unsafe impl NSObjectProtocol for ListeningCompletion {}
 
-    unsafe impl AVAudioPlayerDelegate for Completion {
+    unsafe impl AVAudioPlayerDelegate for ListeningCompletion {
         #[unsafe(method(audioPlayerDidFinishPlaying:successfully:))]
         fn finished(&self, _: &AVAudioPlayer, finished: bool) {
-            self.ivars().set(Some(finished));
+            self.ivars()
+                .store(if finished { 1 } else { 2 }, Ordering::Release);
+            DispatchQueue::main().exec_async(|| tabs::emit(ShellEvent::AdvanceListening));
         }
 
         #[unsafe(method(audioPlayerDecodeErrorDidOccur:error:))]
         fn decode_error(&self, _: &AVAudioPlayer, _: Option<&NSError>) {
-            self.ivars().set(Some(false));
+            self.ivars().store(2, Ordering::Release);
+            DispatchQueue::main().exec_async(|| tabs::emit(ShellEvent::AdvanceListening));
         }
     }
 );
@@ -105,9 +115,9 @@ impl Segment {
         let data = NSData::with_bytes(&spoken.audio);
         let audio =
             unsafe { AVAudioPlayer::initWithData_error(AVAudioPlayer::alloc(), &data) }.ok()?;
-        let delegate: Retained<Completion> = unsafe {
+        let delegate: Retained<ListeningCompletion> = unsafe {
             objc2::msg_send![
-                super(Completion::alloc(mtm).set_ivars(Cell::new(None))),
+                super(ListeningCompletion::alloc(mtm).set_ivars(AtomicU8::new(0))),
                 init
             ]
         };
@@ -133,12 +143,16 @@ impl Drop for Segment {
 }
 
 impl Listening {
-    pub(super) fn new(request: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(request: Arc<AtomicBool>, foreground: bool) -> Self {
         Self {
             state: None,
             clock: None,
             request,
             generation: 0,
+            foreground,
+            background_position: None,
+            background_task: None,
+            media: false,
         }
     }
 
@@ -252,6 +266,9 @@ impl Reader {
         let settings = crate::dubbing::stored_settings(&self.library_path);
         let (Some(key), Some(id)) = (crate::dubbing::voice_key(), settings.voice_id) else {
             self.listening.state = Some(State::Setup(Some(at)));
+            if std::mem::take(&mut self.listening.media) {
+                tabs::emit(ShellEvent::ListeningChanged);
+            }
             return;
         };
         self.dubbing = None;
@@ -268,7 +285,6 @@ impl Reader {
             current: None,
             next: Next::Needed(Request { at, first: true }),
             paused: false,
-            owns_audio: false,
             heard: None,
             activity: Instant::now(),
         })));
@@ -282,8 +298,9 @@ impl Reader {
             return;
         }
         self.listening.clock = Some(cx.spawn(async move |reader, cx| {
+            let mut delay = Duration::from_millis(35);
             loop {
-                cx.background_executor().timer(Duration::from_millis(35)).await;
+                cx.background_executor().timer(delay).await;
                 let keep = reader.update(cx, |reader, cx| {
                     reader.drive_listening(cx);
                     let keep = matches!(
@@ -294,6 +311,7 @@ impl Reader {
                     if !keep {
                         reader.listening.clock = None;
                     }
+                    delay = Duration::from_millis(if reader.listening.foreground { 35 } else { 250 });
                     keep
                 });
                 if !matches!(keep, Ok(true)) {
@@ -303,7 +321,7 @@ impl Reader {
         }));
     }
 
-    fn drive_listening(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn drive_listening(&mut self, cx: &mut Context<Self>) {
         let Some(State::Active(session)) = self.listening.state.as_ref() else {
             return;
         };
@@ -315,14 +333,20 @@ impl Reader {
             return;
         };
         let mut changed = false;
-        let interacting =
-            self.turn.drag.is_some() || self.scrub_page.is_some() || self.curl_in_flight();
-        let changing_layout = self.shown_generation != self.generation || self.restyle.is_some();
+        let foreground = self.listening.foreground;
+        let interacting = foreground
+            && (self.turn.drag.is_some() || self.scrub_page.is_some() || self.curl_in_flight());
+        let changing_layout =
+            foreground && (self.shown_generation != self.generation || self.restyle.is_some());
 
         if let Some(segment) = session.current.as_mut()
             && segment.playback == Playback::Playing
         {
-            let completed = segment.delegate.ivars().take();
+            let completed = match segment.delegate.ivars().swap(0, Ordering::AcqRel) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
             let seconds = unsafe { segment.audio.currentTime() };
             let spoken = if completed == Some(true) {
                 segment.timeline.last()
@@ -331,12 +355,19 @@ impl Reader {
             };
             if let Some((at, sentence)) = spoken {
                 session.heard = Some(at);
+                if !foreground {
+                    self.listening.background_position = Some(at);
+                    if completed == Some(true) {
+                        self.save_listening_position(Some(at));
+                    }
+                }
                 let span = Some((sentence.spine_index(), sentence.range()));
                 if self.following != span {
                     self.following = span;
                     changed = true;
                 }
-                if !interacting
+                if foreground
+                    && !interacting
                     && !changing_layout
                     && self.pages(at.spine_index).is_some()
                     && !self.listening_visible(at)
@@ -358,7 +389,8 @@ impl Reader {
                     self.save_listening_position(session.heard);
                 }
                 None if changing_layout
-                    || spoken.is_some_and(|(at, _)| self.pages(at.spine_index).is_none()) =>
+                    || foreground
+                        && spoken.is_some_and(|(at, _)| self.pages(at.spine_index).is_none()) =>
                 {
                     unsafe { segment.audio.pause() };
                     segment.playback = Playback::Paused;
@@ -391,7 +423,7 @@ impl Reader {
                 .timeline
                 .at(unsafe { segment.audio.currentTime() })
                 .or_else(|| segment.timeline.first())
-            && self.pages(at.spine_index).is_some()
+            && (!foreground || self.pages(at.spine_index).is_some())
         {
             segment.playback = Playback::Starting;
             tabs::emit(ShellEvent::PlayListening(segment.audio.clone()));
@@ -415,24 +447,34 @@ impl Reader {
             cx.notify();
             return;
         }
-        if (session.paused
-            || (session.current.is_none() && matches!(session.next, Next::Failed(..))))
-            && std::mem::take(&mut session.owns_audio)
+        if !foreground
+            && session.current.is_none()
+            && self
+                .listening
+                .background_task
+                .as_ref()
+                .is_some_and(|task| task.active.get().is_none())
         {
-            tabs::emit(ShellEvent::ListeningReleased);
+            session.paused = true;
+            self.save_listening_position(session.heard);
         }
-        if session.current.is_none() && matches!(session.next, Next::Failed(_, Status::InvalidKey))
+        if session.current.is_none()
+            && let Next::Failed(request, Status::InvalidKey) = session.next
         {
-            let Next::Failed(request, _) = session.next else {
-                unreachable!()
-            };
             self.save_listening_position(session.heard);
             self.listening.state = Some(State::Setup(Some(request.at)));
             self.following = None;
+            self.listening.media = false;
+            tabs::emit(ShellEvent::ListeningChanged);
         } else {
             self.listening.state = Some(State::Active(session));
         }
-        if changed || self.listening.status() != previous {
+        self.update_listening_background_task();
+        let status_changed = self.listening.status() != previous;
+        if status_changed && self.listening.media {
+            tabs::emit(ShellEvent::ListeningChanged);
+        }
+        if foreground && (changed || status_changed) {
             cx.notify();
         }
     }
@@ -504,8 +546,10 @@ impl Reader {
                 && std::ptr::eq(&*segment.audio, audio)))
     }
 
-    pub(crate) fn owns_listening_audio(&self) -> bool {
-        matches!(&self.listening.state, Some(State::Active(session)) if session.owns_audio)
+    pub(crate) fn listening_media(&self) -> Option<bool> {
+        self.listening
+            .media
+            .then(|| self.listening.status() == Some(Status::Playing))
     }
 
     pub(crate) fn play_listening(&mut self, audio: &AVAudioPlayer, cx: &mut Context<Self>) {
@@ -521,7 +565,7 @@ impl Reader {
         crate::dubbing::activate_audio_session();
         if unsafe { audio.play() } {
             segment.playback = Playback::Playing;
-            session.owns_audio = true;
+            self.listening.media = true;
         } else {
             session.next = Next::Failed(segment.request, Status::PlaybackError);
             session.current = None;
@@ -530,7 +574,7 @@ impl Reader {
         cx.notify();
     }
 
-    pub(crate) fn pause_listening(&mut self) {
+    fn pause_listening(&mut self) {
         let Some(State::Active(session)) = self.listening.state.as_mut() else {
             return;
         };
@@ -552,8 +596,9 @@ impl Reader {
                 segment.playback = Playback::Paused;
             }
         }
-        if std::mem::take(&mut session.owns_audio) {
-            tabs::emit(ShellEvent::ListeningReleased);
+        self.listening.background_task = None;
+        if self.listening.media {
+            tabs::emit(ShellEvent::ListeningChanged);
         }
         self.save_listening_position(self.listening.anchor());
     }
@@ -567,6 +612,9 @@ impl Reader {
             } else {
                 State::At(at)
             });
+            if self.listening.media {
+                tabs::emit(ShellEvent::ListeningChanged);
+            }
         }
     }
 
@@ -588,32 +636,152 @@ impl Reader {
                 .map(|(at, _)| at)
                 .or(session.heard);
             self.save_listening_position(heard);
-            if session.owns_audio {
-                tabs::emit(ShellEvent::ListeningReleased);
-            }
         }
         self.discard_listening();
+        if std::mem::take(&mut self.listening.media) {
+            tabs::emit(ShellEvent::ListeningChanged);
+        }
         crate::native::listening::close();
     }
 
     fn discard_listening(&mut self) {
-        if let Some(State::Active(session)) = self.listening.state.take()
-            && session.owns_audio
-        {
-            tabs::emit(ShellEvent::ListeningReleased);
-        }
+        self.listening.state = None;
+        self.listening.background_task = None;
         self.listening.generation += 1;
         self.following = None;
     }
 
     fn save_listening_position(&mut self, at: Option<Locator>) {
         if let Some(at) = at {
-            if self.listening_visible(at) {
+            if !self.listening.foreground {
+                self.listening.background_position = Some(at);
+                self.anchor = at;
+                self.save_progress();
+            } else if self.listening_visible(at) {
                 self.anchor = at;
                 self.save_progress();
             } else if self.pages(at.spine_index).is_some() {
                 self.relocate(at);
             }
+        }
+    }
+
+    pub(crate) fn listening_remote(
+        &mut self,
+        command: crate::now_playing::Command,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::now_playing::Command as Remote;
+        if !self.listening.media {
+            return;
+        }
+        let command = match command {
+            Remote::Play if self.listening.status() == Some(Status::Playing) => return,
+            Remote::Play => Command::Play,
+            Remote::Pause => Command::Pause,
+            Remote::Stop => Command::Stop,
+            Remote::Toggle
+                if matches!(
+                    self.listening.status(),
+                    Some(Status::Playing | Status::Preparing | Status::Buffering)
+                ) =>
+            {
+                Command::Pause
+            }
+            Remote::Toggle => Command::Play,
+        };
+        self.listening_command(command, cx);
+    }
+
+    pub(crate) fn listening_foreground(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.listening.foreground == active {
+            return;
+        }
+        self.listening.foreground = active;
+        if !active {
+            self.save_listening_position(self.listening.anchor());
+        }
+        if active && let Some(at) = self.listening.background_position.take() {
+            self.relocate(at);
+            cx.notify();
+        }
+        self.update_listening_background_task();
+        self.drive_listening(cx);
+    }
+
+    fn update_listening_background_task(&mut self) {
+        // 已有音频交给系统的后台音频模式。只为正在等待的合成和片段切换延长执行时间。
+        let needs_time = !self.listening.foreground
+            && matches!(
+                &self.listening.state,
+                Some(State::Active(session)) if !session.paused
+                    && !matches!(session.next, Next::Failed(..))
+                    && (!session.current.as_ref().is_some_and(|segment| segment.playback == Playback::Playing)
+                        || matches!(session.next, Next::Needed(_) | Next::Loading(_)))
+            );
+        if !needs_time {
+            self.listening.background_task = None;
+        } else if self.listening.background_task.is_none() {
+            self.listening.background_task = BackgroundTask::begin();
+        }
+    }
+
+    pub(crate) fn listening_background_expired(
+        &mut self,
+        id: UIBackgroundTaskIdentifier,
+        cx: &mut Context<Self>,
+    ) {
+        if self.listening.foreground
+            || self
+                .listening
+                .background_task
+                .as_ref()
+                .is_none_or(|task| task.id != id)
+        {
+            return;
+        }
+        if self.listening_media() != Some(true) {
+            self.pause_listening();
+            cx.notify();
+        }
+    }
+}
+
+struct BackgroundTask {
+    id: UIBackgroundTaskIdentifier,
+    active: Rc<Cell<Option<UIBackgroundTaskIdentifier>>>,
+}
+
+impl BackgroundTask {
+    fn begin() -> Option<Self> {
+        let mtm = MainThreadMarker::new()?;
+        let app = UIApplication::sharedApplication(mtm);
+        let active = Rc::new(Cell::new(None));
+        let expiration = RcBlock::new({
+            let active = active.clone();
+            let app = app.clone();
+            move || {
+                if let Some(id) = active.take() {
+                    app.endBackgroundTask(id);
+                    tabs::emit(ShellEvent::ListeningBackgroundExpired(id));
+                }
+            }
+        });
+        let id = app.beginBackgroundTaskWithName_expirationHandler(
+            Some(&NSString::from_str("Lectio listening synthesis")),
+            Some(&expiration),
+        );
+        if id != unsafe { UIBackgroundTaskInvalid } {
+            active.set(Some(id));
+        }
+        Some(Self { id, active })
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        if let (Some(id), Some(mtm)) = (self.active.take(), MainThreadMarker::new()) {
+            UIApplication::sharedApplication(mtm).endBackgroundTask(id);
         }
     }
 }

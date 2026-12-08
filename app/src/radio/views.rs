@@ -945,6 +945,56 @@ impl Views {
             true,
             Some(&completion),
         );
+        // PROBE-BEGIN
+        {
+            let watched = player.clone();
+            let ticks = Rc::new(Cell::new(0u32));
+            let started = std::time::Instant::now();
+            let tick = RcBlock::new(move |timer: NonNull<objc2::runtime::AnyObject>| {
+                let count = ticks.get() + 1;
+                ticks.set(count);
+                let window = |view: &UIView| {
+                    let frame = view.convertRect_toView(view.bounds(), None);
+                    (frame.origin.y + frame.size.height / 2.0, frame.origin.x)
+                };
+                let slider = watched
+                    .volume_view
+                    .subviews()
+                    .iter()
+                    .find_map(|view| view.downcast::<UISlider>().ok())
+                    .map(|slider| {
+                        let track = slider.trackRectForBounds(slider.bounds());
+                        let mid = slider.convertPoint_toView(
+                            CGPoint::new(0.0, track.origin.y + track.size.height / 2.0),
+                            None,
+                        );
+                        (mid.y, slider.frame().origin.y)
+                    });
+                let line = format!(
+                    "{:>4}ms left={:?} right={:?} ty={:.1} volume={:?} track={:?}\n",
+                    started.elapsed().as_millis(),
+                    window(&watched.speakers[0]),
+                    window(&watched.speakers[1]),
+                    watched.speakers[0].transform().ty,
+                    window(&watched.volume_view),
+                    slider
+                );
+                let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join("Documents/probe.log");
+                let mut log = std::fs::read_to_string(&path).unwrap_or_default();
+                log.push_str(&line);
+                let _ = std::fs::write(path, log);
+                if count >= 90 {
+                    let _: () = unsafe { msg_send![timer.as_ptr(), invalidate] };
+                }
+            });
+            if let Some(class) = objc2::runtime::AnyClass::get(c"NSTimer") {
+                let _: *mut objc2::runtime::AnyObject = unsafe {
+                    msg_send![class, scheduledTimerWithTimeInterval: 1.0f64 / 60.0, repeats: true, block: &*tick]
+                };
+            }
+        }
+        // PROBE-END
         *sheet = Some(player);
     }
 }

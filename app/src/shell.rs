@@ -108,7 +108,13 @@ pub enum ShellEvent {
     #[cfg(target_os = "ios")]
     PlayListening(objc2::rc::Retained<objc2_avf_audio::AVAudioPlayer>),
     #[cfg(target_os = "ios")]
-    ListeningReleased,
+    ListeningChanged,
+    #[cfg(target_os = "ios")]
+    AdvanceListening,
+    #[cfg(target_os = "ios")]
+    ListeningBackgroundExpired(objc2_ui_kit::UIBackgroundTaskIdentifier),
+    #[cfg(target_os = "ios")]
+    MediaCommand(u64, crate::now_playing::Command),
 }
 
 const READING_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -126,12 +132,21 @@ enum OpenReader {
     Epub {
         view: Entity<Reader>,
         _closed: Subscription,
+        #[cfg(target_os = "ios")]
+        media: BookMedia,
     },
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     Pdf {
         view: Entity<PdfReader>,
         _closed: Subscription,
     },
+}
+
+#[cfg(target_os = "ios")]
+struct BookMedia {
+    title: String,
+    author: Option<String>,
+    cover: Option<PathBuf>,
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -159,6 +174,8 @@ pub struct Shell {
     protected_import: Option<String>,
     #[cfg(target_os = "ios")]
     radio: crate::radio::Radio,
+    #[cfg(target_os = "ios")]
+    now_playing: crate::now_playing::NowPlaying,
     #[cfg(target_os = "ios")]
     listening_request: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -208,6 +225,8 @@ impl Shell {
                 objc2::MainThreadMarker::new().expect("UIKit main thread"),
             ),
             #[cfg(target_os = "ios")]
+            now_playing: crate::now_playing::NowPlaying::new(),
+            #[cfg(target_os = "ios")]
             listening_request: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         shell.import(imports, cx);
@@ -254,6 +273,9 @@ impl Shell {
                     self.radio.set_dubbing(crate::dubbing::is_playing());
                 }
                 self.radio.handle(event, cx);
+                if self.now_playing.is_book() && plays {
+                    self.sync_reader_audio(cx);
+                }
                 self.radio_updated(before.as_ref());
                 if before.is_some() && self.radio.snapshot().is_none() {
                     crate::tabs::close_radio();
@@ -286,7 +308,7 @@ impl Shell {
                 return;
             }
             #[cfg(target_os = "ios")]
-            ShellEvent::DubChanged | ShellEvent::ListeningReleased => {
+            ShellEvent::DubChanged | ShellEvent::ListeningChanged => {
                 let before = self.radio.snapshot().cloned();
                 self.sync_reader_audio(cx);
                 self.radio_updated(before.as_ref());
@@ -300,13 +322,6 @@ impl Shell {
                 if !view.read(cx).can_start_listening(&audio) {
                     return;
                 }
-                if !self.foreground {
-                    view.update(cx, |reader, cx| {
-                        reader.pause_listening();
-                        cx.notify();
-                    });
-                    return;
-                }
                 let before = self.radio.snapshot().cloned();
                 self.radio.set_dubbing(true);
                 crate::dubbing::stop_preview();
@@ -314,6 +329,42 @@ impl Shell {
                 view.update(cx, |reader, cx| reader.play_listening(&audio, cx));
                 self.sync_reader_audio(cx);
                 self.radio_updated(before.as_ref());
+                return;
+            }
+            #[cfg(target_os = "ios")]
+            ShellEvent::AdvanceListening => {
+                if let Some(view) = self.epub_reader().cloned() {
+                    view.update(cx, |reader, cx| reader.drive_listening(cx));
+                }
+                return;
+            }
+            #[cfg(target_os = "ios")]
+            ShellEvent::ListeningBackgroundExpired(id) => {
+                if let Some(view) = self.epub_reader().cloned() {
+                    view.update(cx, |reader, cx| reader.listening_background_expired(id, cx));
+                }
+                return;
+            }
+            #[cfg(target_os = "ios")]
+            ShellEvent::MediaCommand(generation, command) => {
+                use crate::now_playing::{Command, Source};
+                match self.now_playing.command_source(generation) {
+                    Some(Source::Book(_)) => {
+                        if let Some(view) = self.epub_reader().cloned() {
+                            view.update(cx, |reader, cx| reader.listening_remote(command, cx));
+                        }
+                    }
+                    Some(Source::Radio(_)) => {
+                        use crate::radio::Event;
+                        let event = match command {
+                            Command::Play => Event::SetPlaying(true),
+                            Command::Pause | Command::Stop => Event::SetPlaying(false),
+                            Command::Toggle => Event::Toggle,
+                        };
+                        self.on_native(ShellEvent::Radio(event), cx);
+                    }
+                    None => {}
+                }
                 return;
             }
             ShellEvent::SelectTab(tab) => {
@@ -399,16 +450,13 @@ impl Shell {
             ShellEvent::SetReadingGoals(settings) => self.library.save_reading_goals(settings),
             ShellEvent::Foreground(active) => {
                 self.foreground = active;
+                #[cfg(target_os = "ios")]
+                if let Some(view) = self.epub_reader().cloned() {
+                    view.update(cx, |reader, cx| reader.listening_foreground(active, cx));
+                }
                 if active {
                     self.reading_activity(cx);
                 } else {
-                    #[cfg(target_os = "ios")]
-                    if let Some(view) = self.epub_reader().cloned() {
-                        view.update(cx, |reader, cx| {
-                            reader.pause_listening();
-                            cx.notify();
-                        });
-                    }
                     self.checkpoint_reading(Instant::now(), true);
                     #[cfg(target_os = "ios")]
                     if self.reader.is_some() {
@@ -480,13 +528,15 @@ impl Shell {
     }
 
     #[cfg(target_os = "ios")]
-    fn radio_updated(&self, before: Option<&crate::radio::Snapshot>) {
+    fn radio_updated(&mut self, before: Option<&crate::radio::Snapshot>) {
+        if self.radio.snapshot() != before && !self.now_playing.is_book() {
+            self.radio.update_now_playing(&mut self.now_playing);
+        }
         if let Some(snapshot) = self
             .radio
             .snapshot()
             .filter(|snapshot| Some(*snapshot) != before)
         {
-            self.radio.update_now_playing();
             crate::tabs::update_radio(snapshot);
         }
     }
@@ -614,6 +664,8 @@ impl Shell {
         }
         self.reader = Some(reader);
         self.state.open_book = Some(book.id);
+        #[cfg(target_os = "ios")]
+        self.sync_reader_audio(cx);
         self.reading_activity(cx);
         if let Err(error) = self.save_state() {
             eprintln!("lectio: {error:#}");
@@ -660,6 +712,8 @@ impl Shell {
             self.text_system.clone(),
             #[cfg(target_os = "ios")]
             self.listening_request.clone(),
+            #[cfg(target_os = "ios")]
+            self.foreground,
             cx,
         )?;
         #[cfg_attr(not(target_os = "ios"), expect(unused_variables))]
@@ -682,6 +736,12 @@ impl Shell {
         Ok(OpenReader::Epub {
             view,
             _closed: closed,
+            #[cfg(target_os = "ios")]
+            media: BookMedia {
+                title: book.title.clone(),
+                author: book.author.clone(),
+                cover: book.cover.clone(),
+            },
         })
     }
 
@@ -695,17 +755,32 @@ impl Shell {
 
     #[cfg(target_os = "ios")]
     fn sync_reader_audio(&mut self, cx: &Context<Self>) {
-        let listening = self
-            .epub_reader()
-            .is_some_and(|view| view.read(cx).owns_listening_audio());
-        self.radio
-            .set_dubbing(listening || crate::dubbing::is_playing());
+        if let Some(OpenReader::Epub { view, media, .. }) = &self.reader
+            && let Some(playing) = view.read(cx).listening_media()
+        {
+            self.radio.set_dubbing(true);
+            self.now_playing.show(
+                crate::now_playing::Source::Book(view.entity_id()),
+                &media.title,
+                media.author.as_deref(),
+                Some(playing),
+                false,
+                || media.cover.as_ref().and_then(crate::shelf::cover_image),
+            );
+        } else {
+            self.radio.set_dubbing(crate::dubbing::is_playing());
+            if self.now_playing.is_book() {
+                self.radio.update_now_playing(&mut self.now_playing);
+            }
+        }
     }
 
     fn close_book(&mut self, cx: &mut Context<Self>) {
         self.checkpoint_reading(Instant::now(), true);
         self.reader = None;
         self.state.open_book = None;
+        #[cfg(target_os = "ios")]
+        self.sync_reader_audio(cx);
         if let Err(error) = self.save_state() {
             eprintln!("lectio: {error:#}");
         }
