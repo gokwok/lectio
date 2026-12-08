@@ -110,6 +110,19 @@ pub struct Download {
     pub extension: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: Option<u64>,
+}
+
+impl DownloadProgress {
+    pub fn percent(self) -> Option<u8> {
+        let total = self.total.filter(|&total| total > 0)?;
+        Some((u128::from(self.received.min(total)) * 100 / u128::from(total)) as u8)
+    }
+}
+
 impl SearchPage {
     pub fn from_json(body: &[u8]) -> Result<Self> {
         decode_response(body, StatusCode::OK)
@@ -232,7 +245,13 @@ pub fn similar_books(
     eapi_books(domain, session, &format!("{path}/similar"))
 }
 
-pub fn download(domain: &str, session: &Session, id: u64, hash: &str) -> Result<Download> {
+pub fn download(
+    domain: &str,
+    session: &Session,
+    id: u64,
+    hash: &str,
+    progress: impl FnMut(DownloadProgress),
+) -> Result<Download> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct FileLink {
@@ -281,6 +300,7 @@ pub fn download(domain: &str, session: &Session, id: u64, hash: &str) -> Result<
         );
         let mut request = agent
             .get(url.as_str())
+            .header(header::ACCEPT_ENCODING, "identity")
             .header(header::REFERER, origin.as_str());
         // Same-origin links can require the session cookie. A signed CDN URL carries its own access.
         if url.origin() == origin.origin() {
@@ -318,11 +338,8 @@ pub fn download(domain: &str, session: &Session, id: u64, hash: &str) -> Result<
             .and_then(|extension| extension.to_str())
             .filter(|extension| !extension.is_empty())
             .map(str::to_ascii_lowercase);
-        let mut bytes = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .read_to_end(&mut bytes)
+        let total = response.body().content_length();
+        let bytes = read_download(response.body_mut().as_reader(), total, progress)
             .context("read Z-Library download")?;
         ensure!(!bytes.is_empty(), "Z-Library returned an empty file");
         return Ok(Download {
@@ -332,6 +349,30 @@ pub fn download(domain: &str, session: &Session, id: u64, hash: &str) -> Result<
         });
     }
     bail!("too many Z-Library download redirects")
+}
+
+pub fn read_download(
+    mut reader: impl Read,
+    total: Option<u64>,
+    mut progress: impl FnMut(DownloadProgress),
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 32 * 1024];
+    progress(DownloadProgress { received: 0, total });
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        bytes.extend_from_slice(&buffer[..count]);
+        progress(DownloadProgress {
+            received: bytes.len() as u64,
+            total,
+        });
+    }
+    Ok(bytes)
 }
 
 pub fn profile(domain: &str, session: &Session) -> Result<Account> {

@@ -2,26 +2,30 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use block2::RcBlock;
 use gpui::{BackgroundExecutor, ForegroundExecutor};
 use lectio_core::library::{Book, StoreEdition};
 use lectio_core::store::{self, BookSummary, Session};
 use objc2::rc::{Retained, Weak};
-use objc2::{MainThreadMarker, MainThreadOnly, Message};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGInterpolationQuality,
+    CGInterpolationQuality, CGLineCap,
 };
 use objc2_foundation::{NSArray, NSCache, NSData, NSDictionary, NSString};
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSLayoutConstraint, NSObjectUIAccessibility,
     UIActivityIndicatorView, UIActivityIndicatorViewStyle, UIAlertAction, UIAlertActionStyle,
-    UIAlertController, UIAlertControllerStyle, UIBarButtonItem, UIButton, UIButtonConfiguration,
-    UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont, UIFontWeightBold,
-    UIFontWeightRegular, UIFontWeightSemibold, UIImage, UIImageView, UILabel,
+    UIAlertController, UIAlertControllerStyle, UIBarButtonItem, UIBezierPath, UIButton,
+    UIButtonConfiguration, UIColor, UIControlContentHorizontalAlignment, UIControlEvents, UIFont,
+    UIFontWeightBold, UIFontWeightRegular, UIFontWeightSemibold, UIGraphicsImageRenderer,
+    UIGraphicsImageRendererContext, UIImage, UIImageRenderingMode, UIImageView, UILabel,
     UILayoutConstraintAxis, UINavigationController, UINavigationItemBackButtonDisplayMode,
     UINavigationItemLargeTitleDisplayMode, UIScrollView, UIScrollViewKeyboardDismissMode,
     UIStackView, UIStackViewAlignment, UIView, UIViewContentMode, UIViewController,
@@ -71,7 +75,7 @@ pub(crate) struct Store {
     signing_in: Cell<bool>,
     account_observers: RefCell<Vec<AccountObserver>>,
     catalog: catalog::Catalog,
-    downloads: RefCell<HashMap<StoreEdition, Weak<UIViewController>>>,
+    downloads: RefCell<HashMap<StoreEdition, ActiveDownload>>,
     library_books: RefCell<HashMap<StoreEdition, String>>,
     download_buttons: RefCell<HashMap<StoreEdition, Vec<DownloadButton>>>,
     covers: Retained<NSCache<NSString, UIImage>>,
@@ -90,8 +94,33 @@ struct AccountObserver {
 
 struct DownloadButton {
     button: Weak<UIButton>,
-    compact: bool,
+    style: DownloadButtonStyle,
     supported: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadButtonStyle {
+    Compact,
+    Large,
+    Cloud,
+}
+
+struct ActiveDownload {
+    owner: Weak<UIViewController>,
+    progress: Arc<Mutex<TransferProgress>>,
+    phase: DownloadPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferProgress {
+    Percent(u8),
+    Kilobytes(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadPhase {
+    Transferring(TransferProgress),
+    Importing,
 }
 
 enum DownloadFailure {
@@ -99,6 +128,41 @@ enum DownloadFailure {
     Staging,
     Import,
     DrmProtected,
+}
+
+fn download_ring(size: f64, percent: u8) -> Retained<UIImage> {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    let renderer = UIGraphicsImageRenderer::initWithSize(
+        UIGraphicsImageRenderer::alloc(),
+        CGSize::new(size, size),
+    );
+    let draw = RcBlock::new(move |_: NonNull<UIGraphicsImageRendererContext>| {
+        let center = CGPoint::new(size / 2.0, size / 2.0);
+        let line = 2.0;
+        let start = -FRAC_PI_2;
+        let arc = |fraction: f64| {
+            let path = UIBezierPath::bezierPathWithArcCenter_radius_startAngle_endAngle_clockwise(
+                center,
+                (size - line) / 2.0,
+                start,
+                start + TAU * fraction,
+                true,
+            );
+            path.setLineWidth(line);
+            path.setLineCapStyle(CGLineCap::Round);
+            path.stroke();
+        };
+        UIColor::colorWithWhite_alpha(0.0, 0.24).setStroke();
+        arc(1.0);
+        if percent > 0 {
+            UIColor::blackColor().setStroke();
+            arc(f64::from(percent) / 100.0);
+        }
+    });
+    // The renderer executes the drawing block synchronously.
+    let image = unsafe { renderer.imageWithActions(RcBlock::as_ptr(&draw)) };
+    image.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate)
 }
 
 impl Store {
@@ -249,7 +313,22 @@ impl Store {
 
     fn refresh_download_buttons(&self, edition: &StoreEdition) {
         let reading = self.library_books.borrow().contains_key(edition);
-        let downloading = self.downloads.borrow().contains_key(edition);
+        let phase = self
+            .downloads
+            .borrow()
+            .get(edition)
+            .map(|download| download.phase);
+        let percent = match phase {
+            Some(DownloadPhase::Transferring(TransferProgress::Percent(percent))) => Some(percent),
+            Some(DownloadPhase::Importing) => Some(100),
+            _ => None,
+        };
+        let mut value = percent.map(|percent| tr_numbers("{0}%", &[usize::from(percent)]));
+        if let Some(DownloadPhase::Transferring(TransferProgress::Kilobytes(kilobytes))) = phase
+            && kilobytes > 0
+        {
+            value = Some(tr_numbers("{0} KB", &[kilobytes as usize]));
+        }
         let mut buttons = self.download_buttons.borrow_mut();
         let Some(watchers) = buttons.get_mut(edition) else {
             return;
@@ -261,38 +340,89 @@ impl Store {
             let Some(config) = button.configuration() else {
                 return false;
             };
-            let title_key = match (reading, downloading, watcher.compact) {
-                (true, _, _) => "Read",
-                (false, true, _) => "",
-                (false, false, true) => "GET",
-                (false, false, false) => "Get",
+            let title = match (phase, watcher.style) {
+                (Some(DownloadPhase::Importing), DownloadButtonStyle::Large) => tr("Importing…"),
+                (Some(DownloadPhase::Transferring(_)), DownloadButtonStyle::Large) => {
+                    value.clone().unwrap_or_default()
+                }
+                (Some(_), _) | (None, DownloadButtonStyle::Cloud) => String::new(),
+                (None, _) if reading => tr("Read"),
+                (None, DownloadButtonStyle::Compact) => tr("GET"),
+                (None, DownloadButtonStyle::Large) => tr("Get"),
             };
-            let title = tr(title_key);
             let color = UIColor::labelColor();
-            if watcher.compact {
+            if watcher.style == DownloadButtonStyle::Compact {
                 let font = UIFont::systemFontOfSize_weight(11.0, unsafe { UIFontWeightSemibold });
                 config.setAttributedTitle(Some(&styled(&title, &font, &color)));
             } else {
                 config.setTitle(Some(&NSString::from_str(&title)));
             }
-            config.setShowsActivityIndicator(downloading);
-            button.setConfiguration(Some(&config));
-            let accessibility_title = if downloading {
-                tr("Downloading")
+            let image = if let Some(percent) = percent {
+                let size = if watcher.style == DownloadButtonStyle::Large {
+                    19.0
+                } else {
+                    15.0
+                };
+                Some(download_ring(size, percent))
+            } else if phase.is_none() && watcher.style == DownloadButtonStyle::Cloud {
+                symbol("icloud.and.arrow.down", 15.0)
             } else {
-                title
+                None
+            };
+            config.setImage(image.as_deref());
+            config.setImagePadding(7.0);
+            config.setShowsActivityIndicator(phase.is_some() && percent.is_none());
+            button.setConfiguration(Some(&config));
+            let accessibility_title = match phase {
+                Some(DownloadPhase::Transferring(_)) => tr("Downloading"),
+                Some(DownloadPhase::Importing) => tr("Importing…"),
+                None => title,
             };
             button.setAccessibilityLabel(
                 Some(&NSString::from_str(&accessibility_title)),
                 button.mtm(),
             );
-            button.setEnabled(!downloading);
-            button.setHidden(!watcher.supported && !reading && !downloading);
+            let accessibility_value = value.as_deref().map(NSString::from_str);
+            button.setAccessibilityValue(accessibility_value.as_deref(), button.mtm());
+            if watcher.style == DownloadButtonStyle::Cloud {
+                button.setIsAccessibilityElement(phase.is_some(), button.mtm());
+            }
+            button.setUserInteractionEnabled(
+                phase.is_none() && watcher.style != DownloadButtonStyle::Cloud,
+            );
+            button.setHidden(if watcher.style == DownloadButtonStyle::Cloud {
+                reading
+            } else {
+                !watcher.supported && !reading && phase.is_none()
+            });
             true
         });
         if watchers.is_empty() {
             buttons.remove(edition);
         }
+    }
+
+    fn watch_download_button(
+        &self,
+        edition: &StoreEdition,
+        button: &UIButton,
+        style: DownloadButtonStyle,
+        supported: bool,
+    ) {
+        let mut download_buttons = self.download_buttons.borrow_mut();
+        let watchers = download_buttons.entry(edition.clone()).or_default();
+        watchers.retain(|watcher| watcher.button.load().is_some());
+        watchers.push(DownloadButton {
+            button: Weak::from(button),
+            style,
+            supported,
+        });
+        drop(download_buttons);
+        self.refresh_download_buttons(edition);
+    }
+
+    pub(crate) fn watch_download_badge(&self, edition: &StoreEdition, button: &UIButton) {
+        self.watch_download_button(edition, button, DownloadButtonStyle::Cloud, true);
     }
 
     fn request_download(self: &Rc<Self>, owner: &UIViewController, book: &BookSummary) {
@@ -341,19 +471,61 @@ impl Store {
             }
             return;
         }
-        self.downloads
-            .borrow_mut()
-            .insert(edition.clone(), Weak::from(owner));
+        let initial = TransferProgress::Kilobytes(0);
+        let progress = Arc::new(Mutex::new(initial));
+        self.downloads.borrow_mut().insert(
+            edition.clone(),
+            ActiveDownload {
+                owner: Weak::from(owner),
+                progress: progress.clone(),
+                phase: DownloadPhase::Transferring(initial),
+            },
+        );
         self.refresh_download_buttons(&edition);
+        let store = self.clone();
+        let requested = edition.clone();
+        let transfer = progress.clone();
+        self.foreground
+            .spawn(async move {
+                loop {
+                    store.background.timer(Duration::from_millis(100)).await;
+                    let progress = *transfer.lock().expect("download progress");
+                    let mut active = store.downloads.borrow_mut();
+                    let Some(download) = active.get_mut(&requested).filter(|download| {
+                        Arc::ptr_eq(&download.progress, &transfer)
+                            && matches!(download.phase, DownloadPhase::Transferring(_))
+                    }) else {
+                        break;
+                    };
+                    let phase = DownloadPhase::Transferring(progress);
+                    if download.phase != phase {
+                        download.phase = phase;
+                        drop(active);
+                        store.refresh_download_buttons(&requested);
+                    }
+                }
+            })
+            .detach();
         let domain = self.domain.clone();
         let requested = edition.clone();
         let store = self.clone();
         self.run(
             move || {
+                let update = |transfer: store::DownloadProgress| {
+                    *progress.lock().expect("download progress") = transfer
+                        .percent()
+                        .map(TransferProgress::Percent)
+                        .unwrap_or_else(|| TransferProgress::Kilobytes(transfer.received / 1024));
+                };
                 if let Some(fixture) = fixture {
-                    #[cfg(all(debug_assertions, target_abi = "sim"))]
-                    std::thread::sleep(Duration::from_secs(2));
-                    let bytes = std::fs::read(&fixture).map_err(|_| DownloadFailure::Staging)?;
+                    let file =
+                        std::fs::File::open(&fixture).map_err(|_| DownloadFailure::Staging)?;
+                    let total = file.metadata().map_err(|_| DownloadFailure::Staging)?.len();
+                    let bytes = store::read_download(file, Some(total), |progress| {
+                        update(progress);
+                        std::thread::sleep(Duration::from_millis(90));
+                    })
+                    .map_err(|_| DownloadFailure::Staging)?;
                     let path = stage_download(
                         &bytes,
                         fixture.extension().and_then(|ext| ext.to_str()),
@@ -365,8 +537,9 @@ impl Store {
                     return Ok((path, filename));
                 }
                 let session = session.ok_or(DownloadFailure::Request)?;
-                let download = store::download(&domain, &session, requested.id, &requested.hash)
-                    .map_err(|_| DownloadFailure::Request)?;
+                let download =
+                    store::download(&domain, &session, requested.id, &requested.hash, update)
+                        .map_err(|_| DownloadFailure::Request)?;
                 let path = stage_download(
                     &download.bytes,
                     download.extension.as_deref(),
@@ -375,11 +548,17 @@ impl Store {
                 Ok((path, download.filename))
             },
             move |result| match result {
-                Ok((path, filename)) => (store.emit)(Event::Downloaded {
-                    path: Rc::new(path),
-                    edition,
-                    filename,
-                }),
+                Ok((path, filename)) => {
+                    if let Some(download) = store.downloads.borrow_mut().get_mut(&edition) {
+                        download.phase = DownloadPhase::Importing;
+                    }
+                    store.refresh_download_buttons(&edition);
+                    (store.emit)(Event::Downloaded {
+                        path: Rc::new(path),
+                        edition,
+                        filename,
+                    });
+                }
                 Err(failure) => store.download_finished(&edition, Err(failure)),
             },
         );
@@ -409,7 +588,7 @@ impl Store {
                 self.library_books.borrow_mut().insert(edition.clone(), id);
             }
             Err(failure) => {
-                if let Some(owner) = owner.and_then(|owner| owner.load()) {
+                if let Some(owner) = owner.and_then(|download| download.owner.load()) {
                     download_error(&owner, failure);
                 }
             }
@@ -1143,17 +1322,12 @@ fn book_action(
         .constraintEqualToConstant(if compact { 22.0 } else { 48.0 });
     height.setPriority(999.0);
     height.setActive(true);
-    store
-        .download_buttons
-        .borrow_mut()
-        .entry(edition.clone())
-        .or_default()
-        .push(DownloadButton {
-            button: Weak::from(&*get),
-            compact,
-            supported,
-        });
-    store.refresh_download_buttons(&edition);
+    let style = if compact {
+        DownloadButtonStyle::Compact
+    } else {
+        DownloadButtonStyle::Large
+    };
+    store.watch_download_button(&edition, &get, style, supported);
     get
 }
 

@@ -253,6 +253,7 @@
 "GET" = "获取";
 "Get" = "获取";
 "Downloading" = "正在下载";
+"Importing…" = "正在导入…"; /* lectio-only */
 "Account Unavailable" = "账户不可用"; /* lectio-only */
 "Open Account to retry loading your session from Keychain." = "请打开“账户”，重试从钥匙串加载登录会话。"; /* lectio-only */
 "Close" = "关闭";

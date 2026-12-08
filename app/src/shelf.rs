@@ -1435,18 +1435,26 @@ fn fill_cell(
             content.addSubview(&grip);
         }
         if book.file.is_none() {
-            let cloud = UIImageView::initWithImage(
-                UIImageView::alloc(mtm),
-                symbol("icloud.and.arrow.down", 15.0).as_deref(),
-            );
-            unsafe { cloud.setTintColor(Some(&UIColor::secondaryLabelColor())) };
-            cloud.setContentMode(UIViewContentMode::Center);
+            let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+            config.setContentInsets(objc2_ui_kit::NSDirectionalEdgeInsets {
+                top: 0.0,
+                leading: 0.0,
+                bottom: 0.0,
+                trailing: 0.0,
+            });
+            config.setImage(symbol("icloud.and.arrow.down", 15.0).as_deref());
+            config.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
+            let cloud = UIButton::buttonWithConfiguration_primaryAction(&config, None);
+            cloud.setUserInteractionEnabled(false);
             let more_frame = more.frame();
             let inset = if source.reorderable() { 68.0 } else { 26.0 };
             cloud.setFrame(CGRect::new(
                 CGPoint::new(more_frame.origin.x - inset, more_frame.origin.y),
                 CGSize::new(24.0, more_frame.size.height),
             ));
+            if let Some(edition) = &book.store_edition {
+                crate::tabs::watch_download_badge(edition, &cloud);
+            }
             content.addSubview(&cloud);
         }
         content.addSubview(&more);

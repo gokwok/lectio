@@ -2,6 +2,37 @@ use anyhow::{Context, Result};
 use lectio_core::store::{self, SearchOrder, SearchPage, SearchRequest};
 
 #[test]
+fn report_bytes_as_a_book_is_read() -> Result<()> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/kindle-combo.mobi");
+    let total = std::fs::metadata(&path)?.len();
+    let original = std::fs::read(&path)?;
+    for expected in [Some(total), None] {
+        let mut updates = Vec::new();
+        let bytes = store::read_download(std::fs::File::open(&path)?, expected, |update| {
+            updates.push(update);
+        })?;
+        assert_eq!(bytes, original);
+        assert_eq!(updates.first().unwrap().received, 0);
+        assert_eq!(updates.last().unwrap().received, total);
+        assert!(
+            updates
+                .windows(2)
+                .all(|pair| pair[0].received < pair[1].received)
+        );
+        assert!(updates[1..updates.len() - 1].iter().any(|update| {
+            update.received < total
+                && match expected {
+                    Some(_) => matches!(update.percent(), Some(1..=99)),
+                    None => update.percent().is_none(),
+                }
+        }));
+        assert_eq!(updates.last().unwrap().percent(), expected.map(|_| 100));
+    }
+    Ok(())
+}
+
+#[test]
 fn parse_search_page() -> Result<()> {
     let response = include_bytes!("../../../fixtures/store/search.json");
     let results = SearchPage::from_json(response)?;

@@ -25,7 +25,7 @@ use objc2_ui_kit::{
     UIAccessibilityIsReduceMotionEnabled, UIAlertAction, UIAlertActionStyle, UIAlertController,
     UIAlertControllerStyle, UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationSignificantTimeChangeNotification, UIApplicationState,
-    UIApplicationWillResignActiveNotification, UIColor, UIDocumentPickerDelegate,
+    UIApplicationWillResignActiveNotification, UIButton, UIColor, UIDocumentPickerDelegate,
     UIDocumentPickerViewController, UIFontWeightBold, UIGraphicsImageRenderer,
     UIGraphicsImageRendererContext, UIImageView, UIModalPresentationStyle, UIModalTransitionStyle,
     UINavigationController, UINavigationControllerDelegate, UINavigationItemLargeTitleDisplayMode,
@@ -187,6 +187,15 @@ pub(crate) fn redownload(edition: lectio_core::library::StoreEdition) {
         top_controller(),
     ) {
         store.download_edition(&owner, edition);
+    }
+}
+
+pub(crate) fn watch_download_badge(
+    edition: &lectio_core::library::StoreEdition,
+    button: &UIButton,
+) {
+    if let Some(store) = SINK.with(|sink| Some(sink.borrow().as_ref()?.store.clone())) {
+        store.watch_download_badge(edition, button);
     }
 }
 
