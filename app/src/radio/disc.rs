@@ -295,8 +295,8 @@ fn fill(color: &UIColor, area: CGRect) {
     UIBezierPath::bezierPathWithRect(area).fill();
 }
 
-/// 所有盒子共用的三层 S×S 位图：`shell` 一直在（盘面圆线、斜向高光），`caps` 是书脊两端的深色端头，
-/// 展开时淡出；`case` 是透明塑料盒的外沿高光和左边的铰链，展开时淡入。端头在书脊的长边两端，所以横排竖排各画一套。
+/// 所有盒子共用的三层 S×S 位图：`shell` 一直在（盘面微光轨、双层亚克力斜向折射高光），`caps` 是书脊两端的深色端头与防滑竖纹，
+/// 展开时淡出；`case` 是透明珠宝盒（Jewel Case）的外沿倒角高光、左侧锯齿透明铰链与上下书页卡扣（Booklet Tabs），展开时淡入。
 fn case_images(side: f64, vertical: bool) -> [Retained<UIImage>; 3] {
     let size = CGSize::new(side, side);
     let shell = render(size, move || {
@@ -307,78 +307,106 @@ fn case_images(side: f64, vertical: bool) -> [Retained<UIImage>; 3] {
             disc,
             disc,
         ));
-        circle.setLineWidth(1.0);
-        white(0.14).setStroke();
+        circle.setLineWidth(0.85);
+        white(0.15).setStroke();
         circle.stroke();
 
-        // 35° 的一道光，从透明到 10% 白再回到透明，横在左上三分之一。
-        let width = 0.35 * side;
-        let slices = 48;
+        // 盒底内托盘外缘的微暗压痕环
+        let tray = 0.922 * side;
+        let tray_ring = UIBezierPath::bezierPathWithOvalInRect(rect(
+            (side - tray) / 2.0,
+            (side - tray) / 2.0,
+            tray,
+            tray,
+        ));
+        tray_ring.setLineWidth(0.6);
+        black(0.28).setStroke();
+        tray_ring.stroke();
+
+        // 35° 双道亚克力斜向折射光：一道宽柔光 + 一道紧邻的窄锐光，像真实透明盒盖的镜面反射。
         let angle = 35.0_f64.to_radians();
-        for slice in 0..slices {
-            let u = (f64::from(slice) + 0.5) / f64::from(slices);
-            white(0.10 * (1.0 - (2.0 * u - 1.0).abs())).setFill();
-            let band = UIBezierPath::bezierPathWithRect(rect(
-                -width / 2.0 + width * f64::from(slice) / f64::from(slices),
-                -side,
-                width / f64::from(slices) + 0.3,
-                2.0 * side,
-            ));
-            band.applyTransform(objc2_core_foundation::CGAffineTransform {
-                a: angle.cos(),
-                b: angle.sin(),
-                c: -angle.sin(),
-                d: angle.cos(),
-                tx: 0.3 * side,
-                ty: 0.3 * side,
-            });
-            band.fill();
+        for (width, peak, center_xy) in [(0.34 * side, 0.095, 0.29), (0.09 * side, 0.075, 0.43)] {
+            let slices = 40;
+            for slice in 0..slices {
+                let u = (f64::from(slice) + 0.5) / f64::from(slices);
+                let profile = (1.0 - (2.0 * u - 1.0).abs()).powi(2);
+                white(peak * profile).setFill();
+                let band = UIBezierPath::bezierPathWithRect(rect(
+                    -width / 2.0 + width * f64::from(slice) / f64::from(slices),
+                    -side,
+                    width / f64::from(slices) + 0.3,
+                    2.0 * side,
+                ));
+                band.applyTransform(objc2_core_foundation::CGAffineTransform {
+                    a: angle.cos(),
+                    b: angle.sin(),
+                    c: -angle.sin(),
+                    d: angle.cos(),
+                    tx: center_xy * side,
+                    ty: center_xy * side,
+                });
+                band.fill();
+            }
         }
     });
     let caps = render(size, move || {
-        // 书脊两端露出的深色盒壳端头，参考里约占书脊长的 7%。
+        // 书脊两端露出的深色盒壳端头 + 真实 CD 托盘侧脊细密防滑齿纹（Ribbed Spine）。
         let cap = (1.0 - SPINE) / 2.0 * side + 0.065 * side;
         let (ends, seams) = if vertical {
             (
                 [rect(0.0, 0.0, cap, side), rect(side - cap, 0.0, cap, side)],
                 [
-                    rect(cap - 0.5, 0.0, 0.5, side),
-                    rect(side - cap, 0.0, 0.5, side),
+                    rect(cap - 0.75, 0.0, 0.75, side),
+                    rect(side - cap, 0.0, 0.75, side),
                 ],
             )
         } else {
             (
                 [rect(0.0, 0.0, side, cap), rect(0.0, side - cap, side, cap)],
                 [
-                    rect(0.0, cap - 0.5, side, 0.5),
-                    rect(0.0, side - cap, side, 0.5),
+                    rect(0.0, cap - 0.75, side, 0.75),
+                    rect(0.0, side - cap, side, 0.75),
                 ],
             )
         };
         for end in ends {
-            fill(&black(0.7), end);
+            fill(&black(0.74), end);
+        }
+        // 端头防滑细棱纹
+        let ribs = 7;
+        for r in 1..ribs {
+            let pos = cap * f64::from(r) / f64::from(ribs);
+            if vertical {
+                fill(&white(0.055), rect(pos, 0.0, 0.6, side));
+                fill(&white(0.055), rect(side - pos, 0.0, 0.6, side));
+            } else {
+                fill(&white(0.055), rect(0.0, pos, side, 0.6));
+                fill(&white(0.055), rect(0.0, side - pos, side, 0.6));
+            }
         }
         for seam in seams {
-            fill(&white(0.12), seam);
+            fill(&white(0.16), seam);
         }
     });
     let case = render(size, move || {
-        // 外沿一圈细高光，上沿和左沿亮，往右往下渐暗；下沿和右沿压一道暗线，像塑料的厚度。
+        // 外沿一圈亚克力倒角双线高光，上沿和左沿清亮，往右往下渐收；内侧压一道微暗折射槽。
         let corner = 0.06 * side;
-        let slices = 40;
+        let slices = 48;
         for slice in 0..slices {
             let u = f64::from(slice) / f64::from(slices);
             let step = (side - 2.0 * corner) / f64::from(slices);
             let along = corner + u * (side - 2.0 * corner);
-            let light = white(0.34 * (1.0 - u) + 0.06);
+            let light = white(0.40 * (1.0 - u) + 0.07);
             fill(&light, rect(along, 0.5, step + 0.2, 1.0));
             fill(&light, rect(0.5, along, 1.0, step + 0.2));
+            fill(&black(0.18), rect(along, 1.8, step + 0.2, 0.6));
+            fill(&black(0.18), rect(1.8, along, 0.6, step + 0.2));
             fill(
-                &black(0.10 + 0.18 * u),
+                &black(0.12 + 0.20 * u),
                 rect(along, side - 1.5, step + 0.2, 1.0),
             );
             fill(
-                &black(0.10 + 0.18 * u),
+                &black(0.12 + 0.20 * u),
                 rect(side - 1.5, along, 1.0, step + 0.2),
             );
         }
@@ -389,46 +417,76 @@ fn case_images(side: f64, vertical: bool) -> [Retained<UIImage>; 3] {
             1.5 * PI,
             true,
         );
-        arc.setLineWidth(1.0);
-        white(0.40).setStroke();
+        arc.setLineWidth(1.1);
+        white(0.46).setStroke();
         arc.stroke();
 
-        // 左边的铰链：几道细纹，上下各一个卡榫。
-        let hinge = 0.03 * side;
-        let top = 0.035 * side;
+        // 左边的透明珠宝盒铰链脊（Jewel Case Spine）：立体棱柱纹 + 上下转轴卡榫。
+        let hinge = 0.032 * side;
+        let top = 0.032 * side;
         let height = side - 2.0 * top;
+        fill(&black(0.14), rect(0.0, top, hinge * 1.95, height));
         for (offset, color) in [
-            (0.0, white(0.16)),
-            (2.0, black(0.30)),
-            (4.0, white(0.10)),
-            (6.0, black(0.22)),
-            (hinge, white(0.14)),
+            (0.0, white(0.20)),
+            (2.0, black(0.32)),
+            (3.8, white(0.13)),
+            (5.6, black(0.24)),
+            (7.4, white(0.09)),
+            (hinge, white(0.18)),
+            (hinge + 1.2, black(0.28)),
         ] {
-            fill(&color, rect(hinge + offset, top, 0.75, height));
+            fill(&color, rect(hinge * 0.75 + offset, top, 0.75, height));
         }
-        for y in [top, side - top - 0.06 * side] {
-            fill(&white(0.07), rect(hinge, y, hinge + 1.0, 0.06 * side));
-            fill(&white(0.18), rect(hinge, y, hinge + 1.0, 0.75));
+        for y in [top, side - top - 0.065 * side] {
+            fill(
+                &white(0.09),
+                rect(hinge * 0.7, y, hinge * 1.15, 0.065 * side),
+            );
+            fill(&white(0.24), rect(hinge * 0.7, y, hinge * 1.15, 0.85));
+            fill(
+                &black(0.32),
+                rect(hinge * 0.7, y + 0.065 * side - 0.85, hinge * 1.15, 0.85),
+            );
+        }
+
+        // 上下盒盖压住封面册的两枚半透明半圆小卡扣（Jewel Case Booklet Tabs）
+        for tab_x in [0.34 * side, 0.74 * side] {
+            let tab_w = 0.065 * side;
+            let tab_h = 0.016 * side;
+            for (ty, top_edge) in [(1.5, true), (side - tab_h - 1.5, false)] {
+                let tab = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+                    rect(tab_x - tab_w / 2.0, ty, tab_w, tab_h),
+                    tab_h * 0.45,
+                );
+                white(0.065).setFill();
+                tab.fill();
+                tab.setLineWidth(0.6);
+                white(if top_edge { 0.22 } else { 0.15 }).setStroke();
+                tab.stroke();
+            }
         }
     });
     [shell, caps, case]
 }
 
-/// CD 的颜色：银底上叠一层彩虹，随角度变。反光固定在盒子上，所以这张图不转。
+/// CD 的光学衍射色：高光银底上叠主副两道薄膜干涉彩虹扇束（模拟聚碳酸酯光盘微米音轨光栅），固定在光源方向不随盘标转。
 fn sheen(angle: f64) -> Retained<UIColor> {
-    let silver = 0.80 + 0.10 * (2.0 * angle + 0.6).cos();
-    let hue = (2.0 * angle / (2.0 * PI) + 0.15).rem_euclid(1.0);
-    let strength = 0.26 + 0.22 * (2.0 * angle - 0.4).cos().powi(2);
+    let lobe1 = (2.0 * angle - 0.55).cos().max(0.0).powi(3);
+    let lobe2 = (2.0 * angle + PI - 0.55).cos().max(0.0).powi(3);
+    let specular = (2.0 * angle - 0.55).cos().max(0.0).powi(10);
+    let silver = 0.76 + 0.14 * (2.0 * angle + 0.5).cos() + 0.12 * specular;
+    let hue = (2.0 * angle / (2.0 * PI) + 0.12).rem_euclid(1.0);
+    let strength = 0.16 + 0.36 * (lobe1 + 0.85 * lobe2).min(1.0);
     let channel = |k: f64| {
         let rainbow = 0.5 + 0.5 * (2.0 * PI * (hue + k / 3.0)).cos();
-        silver * (1.0 - strength) + rainbow * strength
+        (silver * (1.0 - strength) + rainbow * strength + 0.14 * specular).clamp(0.0, 1.0)
     };
     UIColor::colorWithRed_green_blue_alpha(channel(0.0), channel(1.0), channel(2.0), 1.0)
 }
 
 /// 一圈扇形拼成的环，`inner` 为 0 时是整块圆盘。
 fn ring_of_sheen(center: CGPoint, inner: f64, outer: f64) {
-    let wedges = 180;
+    let wedges = 240;
     for wedge in 0..wedges {
         let from = 2.0 * PI * f64::from(wedge) / f64::from(wedges);
         let to = 2.0 * PI * f64::from(wedge + 1) / f64::from(wedges) + 0.004;
@@ -460,24 +518,37 @@ fn circle(center: CGPoint, radius: f64, width: f64, color: &UIColor) {
     path.stroke();
 }
 
-/// 盒里那张 CD 的固定部分（`face`，直径 0.9S）和书脊端头露出的 CD 边（`rim`，直径 `edge`）。
-/// `face` 是外圈带彩虹反光的银边和中孔外的一圈透明环，中间盘标的位置留空，盘标在下面转。
+/// 盒里那张 CD 的固定光学部分（`face`，直径 0.9S）和书脊端头露出的 CD 边（`rim`，直径 `edge`）。
+/// `face` 包含外圈衍射银边、精细数据轨微环纹、内圈金属矩阵环（Matrix / IFPI 压模圈）与透明聚碳酸酯夹持环。
 fn disc_images(side: f64, edge: f64) -> [Retained<UIImage>; 2] {
     let size = 0.9 * side;
     let face = render(CGSize::new(size, size), move || {
         let radius = size / 2.0;
         let center = CGPoint::new(radius, radius);
-        ring_of_sheen(center, 0.93 * radius, radius);
+        // 外圈无印刷镜面铝反射层 + 衍射光栅
+        ring_of_sheen(center, 0.915 * radius, radius);
         circle(
             center,
             radius - 0.5,
-            1.0,
-            &UIColor::colorWithWhite_alpha(0.35, 0.9),
+            1.1,
+            &UIColor::colorWithWhite_alpha(0.28, 0.92),
         );
-        circle(center, 0.93 * radius, 0.75, &white(0.45));
-        // 透明环：透出深色盒底，带一点塑料的雾。盘心轴盖住 0.28 以内。
-        let clear = 0.37 * radius;
-        black(0.62).setFill();
+        circle(center, radius - 1.4, 0.6, &white(0.65));
+        circle(center, 0.955 * radius, 0.5, &white(0.28));
+        circle(center, 0.915 * radius, 0.8, &white(0.50));
+
+        // 盘标上的微弱同心音轨光泽线，让旋转的插画盘标更有实体唱片印刷感
+        for r_frac in [0.78, 0.64, 0.50] {
+            circle(center, r_frac * radius, 0.5, &white(0.06));
+        }
+
+        // 内圈矩阵金属镜面窄环（0.355..0.395R）+ 透明聚碳酸酯环（0.28..0.355R）
+        let matrix_outer = 0.395 * radius;
+        let clear = 0.358 * radius;
+        ring_of_sheen(center, clear, matrix_outer);
+        circle(center, matrix_outer, 0.75, &white(0.42));
+
+        black(0.60).setFill();
         UIBezierPath::bezierPathWithOvalInRect(rect(
             radius - clear,
             radius - clear,
@@ -485,8 +556,10 @@ fn disc_images(side: f64, edge: f64) -> [Retained<UIImage>; 2] {
             2.0 * clear,
         ))
         .fill();
-        circle(center, clear, 1.0, &white(0.30));
-        circle(center, 0.32 * radius, 0.75, &white(0.16));
+        // 透明夹持环上的模压限位凸环（Stacking Ring）
+        circle(center, clear, 1.0, &white(0.36));
+        circle(center, 0.33 * radius, 0.65, &white(0.22));
+        circle(center, 0.30 * radius, 0.65, &black(0.38));
     });
     let rim = render(CGSize::new(edge, edge), move || {
         let radius = edge / 2.0;
@@ -496,9 +569,10 @@ fn disc_images(side: f64, edge: f64) -> [Retained<UIImage>; 2] {
             center,
             radius - 0.5,
             1.0,
-            &UIColor::colorWithWhite_alpha(0.35, 0.9),
+            &UIColor::colorWithWhite_alpha(0.30, 0.92),
         );
-        circle(center, 0.9 * radius, 0.75, &white(0.5));
+        circle(center, 0.91 * radius, 0.75, &white(0.58));
+        circle(center, 0.76 * radius, 0.5, &white(0.22));
     });
     [face, rim]
 }
@@ -547,9 +621,14 @@ struct Disc {
     spine: Retained<UIView>,
     /// 书脊两条长边的圆柱暗影：像参考里切片的弧面，也盖住封面小字被切剩的半截。
     shade: Retained<CAGradientLayer>,
+    /// 远离焦点时的轻微景深压暗遮罩：焦点附近的盘最清亮，往两端柔和退后。
+    dim: Retained<UIView>,
+    /// 书脊左侧的目录编号（`N°01`），正在播放时让位给三根跳动均衡条。
+    number: Retained<UILabel>,
     name: Retained<UILabel>,
     /// 标题底下很淡的深色胶囊：书脊花图亮的时候标题也认得出。
     plate: Retained<UIView>,
+    num_plate: Retained<UIView>,
     bars: Retained<UIView>,
 }
 
@@ -598,33 +677,56 @@ impl Disc {
         unsafe {
             glare.setColors(Some(&cg_colors(&[
                 white(0.0),
-                white(0.07),
+                white(0.095),
                 white(0.0),
-                white(0.07),
+                white(0.085),
                 white(0.0),
             ])))
         };
         glare.setMasksToBounds(true);
-        // 盘心是盒子上固定的轴：外圈四个孔，里面一圈亮环和轴孔。书脊比它窄，横着切过它。
-        let hub = CALayer::new();
-        hub.setBackgroundColor(Some(&*unsafe { color(0x0E0E10).CGColor() }));
+        // 盘心是盒子上固定的金属精密转轴（Spindle Hub）：拉丝锥形光泽底、内外高光倒角环、中央深邃轴孔与 6 枚卡盘滚珠齿。
+        let hub = CAGradientLayer::new();
+        hub.setType(unsafe { kCAGradientLayerConic });
+        hub.setStartPoint(CGPoint::new(0.5, 0.5));
+        hub.setEndPoint(CGPoint::new(0.5, 0.0));
+        unsafe {
+            hub.setColors(Some(&cg_colors(&[
+                color(0x0B0B0D),
+                color(0x1B1B1F),
+                color(0x0A0A0C),
+                color(0x18181C),
+                color(0x0B0B0D),
+            ])))
+        };
+        hub.setMasksToBounds(true);
         hub.setBorderWidth(1.0);
-        hub.setBorderColor(Some(&*unsafe { white(0.16).CGColor() }));
+        hub.setBorderColor(Some(&*unsafe { white(0.22).CGColor() }));
         let ring = CALayer::new();
-        ring.setBorderWidth(1.5);
-        ring.setBorderColor(Some(&*unsafe { white(0.30).CGColor() }));
+        ring.setBorderWidth(1.4);
+        ring.setBorderColor(Some(&*unsafe { white(0.36).CGColor() }));
         let axle = CAGradientLayer::new();
         axle.setType(unsafe { kCAGradientLayerRadial });
-        axle.setStartPoint(CGPoint::new(0.5, 0.5));
+        axle.setStartPoint(CGPoint::new(0.38, 0.35));
         axle.setEndPoint(CGPoint::new(1.0, 1.0));
-        unsafe { axle.setColors(Some(&cg_colors(&[color(0x4A4A4E), color(0x161618)]))) };
+        unsafe {
+            axle.setColors(Some(&cg_colors(&[
+                color(0x5A5A60),
+                color(0x222226),
+                color(0x0B0B0D),
+            ])))
+        };
         axle.setMasksToBounds(true);
+        axle.setBorderWidth(0.6);
+        axle.setBorderColor(Some(&*unsafe { white(0.20).CGColor() }));
         let dots = [(); 4].map(|_| {
             let dot = CALayer::new();
-            dot.setBackgroundColor(Some(&*unsafe { white(0.22).CGColor() }));
+            dot.setBackgroundColor(Some(&*unsafe { color(0x2A2A2F).CGColor() }));
+            dot.setBorderWidth(0.6);
+            dot.setBorderColor(Some(&*unsafe { white(0.28).CGColor() }));
             hub.addSublayer(&dot);
             dot
         });
+        let hub: Retained<CALayer> = Retained::into_super(hub);
         hub.addSublayer(&ring);
         hub.addSublayer(&axle);
         let content_layer = content.layer();
@@ -656,9 +758,20 @@ impl Disc {
             ])));
         }
         spine.layer().addSublayer(&shade);
+        let number = UILabel::new(mtm);
+        let paper_tint = color(station.cover.paper);
+        set_text(
+            &number,
+            &format!("N°{:02}", station.cover.number),
+            8.5,
+            0.55,
+            &paper_tint,
+        );
+        number.setAlpha(0.86);
+
         let name = UILabel::new(mtm);
-        let white = UIColor::whiteColor();
-        // 书脊上写封面的标题，分两行，断在让较长一行最短的空格处：一行放不下。
+        let white_color = UIColor::whiteColor();
+        // 书脊上写封面的标题，两行右对齐排在右侧深色端头内侧（更干净平衡）；长标题断在让较长一行最短的空格处。
         let title = station.cover.title.to_uppercase();
         let title = title
             .match_indices(' ')
@@ -668,29 +781,44 @@ impl Disc {
                 format!("{}\n{}", &title[..at], &title[at + 1..])
             });
         name.setNumberOfLines(2);
-        set_text(&name, &title, 8.0, 0.3, &white);
+        set_text(&name, &title, 8.2, 0.45, &white_color);
+        name.setTextAlignment(objc2_ui_kit::NSTextAlignment::Right);
         name.setLineBreakMode(objc2_ui_kit::NSLineBreakMode::ByTruncatingTail);
-        name.setAlpha(0.9);
+        name.setAlpha(0.95);
         let plate = UIView::new(mtm);
-        plate.setBackgroundColor(Some(&black(0.32)));
+        plate.setBackgroundColor(Some(&black(0.42)));
         plate
+            .layer()
+            .setCornerCurve(unsafe { kCACornerCurveContinuous });
+        let num_plate = UIView::new(mtm);
+        num_plate.setBackgroundColor(Some(&black(0.38)));
+        num_plate
             .layer()
             .setCornerCurve(unsafe { kCACornerCurveContinuous });
         let bars = UIView::new(mtm);
         bars.setBounds(rect(0.0, 0.0, 14.0, 10.0));
         for index in 0..3 {
             let bar = UIView::new(mtm);
-            bar.setBackgroundColor(Some(&white));
+            bar.setBackgroundColor(Some(&paper_tint));
             bar.layer().setAnchorPoint(CGPoint::new(0.5, 1.0));
-            bar.layer().setCornerRadius(1.0);
-            bar.setFrame(rect(f64::from(index) * 5.0, 0.0, 3.0, 10.0));
-            bar.setAlpha(0.85);
+            bar.layer().setCornerRadius(1.1);
+            bar.setFrame(rect(f64::from(index) * 5.0, 0.0, 2.8, 10.0));
+            bar.setAlpha(0.95);
             bars.addSubview(&bar);
         }
         spine.addSubview(&plate);
+        spine.addSubview(&num_plate);
+        spine.addSubview(&number);
         spine.addSubview(&name);
         spine.addSubview(&bars);
         button.addSubview(&spine);
+
+        let dim = UIView::new(mtm);
+        dim.setUserInteractionEnabled(false);
+        dim.setBackgroundColor(Some(&UIColor::blackColor()));
+        dim.setAlpha(0.0);
+        button.addSubview(&dim);
+
         Self {
             station,
             button,
@@ -709,8 +837,11 @@ impl Disc {
             status,
             spine,
             shade,
+            dim,
+            number,
             name,
             plate,
+            num_plate,
             bars,
         }
     }
@@ -760,6 +891,13 @@ impl Disc {
         self.plate
             .layer()
             .setCornerRadius(plate.height.min(16.0) / 2.0);
+        let num_natural = self.number.intrinsicContentSize();
+        let num_pill = CGSize::new(num_natural.width + 9.0, num_natural.height + 3.0);
+        self.num_plate
+            .setBounds(rect(0.0, 0.0, num_pill.width, num_pill.height));
+        self.num_plate
+            .layer()
+            .setCornerRadius(num_pill.height / 2.0);
     }
 
     /// 状态小字在封面右上角那根细线下方，右对齐（封面按 342pt 排：边距 21，细线在 36）。
@@ -1756,7 +1894,7 @@ impl DiscStage {
             }
             self.ivars().platters.borrow_mut().push(platter);
         }
-        // 盘标停下时滑一段；书脊端头那弯 CD 边的反光只在播放时慢慢流动。
+        // 盘标停下时滑一段；书脊端头那弯 CD 边的反光与盘面锥形反光在播放时缓慢流转。
         let spin = |index: usize, from: f64, to: f64| {
             let edge = |speed: f64| {
                 if speed >= 2.0 * PI / PLAYING_TURN {
@@ -1765,6 +1903,15 @@ impl DiscStage {
                     0.0
                 }
             };
+            let glare_speed = |speed: f64| {
+                if speed > 0.0 { 2.0 * PI / 14.0 } else { 0.0 }
+            };
+            turn(
+                &discs[index].glare,
+                glare_speed(from),
+                glare_speed(to),
+                false,
+            );
             for platter in self.ivars().platters.borrow().iter() {
                 if platter.index == index {
                     turn(&platter.label.layer(), from, to, true);
@@ -1947,7 +2094,11 @@ impl DiscStage {
                 size: main,
                 mut along,
             } = slots[index];
-            let cross = spine + (side - spine) * open;
+            // 视觉景深衰减（参考 `.design/fm-disc/spec.md`）：远离焦点的书脊略微内收阶梯宽度并柔和压暗，正在播的那张始终清亮。
+            let distance = (index as f64 - focus).abs();
+            let step_in = 3.5 * (distance - 1.0).clamp(0.0, 2.5) * (1.0 - open);
+            // 展开的方盒在副轴方向比书脊略微探出，增强立体悬浮感。
+            let cross = (spine - step_in) + (side - (spine - step_in)) * open;
 
             // 入场：先是以看得见的那几张中间为轴的桶形，再压平成一排，最后开盘。桶形不跟焦点走，否则焦点在首尾时只往一边长。
             // 入场时看不见的直接放在最终位置，不出现。
@@ -2085,16 +2236,30 @@ impl DiscStage {
                     .setAlpha((1.0 - smoothstep(0.0, 0.5, open)) * present * alpha);
             }
             let playing = on_air == Some(index);
-            // 台名从盘心边上往后排，正在播的均衡条在盘心另一边。
+            // 景深压暗层：正在播的台不参与压暗，其余离焦点越远越沉入阴影。
+            disc.dim.setFrame(bounds);
+            let dim_alpha = if current == Some(index) {
+                0.0
+            } else {
+                0.052 * (distance - 1.0).clamp(0.0, 3.2) * (1.0 - open)
+            };
+            disc.dim.setAlpha(dim_alpha);
+
+            // 书脊两端对称排布（照 `.design/fm-disc/spec.md`）：左侧端头内侧放 `N°01`（在播时换成三根均衡条），右侧端头内侧右对齐排台名，中间留出干净的盘心与插画区。
             let hub = HUB * side / 2.0 + 6.0;
-            disc.bars
-                .setCenter(CGPoint::new(long / 2.0 - hub - 7.0, short / 2.0));
+            let cap_inset = (1.0 - SPINE) / 2.0 * side + 0.065 * side + 11.0;
+            let num_size = disc.number.bounds().size;
+            let left_anchor = (cap_inset + num_size.width / 2.0).min(long / 2.0 - hub - 10.0);
+            disc.number
+                .setCenter(CGPoint::new(left_anchor, short / 2.0));
+            disc.num_plate.setCenter(disc.number.center());
+            disc.number.setHidden(playing);
+            disc.bars.setCenter(CGPoint::new(left_anchor, short / 2.0));
             disc.bars.setHidden(!playing);
             let name = disc.name.bounds().size;
-            disc.name.setCenter(CGPoint::new(
-                long / 2.0 + hub + name.width / 2.0,
-                short / 2.0,
-            ));
+            let right_anchor =
+                (long - cap_inset - name.width / 2.0).max(long / 2.0 + hub + name.width / 2.0);
+            disc.name.setCenter(CGPoint::new(right_anchor, short / 2.0));
             disc.plate.setCenter(disc.name.center());
             disc.caps.setAlpha(1.0 - smoothstep(0.0, 0.6, open));
             disc.case.setAlpha(smoothstep(0.4, 1.0, open));
