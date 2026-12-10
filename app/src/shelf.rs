@@ -2,7 +2,7 @@
 //! 操作作为 `ShellEvent` 交回。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -19,19 +19,19 @@ use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize}
 use objc2_core_graphics::{CGContext, CGInterpolationQuality};
 use objc2_foundation::{NSArray, NSIndexPath, NSInteger, NSString, NSURL};
 use objc2_ui_kit::{
-    NSIndexPathUIKitAdditions, NSTextAlignment, UIAction, UIActivityViewController, UIAlertAction,
-    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIBarButtonItem,
-    UIBarButtonItemStyle, UIBarButtonSystemItem, UIBezierPath, UIButton, UIButtonConfiguration,
-    UICollectionView, UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
-    UICollectionViewFlowLayout, UIColor, UIContentUnavailableConfiguration,
-    UIContentUnavailableView, UIContextMenuConfiguration, UIControl, UIControlEvents, UIEdgeInsets,
-    UIFontWeightRegular, UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
-    UIGraphicsImageRendererFormat, UIImage, UIImageOrientation, UIImageView, UILabel,
-    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIPreviewTarget,
-    UIScrollView, UIScrollViewDelegate, UITargetedPreview, UIView, UIViewAnimationOptions,
-    UIViewAutoresizing, UIViewContentMode, UIViewController,
+    NSIndexPathUIKitAdditions, NSObjectUIAccessibility, NSTextAlignment, UIAction,
+    UIActivityViewController, UIAlertAction, UIAlertActionStyle, UIAlertController,
+    UIAlertControllerStyle, UIBarButtonItem, UIBarButtonItemStyle, UIBarButtonSystemItem,
+    UIBezierPath, UIButton, UIButtonConfiguration, UICollectionView, UICollectionViewCell,
+    UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewFlowLayout, UIColor,
+    UIContentUnavailableConfiguration, UIContentUnavailableView, UIContextMenuConfiguration,
+    UIControl, UIControlEvents, UIEdgeInsets, UIFontWeightRegular, UIFontWeightSemibold,
+    UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
+    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIGraphicsImageRendererFormat,
+    UIImage, UIImageOrientation, UIImageView, UILabel, UILongPressGestureRecognizer, UIMenu,
+    UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions,
+    UIPreviewParameters, UIPreviewTarget, UIScrollView, UIScrollViewDelegate, UITargetedPreview,
+    UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode, UIViewController,
 };
 
 use crate::collections::{collection_title, edit_collection, edit_collection_after_save};
@@ -39,8 +39,8 @@ use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, symbol};
 use crate::shell::{Shelf, ShellEvent, localized_fields};
 use crate::tabs::{
-    collapse_inline_title, emit, library_shelf, open_book_from_cover, pick_books, show_collections,
-    top_controller,
+    collapse_inline_title, emit, library_shelf, open_book_from_cover, open_collection, pick_books,
+    show_collections, top_controller,
 };
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
@@ -75,11 +75,56 @@ pub struct LibraryList {
 
 pub struct SourceState {
     shelf: RefCell<Option<Rc<Shelf>>>,
+    rows: RefCell<Vec<ShelfRow>>,
     collection: Option<i64>,
     grid: RefCell<Weak<UICollectionView>>,
-    /// 多选态下选中的书，按点选的先后；不在多选态时是 None。多选只是界面上的临时状态，不交给 Shell。
-    selection: RefCell<Option<Vec<String>>>,
+    mode: RefCell<ShelfMode>,
     chrome: Chrome,
+}
+
+enum ShelfMode {
+    Browse,
+    Select(Vec<String>),
+    Arrange,
+}
+
+#[derive(Clone, Copy)]
+enum ShelfRow {
+    Book(usize),
+    Collection(usize, [Option<usize>; 3]),
+}
+
+#[derive(PartialEq)]
+enum ShelfItem<'a> {
+    Book(&'a Book),
+    Collection(&'a Collection, [Option<&'a Book>; 3]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShelfItemId<'a> {
+    Book(&'a str),
+    Collection(i64),
+}
+
+impl ShelfRow {
+    fn item<'a>(self, shelf: &'a Shelf, books: &'a [Book]) -> ShelfItem<'a> {
+        match self {
+            Self::Book(index) => ShelfItem::Book(&books[index]),
+            Self::Collection(index, covers) => ShelfItem::Collection(
+                &shelf.collections[index],
+                covers.map(|index| index.map(|index| &books[index])),
+            ),
+        }
+    }
+}
+
+impl<'a> ShelfItem<'a> {
+    fn id(&self) -> ShelfItemId<'a> {
+        match self {
+            Self::Book(book) => ShelfItemId::Book(&book.id),
+            Self::Collection(collection, _) => ShelfItemId::Collection(collection.id),
+        }
+    }
 }
 
 /// 页面右上的钮和多选时的底部工具栏。
@@ -146,9 +191,10 @@ impl LibraryList {
         };
         let source = BookSource::alloc(mtm).set_ivars(SourceState {
             shelf: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
             collection,
             grid: RefCell::new(Weak::default()),
-            selection: RefCell::new(None),
+            mode: RefCell::new(ShelfMode::Browse),
             chrome,
         });
         let source: Retained<BookSource> = unsafe { msg_send![super(source), init] };
@@ -167,9 +213,9 @@ impl LibraryList {
         chrome
             .select_all
             .setPrimaryAction(Some(&on_source(BookSource::select_all)));
-        chrome
-            .done
-            .setPrimaryAction(Some(&on_source(|source| source.set_selecting(false))));
+        chrome.done.setPrimaryAction(Some(&on_source(|source| {
+            source.set_mode(ShelfMode::Browse)
+        })));
         chrome
             .remove
             .setPrimaryAction(Some(&on_source(BookSource::remove_selected)));
@@ -187,7 +233,7 @@ impl LibraryList {
             ])),
             false,
         );
-        source.set_selecting(false);
+        source.set_mode(ShelfMode::Browse);
 
         let layout = UICollectionViewFlowLayout::new(mtm);
         let grid = UICollectionView::initWithFrame_collectionViewLayout(
@@ -202,10 +248,12 @@ impl LibraryList {
         unsafe {
             grid.setDataSource(Some(ProtocolObject::from_ref(&*source)));
             grid.setDelegate(Some(ProtocolObject::from_ref(&*source)));
-            grid.registerClass_forCellWithReuseIdentifier(
-                Some(UICollectionViewCell::class()),
-                &NSString::from_str(CELL),
-            );
+            for reuse in [BOOK_CELL, COLLECTION_CELL] {
+                grid.registerClass_forCellWithReuseIdentifier(
+                    Some(UICollectionViewCell::class()),
+                    &NSString::from_str(reuse),
+                );
+            }
         }
         // 手动排序时长按一本书拖动换位置（推断项 I40）。
         let reorder = unsafe {
@@ -262,9 +310,12 @@ impl LibraryList {
 
     pub fn cover(&self, book: &str) -> Option<Retained<UIView>> {
         self.grid.layoutIfNeeded();
-        let index = self
-            .source
-            .with_books(|books| books.iter().position(|item| item.id == book))?;
+        let index =
+            self.source.with_books(|books| {
+                self.source.ivars().rows.borrow().iter().position(
+                    |row| matches!(row, ShelfRow::Book(index) if books[*index].id == book),
+                )
+            })?;
         let index = NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0);
         self.grid
             .cellForItemAtIndexPath(&index)?
@@ -275,19 +326,26 @@ impl LibraryList {
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
     /// 多选态下已经不在这一页的书从选中里去掉。
     pub fn show(&self, shelf: Rc<Shelf>) {
-        let before = self.source.with_books(|books| books.to_vec());
         let mut current = self.source.ivars().shelf.borrow_mut();
         let previous = current.replace(shelf.clone());
         drop(current);
-        let books_unchanged = previous.as_ref().is_some_and(|previous| {
-            previous.view == shelf.view
-                && previous.sort == shelf.sort
-                && previous.books == shelf.books
-                && previous.collections == shelf.collections
-                && previous.want_to_read == shelf.want_to_read
-                && (self.source.ivars().collection.is_none()
-                    || previous.collection == shelf.collection)
-        });
+        let moved = self.source.reorderable()
+            && self.source.ivars().rows.borrow().iter().enumerate().any(
+                |(index, row)| matches!(row, ShelfRow::Book(old_index) if *old_index != index),
+            );
+        let books_unchanged = !moved
+            && previous.as_ref().is_some_and(|previous| {
+                previous.view == shelf.view
+                    && previous.sort == shelf.sort
+                    && previous.books == shelf.books
+                    && previous.collections == shelf.collections
+                    && previous.want_to_read == shelf.want_to_read
+                    && if self.source.ivars().collection.is_none() {
+                        previous.user_memberships == shelf.user_memberships
+                    } else {
+                        previous.collection == shelf.collection
+                    }
+            });
         if books_unchanged
             && previous.as_ref().is_some_and(|previous| {
                 previous.remove_downloads_when_finished == shelf.remove_downloads_when_finished
@@ -295,53 +353,75 @@ impl LibraryList {
         {
             return;
         }
-        let mtm = self.controller.mtm();
-        let weak = Weak::from_retained(&self.source);
-        let select = move || {
-            if let Some(source) = weak.load() {
-                source.set_selecting(true);
-            }
-        };
-        self.source.ivars().chrome.more.setMenu(Some(&library_menu(
-            &shelf,
-            self.source.ivars().collection.is_none(),
-            select,
-            mtm,
-        )));
-        if books_unchanged {
+        let old_rows = (!books_unchanged).then(|| {
+            self.source
+                .ivars()
+                .rows
+                .replace(self.source.rows_for(&shelf))
+        });
+        self.source
+            .ivars()
+            .chrome
+            .more
+            .setMenu(Some(&library_menu(&shelf, &self.source)));
+        let Some(old_rows) = old_rows else {
             return;
-        }
+        };
         let same_layout = previous
             .as_ref()
             .is_some_and(|previous| previous.view == shelf.view && previous.sort == shelf.sort);
-        if previous.is_none_or(|previous| previous.view != shelf.view) {
+        if previous
+            .as_ref()
+            .is_none_or(|previous| previous.view != shelf.view)
+        {
             self.lay_out(shelf.view);
         }
-        let ids = self
-            .source
-            .with_books(|books| books.iter().map(|book| book.id.clone()).collect::<Vec<_>>());
-        if let Some(selection) = self.source.ivars().selection.borrow_mut().as_mut() {
-            selection.retain(|id| ids.contains(id));
+        let books = self.source.books_in(&shelf);
+        if let ShelfMode::Select(selection) = &mut *self.source.ivars().mode.borrow_mut() {
+            let ids: HashSet<&str> = books.iter().map(|book| book.id.as_str()).collect();
+            selection.retain(|id| ids.contains(id.as_str()));
         }
         self.source.update_chrome();
-        self.empty.setHidden(!ids.is_empty());
-        let removed: Vec<usize> = (0..before.len())
-            .filter(|&index| !ids.contains(&before[index].id))
+        let after: Vec<_> = self
+            .source
+            .ivars()
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| row.item(&shelf, books))
             .collect();
-        let inserted: Vec<usize> = (0..ids.len())
-            .filter(|&index| !before.iter().any(|book| book.id == ids[index]))
+        self.empty.setHidden(!after.is_empty());
+        let Some(previous) = previous.filter(|_| same_layout) else {
+            self.grid.reloadData();
+            return;
+        };
+        let before: Vec<_> = old_rows
+            .into_iter()
+            .map(|row| row.item(&previous, self.source.books_in(&previous)))
+            .collect();
+        let old_by_id: HashMap<_, _> = before.iter().map(|item| (item.id(), item)).collect();
+        let new_ids: HashSet<_> = after.iter().map(ShelfItem::id).collect();
+        let removed: Vec<_> = before
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| (!new_ids.contains(&item.id())).then_some(index))
+            .collect();
+        let inserted: Vec<_> = after
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| (!old_by_id.contains_key(&item.id())).then_some(index))
             .collect();
         let kept_before = before
             .iter()
-            .map(|book| &book.id)
-            .filter(|id| ids.contains(id));
-        let kept_after = ids
+            .map(ShelfItem::id)
+            .filter(|id| new_ids.contains(id));
+        let kept_after = after
             .iter()
-            .filter(|id| before.iter().any(|book| &book.id == *id));
+            .map(ShelfItem::id)
+            .filter(|id| old_by_id.contains_key(id));
         // 增删书时让格子用系统的插入、删除动画让位；顺序变了或网格还没算过行数（数目对不上）就整体重载，
         // 不然 performBatchUpdates 会因前后数目不符直接崩。
-        let animate = same_layout
-            && self.grid.window().is_some()
+        let animate = self.grid.window().is_some()
             && (!removed.is_empty() || !inserted.is_empty())
             && kept_before.eq(kept_after)
             && self.grid.numberOfItemsInSection(0) == before.len() as NSInteger;
@@ -356,14 +436,18 @@ impl LibraryList {
                 .collect();
             NSArray::from_retained_slice(&paths)
         };
-        let changed: Vec<usize> = (0..ids.len())
-            .filter(|&index| {
-                self.source.with_books(|books| {
-                    before
-                        .iter()
-                        .find(|book| book.id == books[index].id)
-                        .is_some_and(|book| book != &books[index])
-                })
+        let menus_changed = previous.collections != shelf.collections
+            || previous.want_to_read != shelf.want_to_read;
+        let changed: Vec<_> = after
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                old_by_id
+                    .get(&item.id())
+                    .is_some_and(|old| {
+                        *old != item || (menus_changed && matches!(item, ShelfItem::Book(_)))
+                    })
+                    .then_some(index)
             })
             .collect();
         let grid = self.grid.clone();
@@ -414,8 +498,8 @@ impl LibraryList {
     }
 }
 
-const CELL: &str = "book";
-const REORDER_HANDLE: NSInteger = 1;
+const BOOK_CELL: &str = "book";
+const COLLECTION_CELL: &str = "collection";
 const COVER: NSInteger = 2;
 
 define_class!(
@@ -431,7 +515,7 @@ define_class!(
     unsafe impl UICollectionViewDataSource for BookSource {
         #[unsafe(method(collectionView:numberOfItemsInSection:))]
         fn items(&self, _view: &UICollectionView, _section: NSInteger) -> NSInteger {
-            self.with_books(|books| books.len()) as NSInteger
+            self.ivars().rows.borrow().len() as NSInteger
         }
 
         #[unsafe(method_id(collectionView:cellForItemAtIndexPath:))]
@@ -440,20 +524,30 @@ define_class!(
             view: &UICollectionView,
             index_path: &NSIndexPath,
         ) -> Retained<UICollectionViewCell> {
+            let row = index_path.item() as usize;
+            let reuse = match self.ivars().rows.borrow().get(row) {
+                Some(ShelfRow::Collection(..)) => COLLECTION_CELL,
+                _ => BOOK_CELL,
+            };
             let cell = view.dequeueReusableCellWithReuseIdentifier_forIndexPath(
-                &NSString::from_str(CELL),
+                &NSString::from_str(reuse),
                 index_path,
             );
-            let row = index_path.item() as usize;
-            let shelf = self.ivars().shelf.borrow().clone();
             // 刚换布局时复用来的格子还是旧尺寸，按布局的尺寸摆。
             let size = view
                 .collectionViewLayout()
                 .downcast::<UICollectionViewFlowLayout>()
                 .map_or(cell.bounds().size, |layout| layout.itemSize());
-            self.with_books(|books| {
-                if let (Some(book), Some(shelf)) = (books.get(row), shelf) {
-                    fill_cell(&cell, book, &shelf, size, self);
+            let _ = self.with_item(row, |item, shelf| {
+                let content = cell.contentView();
+                for view in content.subviews() {
+                    view.removeFromSuperview();
+                }
+                match item {
+                    ShelfItem::Book(book) => fill_cell(&content, book, shelf, size, self),
+                    ShelfItem::Collection(collection, covers) => {
+                        fill_collection_cell(&content, collection, covers, shelf.view, size, self.mtm());
+                    }
                 }
             });
             cell
@@ -466,15 +560,24 @@ define_class!(
 
         #[unsafe(method(collectionView:moveItemAtIndexPath:toIndexPath:))]
         fn moved(&self, _view: &UICollectionView, from: &NSIndexPath, to: &NSIndexPath) {
-            let mut order = self.with_books(|books| {
-                books.iter().map(|book| book.id.clone()).collect::<Vec<_>>()
-            });
-            let (from, to) = (from.item() as usize, to.item() as usize);
-            if from < order.len() && to < order.len() {
-                let id = order.remove(from);
-                order.insert(to, id);
-                emit(ShellEvent::Reorder(order));
+            if !self.reorderable() {
+                return;
             }
+            let (from, to) = (from.item() as usize, to.item() as usize);
+            let mut rows = self.ivars().rows.borrow_mut();
+            if from == to || from >= rows.len() || to >= rows.len() {
+                return;
+            }
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            let order = self.with_books(|books| {
+                rows.iter().filter_map(|row| match row {
+                    ShelfRow::Book(index) => Some(books[*index].id.clone()),
+                    ShelfRow::Collection(..) => None,
+                }).collect()
+            });
+            drop(rows);
+            emit(ShellEvent::Reorder(order));
         }
     }
 
@@ -490,10 +593,9 @@ define_class!(
     unsafe impl UIGestureRecognizerDelegate for BookSource {
         #[unsafe(method(gestureRecognizerShouldBegin:))]
         fn should_begin_reorder(&self, press: &UIGestureRecognizer) -> bool {
-            self.ivars().grid.borrow().load().is_some_and(|grid| {
+            self.reorderable() && self.ivars().grid.borrow().load().is_some_and(|grid| {
                 let point = press.locationInView(Some(&grid));
-                grid.indexPathForItemAtPoint(point)
-                    .is_some_and(|index| on_reorder_handle(&grid, &index, point))
+                grid.indexPathForItemAtPoint(point).is_some()
             })
         }
     }
@@ -502,11 +604,11 @@ define_class!(
         #[unsafe(method_id(collectionView:contextMenuConfigurationForItemsAtIndexPaths:point:))]
         fn context_menu(
             &self,
-            view: &UICollectionView,
+            _view: &UICollectionView,
             indexes: &NSArray<NSIndexPath>,
-            point: CGPoint,
+            _point: CGPoint,
         ) -> Option<Retained<UIContextMenuConfiguration>> {
-            self.context_menu_at(view, indexes, point)
+            self.context_menu_at(indexes)
         }
 
         #[unsafe(method_id(collectionView:contextMenuConfiguration:highlightPreviewForItemAtIndexPath:))]
@@ -547,12 +649,15 @@ define_class!(
         fn select(&self, view: &UICollectionView, index_path: &NSIndexPath) {
             view.deselectItemAtIndexPath_animated(index_path, false);
             let row = index_path.item() as usize;
-            let Some(id) = self.with_books(|books| books.get(row).map(|book| book.id.clone())) else {
+            let Some(Some(id)) = self.with_item(row, |item, _| match item {
+                ShelfItem::Book(book) => Some(book.id.clone()),
+                ShelfItem::Collection(..) => None,
+            }) else {
                 return;
             };
             // 多选态下点书是勾选或取消（Q5），不打开。
-            let toggled = match self.ivars().selection.borrow_mut().as_mut() {
-                Some(selection) => {
+            let toggled = match &mut *self.ivars().mode.borrow_mut() {
+                ShelfMode::Select(selection) => {
                     match selection.iter().position(|selected| *selected == id) {
                         Some(at) => {
                             selection.remove(at);
@@ -561,7 +666,8 @@ define_class!(
                     }
                     true
                 }
-                None => false,
+                ShelfMode::Browse => false,
+                ShelfMode::Arrange => return,
             };
             if !toggled {
                 if let Some(cover) = cell_cover(view, index_path) {
@@ -608,29 +714,22 @@ define_class!(
 impl BookSource {
     fn context_menu_at(
         &self,
-        view: &UICollectionView,
         indexes: &NSArray<NSIndexPath>,
-        point: CGPoint,
     ) -> Option<Retained<UIContextMenuConfiguration>> {
-        if self.ivars().selection.borrow().is_some() || indexes.count() != 1 {
+        if !matches!(*self.ivars().mode.borrow(), ShelfMode::Browse) || indexes.count() != 1 {
             return None;
         }
         let index = indexes.firstObject()?;
-        if on_reorder_handle(view, &index, point) {
-            return None;
-        }
-        let shelf = self.ivars().shelf.borrow().clone()?;
-        let menu = self.with_books(|books| {
-            books.get(index.item() as usize).map(|book| {
-                book_menu(
-                    book,
-                    &shelf,
-                    self.user_collection(&shelf),
-                    false,
-                    self.mtm(),
-                )
-            })
-        })?;
+        let menu = self.with_item(index.item() as usize, |item, shelf| match item {
+            ShelfItem::Book(book) => Some(book_menu(
+                book,
+                shelf,
+                self.user_collection(shelf),
+                false,
+                self.mtm(),
+            )),
+            ShelfItem::Collection(..) => None,
+        })??;
         let provider = RcBlock::new(move |_: NonNull<NSArray<UIMenuElement>>| {
             Retained::autorelease_ptr(menu.clone())
         });
@@ -655,25 +754,75 @@ impl BookSource {
             })
     }
 
-    /// 这一页列的书：书库页是全部，分类页是那个分类的。
-    fn with_books<R>(&self, f: impl FnOnce(&[Book]) -> R) -> R {
-        let shelf = self.ivars().shelf.borrow();
-        let books = match (shelf.as_deref(), self.ivars().collection) {
-            (Some(shelf), None) => shelf.books.as_slice(),
-            (Some(shelf), Some(id)) => shelf
+    fn books_in<'a>(&self, shelf: &'a Shelf) -> &'a [Book] {
+        match self.ivars().collection {
+            None => &shelf.books,
+            Some(id) => shelf
                 .collection
                 .as_ref()
                 .filter(|(collection, _)| collection.id == id)
                 .map_or(&[][..], |(_, books)| books.as_slice()),
-            (None, _) => &[],
-        };
-        f(books)
+        }
     }
 
-    /// 只有书库本身、按 Manual 排、不在多选时能拖动换位置。
+    fn with_books<R>(&self, f: impl FnOnce(&[Book]) -> R) -> R {
+        let shelf = self.ivars().shelf.borrow();
+        f(shelf
+            .as_deref()
+            .map_or(&[][..], |shelf| self.books_in(shelf)))
+    }
+
+    fn with_item<R>(&self, index: usize, f: impl FnOnce(ShelfItem<'_>, &Shelf) -> R) -> Option<R> {
+        let shelf = self.ivars().shelf.borrow().clone()?;
+        let row = self.ivars().rows.borrow().get(index).copied()?;
+        Some(f(row.item(&shelf, self.books_in(&shelf)), &shelf))
+    }
+
+    fn rows_for(&self, shelf: &Shelf) -> Vec<ShelfRow> {
+        let books = self.books_in(shelf);
+        if self.ivars().collection.is_some()
+            || !matches!(*self.ivars().mode.borrow(), ShelfMode::Browse)
+            || shelf.user_memberships.is_empty()
+        {
+            return (0..books.len()).map(ShelfRow::Book).collect();
+        }
+
+        let mut covers_by_collection: HashMap<_, _> = shelf
+            .collections
+            .iter()
+            .filter(|collection| collection.kind == CollectionKind::User && !collection.hidden)
+            .map(|collection| (collection.id, [None; 3]))
+            .collect();
+        let mut rows = Vec::new();
+        for (index, book) in books.iter().enumerate() {
+            let mut ungrouped = true;
+            for id in shelf.user_memberships.get(&book.id).into_iter().flatten() {
+                let Some(covers) = covers_by_collection.get_mut(id) else {
+                    continue;
+                };
+                ungrouped = false;
+                if let Some(slot) = covers.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(index);
+                }
+            }
+            if ungrouped {
+                rows.push((index, ShelfRow::Book(index)));
+            }
+        }
+        for (index, collection) in shelf.collections.iter().enumerate() {
+            if let Some(covers) = covers_by_collection.remove(&collection.id)
+                && let Some(first) = covers[0]
+            {
+                rows.push((first, ShelfRow::Collection(index, covers)));
+            }
+        }
+        rows.sort_by_key(|(first, _)| *first);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
     fn reorderable(&self) -> bool {
         self.ivars().collection.is_none()
-            && self.ivars().selection.borrow().is_none()
+            && matches!(*self.ivars().mode.borrow(), ShelfMode::Arrange)
             && self
                 .ivars()
                 .shelf
@@ -682,13 +831,19 @@ impl BookSource {
                 .is_some_and(|shelf| shelf.sort == Sort::Manual)
     }
 
-    /// 进出多选（Q4、Q7）：右上换钮，标签栏换成多选工具栏，封面变淡或恢复。
-    fn set_selecting(&self, on: bool) {
-        *self.ivars().selection.borrow_mut() = on.then(Vec::new);
+    fn set_mode(&self, mode: ShelfMode) {
+        let selecting = matches!(mode, ShelfMode::Select(_));
+        let arranging = matches!(mode, ShelfMode::Arrange);
+        *self.ivars().mode.borrow_mut() = mode;
+        if let Some(shelf) = self.ivars().shelf.borrow().as_deref() {
+            self.ivars().rows.replace(self.rows_for(shelf));
+        }
         let chrome = &self.ivars().chrome;
         // 右边的钮从右往左排。
-        let items = if on {
+        let items = if selecting {
             vec![chrome.done.clone(), chrome.select_all.clone()]
+        } else if arranging {
+            vec![chrome.done.clone()]
         } else {
             // ≡ 和"…"是两个分开的玻璃圆钮（K2）：中间的固定间隔把它们分成两组。
             let mut items = vec![chrome.more.clone()];
@@ -703,17 +858,17 @@ impl BookSource {
             .navigationItem()
             .setRightBarButtonItems_animated(Some(&NSArray::from_retained_slice(&items)), true);
         if let Some(tabs) = chrome.controller.tabBarController() {
-            tabs.setTabBarHidden_animated(on, true);
+            tabs.setTabBarHidden_animated(selecting || arranging, true);
         }
         // 分类页多选时不能返回：返回钮藏起来，侧滑返回也关掉，不然回到书库时标签栏还藏着。
         chrome
             .controller
             .navigationItem()
-            .setHidesBackButton_animated(on, true);
+            .setHidesBackButton_animated(selecting, true);
         if let Some(navigation) = chrome.controller.navigationController() {
-            navigation.setToolbarHidden_animated(!on, true);
+            navigation.setToolbarHidden_animated(!selecting, true);
             if let Some(pop) = navigation.interactivePopGestureRecognizer() {
-                pop.setEnabled(!on);
+                pop.setEnabled(!selecting);
             }
         }
         self.update_chrome();
@@ -726,7 +881,7 @@ impl BookSource {
     fn select_all(&self) {
         let ids =
             self.with_books(|books| books.iter().map(|book| book.id.clone()).collect::<Vec<_>>());
-        if let Some(selection) = self.ivars().selection.borrow_mut().as_mut() {
+        if let ShelfMode::Select(selection) = &mut *self.ivars().mode.borrow_mut() {
             *selection = if selection.len() == ids.len() {
                 Vec::new()
             } else {
@@ -740,7 +895,10 @@ impl BookSource {
     }
 
     fn selected(&self) -> Vec<String> {
-        self.ivars().selection.borrow().clone().unwrap_or_default()
+        match &*self.ivars().mode.borrow() {
+            ShelfMode::Select(selection) => selection.clone(),
+            ShelfMode::Browse | ShelfMode::Arrange => Vec::new(),
+        }
     }
 
     /// 删书先确认（I42），删了就退出多选。
@@ -756,7 +914,7 @@ impl BookSource {
         let weak = Weak::new(self);
         confirm_remove(&title, ids, move || {
             if let Some(source) = weak.load() {
-                source.set_selecting(false);
+                source.set_mode(ShelfMode::Browse);
             }
         });
     }
@@ -775,8 +933,9 @@ impl BookSource {
 
     /// 按选中了几本更新 Select All 的字和工具栏：一本没选时工具栏的钮都是灰的（Q6）。
     fn update_chrome(&self) {
-        let Some(count) = self.ivars().selection.borrow().as_ref().map(Vec::len) else {
-            return;
+        let count = match &*self.ivars().mode.borrow() {
+            ShelfMode::Select(selection) => selection.len(),
+            ShelfMode::Browse | ShelfMode::Arrange => return,
         };
         let total = self.with_books(|books| books.len());
         let chrome = &self.ivars().chrome;
@@ -803,7 +962,7 @@ impl BookSource {
         let weak = Weak::new(self);
         let added = move || {
             if let Some(source) = weak.load() {
-                source.set_selecting(false);
+                source.set_mode(ShelfMode::Browse);
             }
         };
         chrome.add_to.setMenu(Some(&add_to_collection_menu(
@@ -818,12 +977,9 @@ impl BookSource {
 
 /// 书库右上的"…"菜单（新录屏 `crops/lib_menu.png`）：Grid/List 一组，Sort by… 一组，当前项打勾。
 /// Import Books… 留作 Lectio 的本地导入入口。
-fn library_menu(
-    shelf: &Shelf,
-    root: bool,
-    select: impl Fn() + 'static,
-    mtm: MainThreadMarker,
-) -> Retained<UIMenu> {
+fn library_menu(shelf: &Shelf, source: &BookSource) -> Retained<UIMenu> {
+    let mtm = source.mtm();
+    let root = source.ivars().collection.is_none();
     let checked = |item: Retained<UIAction>, on: bool| {
         if on {
             item.setState(UIMenuElementState::On);
@@ -857,7 +1013,27 @@ fn library_menu(
             shelf.sort == sort,
         )
     });
-    let select = menu_action(&tr("Select"), "checkmark.circle", select, mtm);
+    let mode_action = |title, icon, mode: fn() -> ShelfMode| {
+        let weak = Weak::new(source);
+        Retained::into_super(menu_action(
+            &tr(title),
+            icon,
+            move || {
+                if let Some(source) = weak.load() {
+                    source.set_mode(mode());
+                }
+            },
+            mtm,
+        ))
+    };
+    let mut edit = vec![mode_action("Select", "checkmark.circle", || {
+        ShelfMode::Select(Vec::new())
+    })];
+    if root && shelf.sort == Sort::Manual && !shelf.books.is_empty() {
+        edit.push(mode_action("Arrange Books", "line.3.horizontal", || {
+            ShelfMode::Arrange
+        }));
+    }
     let import = menu_action(&tr("Import Books…"), "plus", pick_books, mtm);
     let removal =
         [("Automatically When Finished", true), ("Manually", false)].map(|(title, on)| {
@@ -898,7 +1074,7 @@ fn library_menu(
     menu(
         "",
         &[
-            Retained::into_super(inline_menu("", &[Retained::into_super(select)], mtm)),
+            Retained::into_super(inline_menu("", &edit, mtm)),
             Retained::into_super(inline_menu("", &views, mtm)),
             Retained::into_super(inline_menu(&tr("Sort by…"), &sorts, mtm)),
             Retained::into_super(inline_menu("", &[Retained::into_super(downloads)], mtm)),
@@ -1354,24 +1530,12 @@ fn progress_text(book: &Book) -> String {
 /// 一格：网格是封面加下面一行，列表是缩略图加书名、作者、进度。格子会被复用，先清空再摆。
 /// `selected` 不是 None 时在多选态（新录屏 `f025500.png`）：没选的封面变淡，选了的封面右下角有勾，
 /// 网格里封面下面那一行不显示，列表里没有"…"。
-fn fill_cell(
-    cell: &UICollectionViewCell,
-    book: &Book,
-    shelf: &Shelf,
-    size: CGSize,
-    source: &BookSource,
-) {
+fn fill_cell(content: &UIView, book: &Book, shelf: &Shelf, size: CGSize, source: &BookSource) {
     let mtm = source.mtm();
-    let selected = source
-        .ivars()
-        .selection
-        .borrow()
-        .as_ref()
-        .map(|ids| ids.contains(&book.id));
-    let content = cell.contentView();
-    for view in content.subviews() {
-        view.removeFromSuperview();
-    }
+    let selected = match &*source.ivars().mode.borrow() {
+        ShelfMode::Select(selection) => Some(selection.contains(&book.id)),
+        ShelfMode::Browse | ShelfMode::Arrange => None,
+    };
     let cover_alpha = if selected == Some(false) { 0.4 } else { 1.0 };
     let more = book_button(book, shelf, source.user_collection(shelf), mtm);
     match shelf.view {
@@ -1421,12 +1585,7 @@ fn fill_cell(
                 CGPoint::new(size.width - 36.0, 41.0),
                 CGSize::new(36.0, 32.0),
             ));
-            let separator = UIView::initWithFrame(
-                UIView::alloc(mtm),
-                CGRect::new(CGPoint::new(0.0, SEPARATOR_Y), CGSize::new(size.width, 0.5)),
-            );
-            separator.setBackgroundColor(Some(&UIColor::separatorColor()));
-            content.addSubview(&separator);
+            add_list_separator(content, size.width, mtm);
         }
     }
     if selected.is_none() {
@@ -1435,7 +1594,6 @@ fn fill_cell(
                 UIImageView::alloc(mtm),
                 symbol("line.3.horizontal", 16.0).as_deref(),
             );
-            grip.setTag(REORDER_HANDLE);
             unsafe { grip.setTintColor(Some(&UIColor::secondaryLabelColor())) };
             grip.setContentMode(UIViewContentMode::Center);
             let more_frame = more.frame();
@@ -1470,6 +1628,122 @@ fn fill_cell(
         }
         content.addSubview(&more);
     }
+}
+
+fn fill_collection_cell(
+    content: &UIView,
+    collection: &Collection,
+    covers: [Option<&Book>; 3],
+    layout: LibraryView,
+    size: CGSize,
+    mtm: MainThreadMarker,
+) {
+    let (art_size, text_origin, text_width) = match layout {
+        LibraryView::Grid => {
+            let height = size.width * COVER_RATIO;
+            (
+                CGSize::new(size.width, height),
+                CGPoint::new(0.0, height + 5.0),
+                size.width,
+            )
+        }
+        LibraryView::List => {
+            add_list_separator(content, size.width, mtm);
+            let chevron = UIImageView::initWithImage(
+                UIImageView::alloc(mtm),
+                symbol("chevron.forward", 13.0).as_deref(),
+            );
+            unsafe { chevron.setTintColor(Some(&UIColor::tertiaryLabelColor())) };
+            chevron.setContentMode(UIViewContentMode::Center);
+            chevron.setFrame(CGRect::new(
+                CGPoint::new(size.width - 28.0, 23.0),
+                CGSize::new(28.0, 32.0),
+            ));
+            content.addSubview(&chevron);
+            (
+                LIST_THUMBNAIL,
+                CGPoint::new(TEXT_X, 16.0),
+                size.width - TEXT_X - 36.0,
+            )
+        }
+    };
+
+    let artwork = UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, art_size));
+    artwork.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
+    artwork
+        .layer()
+        .setCornerRadius((art_size.width * 0.07).clamp(4.0, 12.0));
+    let layers = covers.iter().flatten().count().saturating_sub(1) as CGFloat;
+    let card_size = CGSize::new(art_size.width * 0.73, art_size.height * 0.78);
+    for (depth, book) in covers.into_iter().enumerate().rev() {
+        let Some(book) = book else { continue };
+        let offset = depth as CGFloat - layers / 2.0;
+        let frame = CGRect::new(
+            CGPoint::new(
+                (art_size.width - card_size.width) / 2.0 + offset * art_size.width * 0.085,
+                (art_size.height - card_size.height) / 2.0 - offset * art_size.height * 0.06,
+            ),
+            card_size,
+        );
+        let card = cover_view(book, frame, mtm);
+        card.setTag(0);
+        artwork.addSubview(&card);
+    }
+    content.addSubview(&artwork);
+
+    let name = collection_title(collection);
+    let count = tr_numbers(
+        if collection.count == 1 {
+            "{0} book"
+        } else {
+            "{0} books"
+        },
+        &[collection.count],
+    );
+    let title = label(
+        &name,
+        15.0,
+        unsafe { UIFontWeightSemibold },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    title.setFrame(CGRect::new(text_origin, CGSize::new(text_width, 20.0)));
+    title.setIsAccessibilityElement(false, mtm);
+    content.addSubview(&title);
+    let detail = label(
+        &count,
+        12.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::secondaryLabelColor(),
+        mtm,
+    );
+    detail.setFrame(CGRect::new(
+        CGPoint::new(text_origin.x, text_origin.y + 19.0),
+        CGSize::new(text_width, 16.0),
+    ));
+    detail.setIsAccessibilityElement(false, mtm);
+    content.addSubview(&detail);
+
+    let collection = collection.clone();
+    let button = UIButton::new(mtm);
+    button.setFrame(CGRect::new(CGPoint::ZERO, size));
+    button.setAccessibilityLabel(Some(&NSString::from_str(&name)), mtm);
+    button.setAccessibilityValue(Some(&NSString::from_str(&count)), mtm);
+    button.addAction_forControlEvents(
+        &action(move || open_collection(&collection), mtm),
+        UIControlEvents::PrimaryActionTriggered,
+    );
+    press_feedback(&button, &artwork);
+    content.addSubview(&button);
+}
+
+fn add_list_separator(content: &UIView, width: CGFloat, mtm: MainThreadMarker) {
+    let separator = UIView::initWithFrame(
+        UIView::alloc(mtm),
+        CGRect::new(CGPoint::new(0.0, SEPARATOR_Y), CGSize::new(width, 0.5)),
+    );
+    separator.setBackgroundColor(Some(&UIColor::separatorColor()));
+    content.addSubview(&separator);
 }
 
 fn cell_cover(view: &UICollectionView, index_path: &NSIndexPath) -> Option<Retained<UIView>> {
@@ -1511,14 +1785,6 @@ fn cover_preview(
         &parameters,
         &target,
     ))
-}
-
-fn on_reorder_handle(view: &UICollectionView, index: &NSIndexPath, point: CGPoint) -> bool {
-    view.cellForItemAtIndexPath(index)
-        .and_then(|cell| cell.contentView().viewWithTag(REORDER_HANDLE))
-        .is_some_and(|grip| {
-            grip.pointInside_withEvent(view.convertPoint_toView(point, Some(&grip)), None)
-        })
 }
 
 /// 选中的勾：黑底白勾的小圆，贴在封面 `cover` 的右下角里面。

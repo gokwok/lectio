@@ -28,6 +28,9 @@
 "Select All" = "全选";
 "Add to…" = "添加到…";
 "No Books" = "无图书";
+"{0} book" = "{0}本图书"; /* lectio-only */
+"{0} books" = "{0}本图书"; /* lectio-only */
+"Arrange Books" = "排列图书"; /* lectio-only */
 "Books you add to this collection appear here." = "添加到此藏书的图书将显示在这里。"; /* unverified */
 "Books you import or open in Lectio appear here." = "在Lectio中导入或打开的图书将显示在这里。"; /* lectio-only */
 "Import Books" = "导入图书"; /* lectio-only */
