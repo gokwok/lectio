@@ -69,6 +69,15 @@
 "{0}%" = "{0}%"; /* lectio-only */
 "NEW" = "新增";
 
+/* app/src/shelf/overview.rs */
+"{0} · {1} finished" = "{0} · 已读完{1}本";
+"{0} · {1}" = "{0} · {1}";
+"Add Books" = "添加图书";
+"Import books into your library to add them here." = "先将图书导入书库，再添加到此藏书。";
+"Manage Books" = "管理图书";
+"Start Reading" = "开始阅读";
+"Read Again" = "再次阅读";
+
 /* app/src/home.rs */
 "Reading Goals, {0} of {1} minute" = "阅读目标，已读{0}分钟，目标{1}分钟"; /* unverified */
 "Reading Goals, {0} of {1} minutes" = "阅读目标，已读{0}分钟，目标{1}分钟"; /* unverified */

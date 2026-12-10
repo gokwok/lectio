@@ -1,6 +1,8 @@
 //! Library 标签页：书的封面网格或列表、右上的"…"菜单、每本书的"…"菜单。数据由 Shell 整理成 `Shelf` 交来，
 //! 操作作为 `ShellEvent` 交回。
 
+mod overview;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,16 +24,18 @@ use objc2_ui_kit::{
     NSIndexPathUIKitAdditions, NSObjectUIAccessibility, NSTextAlignment, UIAction,
     UIActivityViewController, UIAlertAction, UIAlertActionStyle, UIAlertController,
     UIAlertControllerStyle, UIBarButtonItem, UIBarButtonItemStyle, UIBarButtonSystemItem,
-    UIBezierPath, UIButton, UIButtonConfiguration, UICollectionView, UICollectionViewCell,
-    UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewFlowLayout, UIColor,
-    UIContentUnavailableConfiguration, UIContentUnavailableView, UIContextMenuConfiguration,
-    UIControl, UIControlEvents, UIEdgeInsets, UIFontWeightRegular, UIFontWeightSemibold,
-    UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
-    UIGraphicsImageRenderer, UIGraphicsImageRendererContext, UIGraphicsImageRendererFormat,
-    UIImage, UIImageOrientation, UIImageView, UILabel, UILongPressGestureRecognizer, UIMenu,
-    UIMenuElement, UIMenuElementAttributes, UIMenuElementSize, UIMenuElementState, UIMenuOptions,
-    UIPreviewParameters, UIPreviewTarget, UIScrollView, UIScrollViewDelegate, UITargetedPreview,
-    UIView, UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode, UIViewController,
+    UIBezierPath, UIButton, UIButtonConfiguration, UICollectionElementKindSectionHeader,
+    UICollectionReusableView, UICollectionView, UICollectionViewCell, UICollectionViewDataSource,
+    UICollectionViewDelegate, UICollectionViewDelegateFlowLayout, UICollectionViewFlowLayout,
+    UICollectionViewLayout, UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
+    UIContextMenuConfiguration, UIControl, UIControlEvents, UIEdgeInsets, UIFontWeightRegular,
+    UIFontWeightSemibold, UIGestureRecognizer, UIGestureRecognizerDelegate,
+    UIGestureRecognizerState, UIGraphicsImageRenderer, UIGraphicsImageRendererContext,
+    UIGraphicsImageRendererFormat, UIImage, UIImageOrientation, UIImageView, UILabel,
+    UILongPressGestureRecognizer, UIMenu, UIMenuElement, UIMenuElementAttributes,
+    UIMenuElementSize, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIPreviewTarget,
+    UIScrollView, UIScrollViewDelegate, UITargetedPreview, UITraitEnvironment, UIView,
+    UIViewAnimationOptions, UIViewAutoresizing, UIViewContentMode, UIViewController,
 };
 
 use crate::collections::{collection_title, edit_collection, edit_collection_after_save};
@@ -42,6 +46,7 @@ use crate::tabs::{
     collapse_inline_title, emit, library_shelf, open_book_from_cover, open_collection, pick_books,
     show_collections, top_controller,
 };
+use overview::CollectionOverview;
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
 // 右列 x 232–408，封面框高是宽的 1.5 倍，封面保持原比例、底对齐；封面下面一行（中心约在封面底下 20pt）
@@ -78,6 +83,7 @@ pub struct SourceState {
     rows: RefCell<Vec<ShelfRow>>,
     collection: Option<i64>,
     grid: RefCell<Weak<UICollectionView>>,
+    overview: RefCell<Option<CollectionOverview>>,
     mode: RefCell<ShelfMode>,
     chrome: Chrome,
 }
@@ -194,6 +200,7 @@ impl LibraryList {
             rows: RefCell::new(Vec::new()),
             collection,
             grid: RefCell::new(Weak::default()),
+            overview: RefCell::new(None),
             mode: RefCell::new(ShelfMode::Browse),
             chrome,
         });
@@ -254,6 +261,16 @@ impl LibraryList {
                     &NSString::from_str(reuse),
                 );
             }
+            if collection.is_some() {
+                grid.registerClass_forSupplementaryViewOfKind_withReuseIdentifier(
+                    Some(UICollectionReusableView::class()),
+                    UICollectionElementKindSectionHeader,
+                    &NSString::from_str(COLLECTION_HEADER),
+                );
+            }
+        }
+        if collection.is_some() {
+            overview::watch_content_size(&grid);
         }
         // 手动排序时长按一本书拖动换位置（推断项 I40）。
         let reorder = unsafe {
@@ -367,6 +384,14 @@ impl LibraryList {
         let Some(old_rows) = old_rows else {
             return;
         };
+        if self.source.ivars().collection.is_some()
+            && previous.as_ref().is_none_or(|previous| {
+                previous.collection != shelf.collection
+                    || previous.books.is_empty() != shelf.books.is_empty()
+            })
+        {
+            self.update_collection_overview(&shelf);
+        }
         let same_layout = previous
             .as_ref()
             .is_some_and(|previous| previous.view == shelf.view && previous.sort == shelf.sort);
@@ -390,7 +415,8 @@ impl LibraryList {
             .iter()
             .map(|row| row.item(&shelf, books))
             .collect();
-        self.empty.setHidden(!after.is_empty());
+        self.empty
+            .setHidden(!after.is_empty() || self.source.ivars().overview.borrow().is_some());
         let Some(previous) = previous.filter(|_| same_layout) else {
             self.grid.reloadData();
             return;
@@ -463,6 +489,39 @@ impl LibraryList {
         }
     }
 
+    fn update_collection_overview(&self, shelf: &Shelf) {
+        let state = self.source.ivars();
+        let next = self.source.user_collection(shelf).map(|collection| {
+            self.controller
+                .setTitle(Some(&NSString::from_str(&collection.name)));
+            let id = collection.id;
+            let weak = Weak::from_retained(&self.source);
+            let overview = CollectionOverview::new(
+                collection,
+                self.source.books_in(shelf),
+                !shelf.books.is_empty(),
+                move || {
+                    let Some(source) = weak.load() else { return };
+                    let shelf = source.ivars().shelf.borrow().clone();
+                    if let Some(shelf) = shelf {
+                        edit_collection(shelf, Some(id), Vec::new());
+                    }
+                },
+                self.controller.mtm(),
+            );
+            overview.set_actions_enabled(matches!(*state.mode.borrow(), ShelfMode::Browse));
+            overview
+        });
+        if let Some(previous) = state.overview.replace(next) {
+            let container = previous.view.superview();
+            previous.view.removeFromSuperview();
+            if let (Some(container), Some(next)) = (container, state.overview.borrow().as_ref()) {
+                container.addSubview(&next.view);
+            }
+        }
+        self.grid.collectionViewLayout().invalidateLayout();
+    }
+
     fn lay_out(&self, view: LibraryView) {
         let Some(layout) = self
             .grid
@@ -500,6 +559,7 @@ impl LibraryList {
 
 const BOOK_CELL: &str = "book";
 const COLLECTION_CELL: &str = "collection";
+const COLLECTION_HEADER: &str = "collection-overview";
 const COVER: NSInteger = 2;
 
 define_class!(
@@ -513,6 +573,25 @@ define_class!(
     unsafe impl NSObjectProtocol for BookSource {}
 
     unsafe impl UICollectionViewDataSource for BookSource {
+        #[unsafe(method_id(collectionView:viewForSupplementaryElementOfKind:atIndexPath:))]
+        fn supplementary(
+            &self,
+            view: &UICollectionView,
+            kind: &NSString,
+            index_path: &NSIndexPath,
+        ) -> Retained<UICollectionReusableView> {
+            let header = view.dequeueReusableSupplementaryViewOfKind_withReuseIdentifier_forIndexPath(
+                kind, &NSString::from_str(COLLECTION_HEADER), index_path,
+            );
+            for child in header.subviews() {
+                child.removeFromSuperview();
+            }
+            if let Some(overview) = self.ivars().overview.borrow().as_ref() {
+                header.addSubview(&overview.view);
+            }
+            header
+        }
+
         #[unsafe(method(collectionView:numberOfItemsInSection:))]
         fn items(&self, _view: &UICollectionView, _section: NSInteger) -> NSInteger {
             self.ivars().rows.borrow().len() as NSInteger
@@ -578,6 +657,17 @@ define_class!(
             });
             drop(rows);
             emit(ShellEvent::Reorder(order));
+        }
+    }
+
+    unsafe impl UICollectionViewDelegateFlowLayout for BookSource {
+        #[unsafe(method(collectionView:layout:referenceSizeForHeaderInSection:))]
+        fn header_size(&self, view: &UICollectionView, _layout: &UICollectionViewLayout, _section: NSInteger) -> CGSize {
+            self.ivars().overview.borrow().as_ref().map_or(CGSize::ZERO, |overview| {
+                let inset = view.adjustedContentInset();
+                let width = (view.bounds().size.width - inset.left - inset.right).max(1.0);
+                overview.layout(width, &view.traitCollection())
+            })
         }
     }
 
@@ -835,6 +925,9 @@ impl BookSource {
         let selecting = matches!(mode, ShelfMode::Select(_));
         let arranging = matches!(mode, ShelfMode::Arrange);
         *self.ivars().mode.borrow_mut() = mode;
+        if let Some(overview) = self.ivars().overview.borrow().as_ref() {
+            overview.set_actions_enabled(!selecting && !arranging);
+        }
         if let Some(shelf) = self.ivars().shelf.borrow().as_deref() {
             self.ivars().rows.replace(self.rows_for(shelf));
         }
