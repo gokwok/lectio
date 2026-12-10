@@ -2248,6 +2248,35 @@ impl Reader {
                     .and_then(|source| source.clone().use_render_image(window, cx))
             };
             let Some(decoded) = decoded else {
+                if page.image_only && self.page_images.finished(&image.href) {
+                    let rect = image.rect;
+                    let mut center_y = rect.y + rect.height / 2.0;
+                    if self.scrolling
+                        && rect.height > self.page_height - CONTENT_TOP - CONTENT_BOTTOM
+                        && let Some((_, page_y)) = self
+                            .scroll_pages()
+                            .into_iter()
+                            .find(|&(leaf, _)| leaf == at)
+                    {
+                        let top = rect.y.max(CONTENT_TOP - page_y);
+                        let bottom =
+                            (rect.y + rect.height).min(self.page_height - CONTENT_BOTTOM - page_y);
+                        center_y = (top + bottom) / 2.0;
+                    }
+                    let width = self.leaf_width();
+                    let shift = rect.x + (rect.width - width) / 2.0;
+                    for (label, y) in [
+                        ("Page image unavailable", center_y - 11.0),
+                        ("You can still turn pages.", center_y + 11.0),
+                    ] {
+                        let mut line =
+                            centered_glyphs(&tr(label), y, width, 8.0, self.theme().text(), window);
+                        for item in &mut line {
+                            item.shift_x(shift);
+                        }
+                        paint.extend(line);
+                    }
+                }
                 continue;
             };
             paint.push(Paint::Image {

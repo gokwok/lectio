@@ -214,6 +214,8 @@
 "Page {0} of {1}" = "第{0}页（共{1}页）";
 "Page {0} / {1}" = "第 {0} / 共 {1} 页";
 "This page couldn’t be displayed." = "无法显示此页。";
+"Page image unavailable" = "此页图片缺失或损坏";
+"You can still turn pages." = "可继续翻页。";
 
 /* app/src/native/customize.rs */
 "B" = "B"; /* unverified */
