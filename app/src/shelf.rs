@@ -55,7 +55,7 @@ const GRID_TOP: CGFloat = 34.0;
 // 顶边比网格的封面高 22；书名、作者、进度的中心在行顶下 22、37、57，左缘 x 96；"…"中心 x 400、
 // 和进度同高；分隔线在行顶下 89，x 32–408。
 const ROW: CGFloat = 106.0;
-const THUMB: CGSize = CGSize {
+pub(crate) const LIST_THUMBNAIL: CGSize = CGSize {
     width: 51.0,
     height: 78.0,
 };
@@ -1386,7 +1386,7 @@ fn fill_cell(
             ));
         }
         LibraryView::List => {
-            let thumb = cover_view(book, CGRect::new(CGPoint::new(0.0, 0.0), THUMB), mtm);
+            let thumb = cover_view(book, CGRect::new(CGPoint::ZERO, LIST_THUMBNAIL), mtm);
             thumb.setAlpha(cover_alpha);
             content.addSubview(&thumb);
             if selected == Some(true) {

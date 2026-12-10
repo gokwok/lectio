@@ -347,11 +347,10 @@ impl SearchScreen {
             return;
         }
         for book in matches.by_ref().take(self.library_limit.get()) {
+            let thumbnail = crate::shelf::LIST_THUMBNAIL;
+            let cover = crate::shelf::cover_view(book, CGRect::new(CGPoint::ZERO, thumbnail), mtm);
             let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
-            config.setContentInsets(insets(6.0, 0.0, 6.0, 0.0));
-            config.setImage(symbol("book.closed", 20.0).as_deref());
-            config.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
-            config.setImagePadding(14.0);
+            config.setContentInsets(insets(6.0, thumbnail.width + 16.0, 6.0, 0.0));
             config.setTitleAlignment(UIButtonConfigurationTitleAlignment::Leading);
             config.setTitleLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             config.setSubtitleLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -383,8 +382,26 @@ impl SearchScreen {
             );
             row.setContentHorizontalAlignment(UIControlContentHorizontalAlignment::Leading);
             row.heightAnchor()
-                .constraintGreaterThanOrEqualToConstant(44.0)
+                .constraintGreaterThanOrEqualToConstant(thumbnail.height)
                 .setActive(true);
+            cover.setUserInteractionEnabled(false);
+            cover.setTranslatesAutoresizingMaskIntoConstraints(false);
+            row.addSubview(&cover);
+            let size = cover.frame().size;
+            NSLayoutConstraint::activateConstraints(
+                &NSArray::from_retained_slice(&[
+                    cover.leadingAnchor().constraintEqualToAnchor_constant(
+                        &row.leadingAnchor(),
+                        (thumbnail.width - size.width) / 2.0,
+                    ),
+                    cover
+                        .centerYAnchor()
+                        .constraintEqualToAnchor(&row.centerYAnchor()),
+                    cover.widthAnchor().constraintEqualToConstant(size.width),
+                    cover.heightAnchor().constraintEqualToConstant(size.height),
+                ]),
+                mtm,
+            );
             section.addArrangedSubview(&row);
         }
         if matches.next().is_some() {
