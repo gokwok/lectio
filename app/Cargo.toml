@@ -19,6 +19,7 @@ objc2-core-foundation.workspace = true
 objc2-core-graphics = { workspace = true, features = [
     "CGPDFArray", "CGPDFDictionary", "CGPDFDocument", "CGPDFPage", "CGPDFString",
 ] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageProperties", "CGImageSource", "objc2-core-graphics"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_ios.workspace = true

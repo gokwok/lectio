@@ -240,6 +240,27 @@ impl Epub {
     pub fn read(&mut self, href: &str) -> Result<Vec<u8>> {
         read_entry(&mut self.archive, href)
     }
+
+    pub(crate) fn image_size(&mut self, href: &str) -> Result<imagesize::ImageSize> {
+        let mut entry = self
+            .archive
+            .by_name(href)
+            .with_context(|| format!("EPUB 里没有 {href}"))?;
+        let mut bytes = Vec::new();
+        for limit in [4 * 1024, 128 * 1024] {
+            let remaining = entry.size().min(limit).saturating_sub(bytes.len() as u64);
+            if remaining == 0 {
+                break;
+            }
+            (&mut entry).take(remaining).read_to_end(&mut bytes)?;
+            if let Ok(size) = imagesize::blob_size(&bytes) {
+                return Ok(size);
+            }
+        }
+        // JPEG can put multiple large metadata segments before the frame header.
+        entry.read_to_end(&mut bytes)?;
+        imagesize::blob_size(&bytes).with_context(|| format!("读不出图片尺寸 {href}"))
+    }
 }
 
 fn script_letter_count(text: &CFString, transform: &'static str) -> Option<usize> {

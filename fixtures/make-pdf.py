@@ -88,6 +88,10 @@ def build():
         )
         objects.append(f"<< /Length {len(content)} >>\nstream\n".encode("ascii")
                        + content + b"\nendstream")
+    return assemble(objects)
+
+
+def assemble(objects):
     pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = []
     for number, obj in enumerate(objects, start=1):

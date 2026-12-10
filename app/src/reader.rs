@@ -11,10 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui::{
-    App, BoxShadow, ContentMask, Context, DispatchPhase, Font, FontId, FontWeight, GlyphId, Image,
-    ImageFormat, IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba,
-    SharedString, SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase,
-    Window, WindowTextSystem, canvas, div, font, point, prelude::*, px,
+    App, BoxShadow, ContentMask, Context, DispatchPhase, Edges, Font, FontId, FontWeight, GlyphId,
+    Image, IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba, SharedString,
+    SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
+    WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
@@ -24,7 +24,8 @@ use lectio_core::library::{
 };
 use lectio_core::selection::Selection;
 use lectio_core::typeset::{
-    Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
+    ImagePageLayout, Ink, Page, PageLine, PageSpec, Rect, Shaped, ShapedGlyph, layout_chapter,
+    layout_image_pages,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -41,6 +42,7 @@ pub use highlights::SelectionAction;
 mod listening;
 #[cfg(target_os = "ios")]
 pub(crate) use listening::ListeningRequests;
+mod page_images;
 #[cfg(target_os = "ios")]
 mod probe;
 mod search;
@@ -173,6 +175,7 @@ struct Warm {
 struct LayoutKey {
     width: f32,
     height: f32,
+    safe: Edges<Pixels>,
     font_size: f32,
     family: SharedString,
     use_publisher_font: bool,
@@ -191,12 +194,14 @@ struct LayoutKey {
 
 impl LayoutKey {
     fn folio_key(&self) -> String {
-        // Scroll 的页码用同一套翻页版式。分页算法或版式常量改动时递增版本。
+        // Scroll 的页码用同一套翻页版式。安全区只改变图片大小，不影响页数。
+        // 分页算法或版式常量改动时递增版本。
         let paged = Self {
             scroll: false,
+            safe: Edges::all(px(0.0)),
             ..self.clone()
         };
-        format!("3:{paged:?}")
+        format!("4:{paged:?}")
     }
 
     fn leaf_width(&self) -> f32 {
@@ -205,6 +210,43 @@ impl LayoutKey {
         } else {
             self.width
         }
+    }
+
+    fn image_layout(&self) -> ImagePageLayout {
+        let margin = 6.0;
+        let left = f32::from(self.safe.left) + margin;
+        let right = f32::from(self.safe.right) + margin;
+        let top = f32::from(self.safe.top) + margin;
+        let bottom = f32::from(self.safe.bottom) + margin;
+        let full = Rect {
+            x: left,
+            y: top,
+            width: (self.width - left - right).max(1.0),
+            height: (self.height - top - bottom).max(1.0),
+        };
+        if self.scroll {
+            return ImagePageLayout::Scroll(Rect {
+                y: 0.0,
+                height: (self.height - CONTENT_TOP - CONTENT_BOTTOM).max(1.0),
+                ..full
+            });
+        }
+        if self.spread {
+            let leaf = self.leaf_width();
+            return ImagePageLayout::Spread {
+                left: Rect {
+                    width: (leaf - left - margin).max(1.0),
+                    ..full
+                },
+                right: Rect {
+                    x: margin,
+                    width: (leaf - margin - right).max(1.0),
+                    ..full
+                },
+                unpaired: full,
+            };
+        }
+        ImagePageLayout::Single(full)
     }
 }
 
@@ -288,6 +330,7 @@ pub struct Reader {
     /// 每章的书内链接。不随排版变，重排时不清掉。
     links: Vec<Vec<Link>>,
     images: HashMap<String, Arc<Image>>,
+    page_images: page_images::PageImages,
     layout_key: Option<LayoutKey>,
     generation: usize,
     shown_generation: usize,
@@ -453,6 +496,7 @@ impl Reader {
             epub: Arc::new(Mutex::new(epub)),
             serif_family: serif_family.into(),
             images: HashMap::new(),
+            page_images: page_images::PageImages::new(),
             layout_key: None,
             generation: 0,
             shown_generation: 0,
@@ -588,7 +632,7 @@ impl Reader {
 
     /// 这一版式下分页要的全部设置。“Customize”开关只管行距、字距、词距和页边距；
     /// 字体、粗体、分栏、两端对齐总是生效。
-    fn layout_for(&self, width: f32, height: f32) -> LayoutKey {
+    fn layout_for(&self, width: f32, height: f32, safe: Edges<Pixels>) -> LayoutKey {
         let theme = self.theme();
         let custom = self.customization();
         let spacing = custom.layout.then_some(custom);
@@ -605,6 +649,7 @@ impl Reader {
         LayoutKey {
             width,
             height,
+            safe,
             font_size: FONT_SIZES[self.font_step],
             family: custom
                 .font
@@ -667,6 +712,13 @@ impl Reader {
         let text = page.lines.iter().any(|line| line.start < line.end);
         match page.images.as_slice() {
             [image] if first_page && !text && !self.scrolling => {
+                if page.image_only && self.page_images.get(&image.href).is_none() {
+                    return if self.page_images.finished(&image.href) {
+                        CoverLanding::Elsewhere
+                    } else {
+                        CoverLanding::Pending
+                    };
+                }
                 CoverLanding::Page(objc2_core_foundation::CGRect::new(
                     objc2_core_foundation::CGPoint::new(
                         f64::from(image.rect.x),
@@ -710,8 +762,16 @@ impl Reader {
     }
 
     fn leaf_at_x(&self, x: f32) -> Option<(Position, f32)> {
-        let right = self.spread && x >= self.leaf_width();
-        self.leaves(self.at).nth(usize::from(right))
+        let mut leaves = self.leaves(self.at);
+        let first = leaves.next()?;
+        if !self.spread || x < self.leaf_width() {
+            return Some(first);
+        }
+        leaves.next().or_else(|| {
+            self.page(first.0)
+                .is_some_and(|page| page.image_only)
+                .then_some(first)
+        })
     }
 
     fn leaf_lines(&self, at: Position) -> impl Iterator<Item = (Position, &PageLine)> {
@@ -819,14 +879,31 @@ impl Reader {
             return self.anchor;
         }
         let spine = self.anchor.spine_index;
-        let last = self.pages(spine).and_then(|pages| {
-            pages
-                .last()?
-                .lines
-                .iter()
-                .rfind(|line| line.start < line.end)
-        });
-        let Some(last) = last else {
+        let Some(pages) = self.pages(spine) else {
+            return self.anchor;
+        };
+        let Some(last_page) = pages.last() else {
+            return self.anchor;
+        };
+        if last_page.image_only {
+            let position = Position {
+                spine,
+                page: pages.len() - 1,
+            };
+            let shown = self.scroll_pages().into_iter().any(|(at, y)| {
+                at == position
+                    && y >= CONTENT_TOP - 0.5
+                    && y + extent(last_page) <= self.page_height - CONTENT_BOTTOM + 0.5
+            });
+            if shown {
+                return Locator {
+                    spine_index: spine,
+                    char_offset: last_page.start,
+                };
+            }
+            return self.anchor;
+        }
+        let Some(last) = last_page.lines.iter().rfind(|line| line.start < line.end) else {
             return self.anchor;
         };
         let shown = self
@@ -1035,6 +1112,7 @@ impl Reader {
             .filter(|&spine| spine < spine_count)
             .collect();
         let (scroll, spread) = (key.scroll, key.spread);
+        let image_layout = key.image_layout();
         let paged = PageSpec {
             content: Rect {
                 x: key.margin,
@@ -1119,8 +1197,8 @@ impl Reader {
                     lay_out(
                         &epub,
                         spine,
-                        &spec,
-                        folio_spec.as_ref(),
+                        (&spec, folio_spec.as_ref()),
+                        image_layout,
                         if use_publisher_font {
                             ChapterFonts::PublisherElse(&fonts)
                         } else {
@@ -1251,6 +1329,7 @@ impl Reader {
                 runs: Vec::new(),
                 images: Vec::new(),
                 lines: Vec::new(),
+                image_only: false,
             });
         }
         self.chapters[spine] = Some(Arc::new(pages));
@@ -1495,11 +1574,19 @@ impl Reader {
 
     /// Scroll 时 `at` 那一页占多高，连同它和下一章之间的空白。
     fn span(&self, at: Position) -> f32 {
+        let Some(page) = self.page(at) else {
+            return 0.0;
+        };
         let gap = match self.step(at, true) {
+            Some(next)
+                if page.image_only && self.page(next).is_some_and(|next| next.image_only) =>
+            {
+                8.0
+            }
             Some(next) if next.spine != at.spine => CHAPTER_GAP,
             _ => 0.0,
         };
-        self.page(at).map_or(0.0, extent) + gap
+        extent(page) + gap
     }
 
     /// Scroll 时露出来的各页和它们的原点在屏幕上的 y，从上到下。
@@ -1585,6 +1672,13 @@ impl Reader {
         let Some(page) = self.page(self.at) else {
             return;
         };
+        if page.image_only {
+            self.anchor = Locator {
+                spine_index: self.at.spine,
+                char_offset: page.start,
+            };
+            return;
+        }
         let y = self.scroll.y;
         let top_line = page
             .lines
@@ -2142,11 +2236,14 @@ impl Reader {
             return paint;
         };
         for image in &page.images {
-            let Some(decoded) = self
-                .images
-                .get(&image.href)
-                .and_then(|source| source.clone().use_render_image(window, cx))
-            else {
+            let decoded = if page.image_only {
+                self.page_images.get(&image.href)
+            } else {
+                self.images
+                    .get(&image.href)
+                    .and_then(|source| source.clone().use_render_image(window, cx))
+            };
+            let Some(decoded) = decoded else {
                 continue;
             };
             paint.push(Paint::Image {
@@ -2220,15 +2317,18 @@ impl Reader {
                 .filter(|(spine, _)| marked && *spine == leaf.spine)
                 .map(|(_, range)| range.clone());
             let mut page = self.page_paint(leaf, band, mark, 0..usize::MAX, window, cx);
-            let reading = Locator {
-                spine_index: leaf.spine,
-                char_offset: self.page(leaf).map_or(0, |page| page.start),
-            };
-            let number = self.page_number(reading);
-            if self.spread {
-                page.extend(self.spread_folio(leaf, dx > 0.0, chrome, number, window));
-            } else if chrome < 1.0 {
-                page.extend(self.folio_paint(1.0 - chrome, number, window));
+            if let Some(leaf_page) = self.page(leaf)
+                && !leaf_page.image_only
+            {
+                let number = self.page_number(Locator {
+                    spine_index: leaf.spine,
+                    char_offset: leaf_page.start,
+                });
+                if self.spread {
+                    page.extend(self.spread_folio(leaf, dx > 0.0, chrome, number, window));
+                } else if chrome < 1.0 {
+                    page.extend(self.folio_paint(1.0 - chrome, number, window));
+                }
             }
             if dx != 0.0 {
                 let scale = window.scale_factor();
@@ -2480,7 +2580,11 @@ impl Reader {
             pages
                 .into_iter()
                 .filter_map(|(at, y)| {
-                    let lines = self.page(at)?.lines.iter();
+                    let page = self.page(at)?;
+                    if page.image_only {
+                        return Some((at, 0..0));
+                    }
+                    let lines = page.lines.iter();
                     let near = lines.filter(|line| y + line.bottom > top && y + line.top < bottom);
                     let start = near.clone().map(|line| line.start).min()?;
                     let end = near.map(|line| line.end).max()?;
@@ -2507,15 +2611,21 @@ impl Reader {
             };
             // 插图还没解码时这一下就开始在后台解码；解码好的画一遍，传进 GPU 的图集。
             for image in &page.images {
-                let Some(source) = self.images.get(&image.href) else {
-                    continue;
+                let decoded = if page.image_only {
+                    decoded_all &= self.page_images.finished(&image.href);
+                    self.page_images.get(&image.href)
+                } else if let Some(source) = self.images.get(&image.href) {
+                    let decoded = source.clone().use_render_image(window, cx);
+                    decoded_all &= decoded.is_some();
+                    decoded
+                } else {
+                    None
                 };
-                match source.clone().use_render_image(window, cx) {
-                    Some(decoded) => paint.push(Paint::Image {
+                if let Some(decoded) = decoded {
+                    paint.push(Paint::Image {
                         image: decoded,
                         rect: image.rect,
-                    }),
-                    None => decoded_all = false,
+                    });
                 }
             }
             paint.extend(self.glyph_paint(page, &text, 0.0));
@@ -2705,7 +2815,7 @@ impl Render for Reader {
             }
         }
         let theme = self.theme();
-        let key = self.layout_for(width, height);
+        let key = self.layout_for(width, height, window.insets().safe_area);
         if self.layout_key.as_ref() != Some(&key) {
             self.relayout(key, cx);
         }
@@ -2716,6 +2826,7 @@ impl Render for Reader {
             .turn
             .faded_from
             .filter(|(_, _, started)| now.duration_since(*started) < FAST_FADE);
+        self.prefetch_page_images(faded.map(|(from, _, _)| from), window, cx);
         let turning = turning || faded.is_some();
         let fading = now.duration_since(self.overlay_changed) < FADE
             || now.duration_since(self.guide_toggled.0) < FADE;
@@ -3260,6 +3371,12 @@ pub(crate) fn unix_now() -> i64 {
 
 /// 一页上的东西排到多低：Scroll 时就是这一页的高度。
 fn extent(page: &Page) -> f32 {
+    if page.image_only
+        && let [image] = page.images.as_slice()
+    {
+        // Scroll image pages have equal padding above and below the bitmap.
+        return image.rect.y * 2.0 + image.rect.height;
+    }
     let text = page.lines.last().map_or(0.0, |line| line.bottom);
     page.images
         .iter()
@@ -3295,8 +3412,8 @@ enum ChapterFonts<'a> {
 fn lay_out(
     epub: &Mutex<Epub>,
     spine: usize,
-    spec: &PageSpec,
-    folio_spec: Option<&PageSpec>,
+    (spec, folio_spec): (&PageSpec, Option<&PageSpec>),
+    image_layout: ImagePageLayout,
     fonts: ChapterFonts,
     text_system: &Arc<TextSystem>,
     known_images: &HashSet<String>,
@@ -3308,6 +3425,16 @@ fn lay_out(
     let (blocks, images, families, links, anchors) = {
         let mut epub = epub.lock().map_err(|_| anyhow!("EPUB 锁已损坏"))?;
         let chapter = read_chapter(&mut epub, spine)?;
+        if let Some(pages) = layout_image_pages(&chapter.blocks, image_layout) {
+            let folios = pages.iter().map(|page| page.start).collect();
+            return Ok(ChapterLayout {
+                pages,
+                images: Vec::new(),
+                folios,
+                links: chapter.links,
+                anchors: chapter.anchors,
+            });
+        }
         let (blocks, families, links, anchors) = (
             chapter.blocks,
             chapter.families,
@@ -3329,20 +3456,13 @@ fn lay_out(
             if known_images.contains(href) || !seen.insert(href) {
                 continue;
             }
-            let bytes = epub.read(href)?;
-            let extension = href
-                .rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let format = match extension.as_str() {
-                "png" => ImageFormat::Png,
-                "gif" => ImageFormat::Gif,
-                "webp" => ImageFormat::Webp,
-                "svg" => ImageFormat::Svg,
-                _ => ImageFormat::Jpeg,
-            };
-            images.push((href.clone(), Arc::new(Image::from_bytes(format, bytes))));
+            match epub.read(href) {
+                Ok(bytes) => images.push((
+                    href.clone(),
+                    Arc::new(page_images::image_source(href, bytes)),
+                )),
+                Err(error) => eprintln!("lectio: 读不出图片 {href}：{error:#}"),
+            }
         }
         (blocks, images, families, links, anchors)
     };

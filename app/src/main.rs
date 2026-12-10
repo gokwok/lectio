@@ -24,6 +24,8 @@ mod now_playing;
 mod pdf;
 #[cfg(target_os = "ios")]
 mod radio;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod raster_image;
 #[cfg(target_os = "ios")]
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 mod store;

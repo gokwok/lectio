@@ -14,6 +14,17 @@ pub struct Rect {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImagePageLayout {
+    Single(Rect),
+    Scroll(Rect),
+    Spread {
+        left: Rect,
+        right: Rect,
+        unpaired: Rect,
+    },
+}
+
 /// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数，
 /// `letter_spacing` 加在字符间、`word_spacing` 再加在词间，都是所在那段文字字号的倍数。
 /// 字体 id 是 app 的句柄，排版时原样交回 `shape`。
@@ -56,6 +67,7 @@ pub struct Page {
     pub runs: Vec<GlyphRun>,
     pub images: Vec<PageImage>,
     pub lines: Vec<PageLine>,
+    pub image_only: bool,
 }
 
 /// 排好的一行，页内坐标。`top..bottom` 是行框（相邻两行的行框首尾相接），`ascent`、`descent` 是字体从基线
@@ -162,6 +174,74 @@ const CAPTION_SIZE: f32 = 0.85;
 const CAPTION_GAP: f32 = 0.73;
 /// 两栏之间的空白（正文 em）。
 const COLUMN_GAP: f32 = 2.0;
+
+pub fn layout_image_pages(blocks: &[Block], layout: ImagePageLayout) -> Option<Vec<Page>> {
+    let blank = |text: &str| {
+        text.chars()
+            .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+    };
+    let mut figures = Vec::new();
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Image {
+                href,
+                width,
+                height,
+                caption,
+                ..
+            } if !block.note && caption.as_deref().is_none_or(blank) => {
+                figures.push((block.offset, href, *width, *height));
+            }
+            BlockKind::Paragraph { text, .. } if blank(text) => {}
+            _ => return None,
+        }
+    }
+    let first = blocks.first()?.offset;
+    let last = blocks.last()?;
+    let end = last.offset + last.char_len();
+    if figures.is_empty() {
+        return None;
+    }
+
+    Some(
+        figures
+            .iter()
+            .enumerate()
+            .map(|(index, &(offset, href, width, height))| {
+                let next = figures.get(index + 1);
+                let area = match layout {
+                    ImagePageLayout::Single(area) | ImagePageLayout::Scroll(area) => area,
+                    ImagePageLayout::Spread { right, .. } if index % 2 == 1 => right,
+                    ImagePageLayout::Spread { unpaired, .. } if next.is_none() => unpaired,
+                    ImagePageLayout::Spread { left, .. } => left,
+                };
+                let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+                let scale = (area.width / width).min(area.height / height);
+                let (width, height) = (width * scale, height * scale);
+                let row_height = match layout {
+                    ImagePageLayout::Scroll(_) => height.max(area.height / 3.0),
+                    _ => area.height,
+                };
+                Page {
+                    start: if index == 0 { first } else { offset },
+                    end: next.map_or(end, |(offset, ..)| *offset),
+                    runs: Vec::new(),
+                    lines: Vec::new(),
+                    images: vec![PageImage {
+                        href: href.clone(),
+                        rect: Rect {
+                            x: area.x + (area.width - width) / 2.0,
+                            y: area.y + (row_height - height) / 2.0,
+                            width,
+                            height,
+                        },
+                    }],
+                    image_only: true,
+                }
+            })
+            .collect(),
+    )
+}
 
 pub fn layout_chapter(
     blocks: &[Block],
@@ -854,6 +934,7 @@ fn empty_page(offset: usize) -> Page {
         runs: Vec::new(),
         images: Vec::new(),
         lines: Vec::new(),
+        image_only: false,
     }
 }
 

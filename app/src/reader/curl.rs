@@ -123,10 +123,23 @@ impl Reader {
             after.and_then(|after| self.step(after, true)),
         ];
         let mut lists: Vec<(usize, u64, Vec<Paint>)> = Vec::new();
+        let mut waiting_for_image = false;
         for (slot, at) in slots.into_iter().enumerate() {
             let Some(at) = at else {
                 continue;
             };
+            if self.leaves(at).any(|(leaf, _)| {
+                self.page(leaf).is_some_and(|page| {
+                    page.image_only
+                        && page
+                            .images
+                            .iter()
+                            .any(|image| !self.page_images.finished(&image.href))
+                })
+            }) {
+                waiting_for_image |= slot < 3;
+                continue;
+            }
             let paint = self.rest_paint(at, slot, window, cx);
             let key = paint_key(&paint, background, width, height, scale);
             lists.push((slot, key, paint));
@@ -194,7 +207,8 @@ impl Reader {
             .detach();
         }
 
-        if self.curl.installed != Some(keys)
+        if !waiting_for_image
+            && self.curl.installed != Some(keys)
             && let Some(current) = keys[0].and_then(image)
             && keys.iter().flatten().all(|key| image(*key).is_some())
         {
@@ -209,7 +223,7 @@ impl Reader {
                 self.curl.installed = Some(keys);
             }
         }
-        let in_place = self.curl.installed == Some(keys);
+        let in_place = !waiting_for_image && self.curl.installed == Some(keys);
         native::set_curl_capture(
             in_place
                 && matches!(self.overlay, Overlay::None | Overlay::Chrome)

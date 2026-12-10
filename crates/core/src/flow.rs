@@ -1,7 +1,8 @@
+use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use quick_xml::events::{BytesStart, BytesText, Event};
 
 use crate::epub::{Epub, attr, parent_dir, percent_decode, resolve};
@@ -209,7 +210,35 @@ fn parse_chapter(
     mut sample: Option<(&mut String, usize)>,
 ) -> Result<Chapter> {
     let language = book.latin_language().map(Arc::<str>::from);
-    let href = book.spine[spine_index].href.clone();
+    let item = &book.spine[spine_index];
+    let href = item.href.clone();
+    let image_document = item.media_type == "image/svg+xml";
+    if matches!(
+        item.media_type.as_str(),
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    ) {
+        let mut blocks = Vec::new();
+        if sample.is_none() {
+            let (href, size) = image_source(book, href);
+            push_block(
+                &mut blocks,
+                &mut [],
+                BlockKind::Image {
+                    href,
+                    width: size.width as u32,
+                    height: size.height as u32,
+                    caption: None,
+                    caption_centered: false,
+                },
+            );
+        }
+        return Ok(Chapter {
+            blocks,
+            families: Vec::new(),
+            links: Vec::new(),
+            anchors: Vec::new(),
+        });
+    }
     let dir = parent_dir(&href);
     let xhtml = book.read(&href)?;
 
@@ -228,6 +257,7 @@ fn parse_chapter(
     let mut raw_links: Vec<(usize, Range<usize>, String, Option<String>)> = Vec::new();
     let mut raw_anchors: Vec<(String, usize, usize)> = Vec::new();
     let mut inline_images = Vec::new();
+    let mut image_sources = HashMap::new();
 
     let mut reader = quick_xml::Reader::from_reader(xhtml.as_slice());
     loop {
@@ -361,7 +391,7 @@ fn parse_chapter(
                             text.push('\n');
                         }
                     }
-                    "img" | "image" => {
+                    "img" | "image" if in_body || image_document => {
                         let source = match attr(&e, b"src")? {
                             Some(src) => Some(src),
                             None => attr(&e, b"href")?,
@@ -376,9 +406,13 @@ fn parse_chapter(
                             }
                             if sample.is_none() {
                                 let path = resolve(&dir, &source);
-                                let bytes = book.read(&path)?;
-                                let size = imagesize::blob_size(&bytes)
-                                    .with_context(|| format!("读不出图片尺寸 {path}"))?;
+                                let (path, size) = match image_sources.entry(path) {
+                                    Entry::Occupied(entry) => entry.into_mut(),
+                                    Entry::Vacant(entry) => {
+                                        let source = image_source(book, entry.key().clone());
+                                        entry.insert(source)
+                                    }
+                                };
                                 if inline_note {
                                     if building.is_none() {
                                         building = Building::paragraph(
@@ -403,7 +437,7 @@ fn parse_chapter(
                                             blocks.len(),
                                             InlineImage {
                                                 offset: 0,
-                                                href: path,
+                                                href: path.clone(),
                                                 aspect: size.width.max(1) as f32
                                                     / size.height.max(1) as f32,
                                                 width: element.image_width,
@@ -416,7 +450,7 @@ fn parse_chapter(
                                         &mut blocks,
                                         &mut stack,
                                         BlockKind::Image {
-                                            href: path,
+                                            href: path.clone(),
                                             width: size.width as u32,
                                             height: size.height as u32,
                                             caption: None,
@@ -449,6 +483,8 @@ fn parse_chapter(
                 if !in_body
                     || stack.iter().any(|element| {
                         matches!(element.name.as_str(), "script" | "style" | "template")
+                            || (matches!(element.name.as_str(), "title" | "desc" | "metadata")
+                                && stack.iter().any(|parent| parent.name == "svg"))
                     })
                 {
                     continue;
@@ -604,6 +640,57 @@ fn parse_chapter(
         links,
         anchors,
     })
+}
+
+fn image_source(book: &mut Epub, href: String) -> (String, imagesize::ImageSize) {
+    let href = if href
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg"))
+    {
+        svg_bitmap(book, &href).ok().flatten().unwrap_or(href)
+    } else {
+        href
+    };
+    // Keep the slot and its locator even if the archive omitted the image.
+    let size = book.image_size(&href).unwrap_or(imagesize::ImageSize {
+        width: 1,
+        height: 1,
+    });
+    (href, size)
+}
+
+fn svg_bitmap(book: &mut Epub, path: &str) -> Result<Option<String>> {
+    let bytes = book.read(path)?;
+    let mut reader = quick_xml::Reader::from_reader(bytes.as_slice());
+    let mut root = false;
+    let mut bitmap = None;
+    loop {
+        let event = reader.read_event()?;
+        let opens = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"svg" if !root && opens => root = true,
+                b"title" | b"desc" | b"metadata" if root => {
+                    if opens {
+                        reader.read_to_end(e.name())?;
+                    }
+                }
+                b"image" if root && bitmap.is_none() => {
+                    let Some(href) = attr(&e, b"href")? else {
+                        return Ok(None);
+                    };
+                    bitmap = Some(resolve(&parent_dir(path), &href));
+                    if opens {
+                        reader.read_to_end(e.name())?;
+                    }
+                }
+                _ => return Ok(None),
+            },
+            Event::End(e) if e.local_name().as_ref() == b"svg" => return Ok(bitmap),
+            Event::Eof => return Ok(None),
+            _ => {}
+        }
+    }
 }
 
 enum Building {

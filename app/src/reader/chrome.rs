@@ -513,7 +513,7 @@ impl Reader {
     /// Customize Theme 要显示的全部内容。预览照阅读页的版式排，所以从同一份 `LayoutKey` 取值。
     pub(super) fn native_customize(&self, width: f32, height: f32) -> crate::native::Customize {
         let theme = self.theme();
-        let layout = self.layout_for(width, height);
+        let layout = self.layout_for(width, height, gpui::Edges::all(px(0.0)));
         crate::native::Customize {
             values: self.customization().clone(),
             preview: crate::native::Preview {
