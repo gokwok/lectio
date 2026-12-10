@@ -31,7 +31,7 @@ rand.workspace = true
 block2.workspace = true
 dispatch2 = "0.3.1"
 objc2-ui-kit = { workspace = true, features = [
-    "UIAccessibility", "objc2-quartz-core",
+    "UIAccessibility", "UIAccessibilityConstants", "UIContentSizeCategoryAdjusting", "objc2-quartz-core",
     "NSShadow",
     "UIBarButtonItem",
     "UIBarItem",

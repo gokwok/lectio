@@ -826,6 +826,10 @@ pub(crate) fn open_collection(collection: &Collection) {
     emit(ShellEvent::OpenCollection(collection.id));
 }
 
+pub(crate) fn library_shelf() -> Option<Rc<Shelf>> {
+    VIEWS.with(|views| Some(views.borrow().as_ref()?.shelf.clone()))
+}
+
 /// 此刻最上面的控制器：标签栏上又弹了面板时是那个面板。提示框和文件选择器从它弹出。
 pub(crate) fn top_controller() -> Option<Retained<UIViewController>> {
     let mut top =

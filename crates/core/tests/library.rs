@@ -148,9 +148,15 @@ fn import_sort_collect_and_remove_books() {
     let want_to_read = collections[0].id;
     let books_collection = collections[2].id;
     assert_eq!(collections[0].kind, CollectionKind::WantToRead);
-    let holiday = library.create_collection("Holiday", now).unwrap();
-    library
-        .add_to_collection(holiday, &[lantern.clone(), small.clone()], now)
+    let holiday = library
+        .save_collection(
+            None,
+            "Holiday",
+            "To read on the train",
+            &[lantern.clone(), small.clone()],
+            &[],
+            now,
+        )
         .unwrap();
     library
         .add_to_collection(holiday, std::slice::from_ref(&small), now)
@@ -168,6 +174,68 @@ fn import_sort_collect_and_remove_books() {
         titles(&library, Sort::Title, Some(holiday)),
         ["Small Hours", "The Lantern Keeper"]
     );
+    let coast = library
+        .save_collection(None, "Coast", "", std::slice::from_ref(&lantern), &[], now)
+        .unwrap();
+    let reopened = Library::open(&dir.join("library.sqlite")).unwrap();
+    assert_eq!(
+        reopened.user_memberships().unwrap()[&lantern],
+        [holiday, coast]
+    );
+    assert_eq!(
+        reopened
+            .collections()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == holiday)
+            .unwrap()
+            .description,
+        "To read on the train"
+    );
+    reopened
+        .save_collection(
+            Some(coast),
+            "Coastal notes",
+            "A field notebook",
+            std::slice::from_ref(&rain),
+            std::slice::from_ref(&lantern),
+            now,
+        )
+        .unwrap();
+    assert!(
+        reopened
+            .save_collection(
+                Some(coast),
+                "Incomplete edit",
+                "",
+                &["missing".into()],
+                &[],
+                now
+            )
+            .is_err()
+    );
+    let coast_details = library
+        .collections()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == coast)
+        .unwrap();
+    assert_eq!(
+        (
+            coast_details.name.as_str(),
+            coast_details.description.as_str()
+        ),
+        ("Coastal notes", "A field notebook")
+    );
+    assert_eq!(
+        titles(&library, Sort::Title, Some(coast)),
+        ["Notes on Rain"]
+    );
+    let memberships = library.user_memberships().unwrap();
+    assert_eq!(memberships[&rain], [coast]);
+    assert_eq!(memberships[&lantern], [holiday]);
+    library.remove_collection(coast).unwrap();
+    drop(reopened);
     assert_eq!(
         titles(&library, Sort::Title, Some(books_collection)).len(),
         3
@@ -419,7 +487,8 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
 
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE books DROP COLUMN chapter_title;
+        "ALTER TABLE collections DROP COLUMN description;
+         ALTER TABLE books DROP COLUMN chapter_title;
          DROP TABLE page_folios;
          DROP TABLE download_settings;
          DELETE FROM collections WHERE system = 'downloaded';
@@ -515,7 +584,7 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let reminder = db.query_row(
         "SELECT coaching_hour, coaching_minute FROM reading_goals WHERE id = 0",
         [],
@@ -555,7 +624,8 @@ fn continue_reading_and_finish_a_book_this_year() {
     // A v3 library can already contain reading sessions.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE books DROP COLUMN chapter_title;
+        "ALTER TABLE collections DROP COLUMN description;
+         ALTER TABLE books DROP COLUMN chapter_title;
          DROP TABLE page_folios;
          DROP TABLE download_settings;
          DELETE FROM collections WHERE system = 'downloaded';

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -133,6 +134,7 @@ pub struct Collection {
     pub id: i64,
     pub kind: CollectionKind,
     pub name: String,
+    pub description: String,
     pub count: usize,
     /// 在 Collections 面板里删掉的系统分类：只在编辑态列出来，可以加回来。
     pub hidden: bool,
@@ -633,6 +635,14 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if version < 10 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE collections ADD COLUMN description TEXT NOT NULL DEFAULT '';
+                 PRAGMA user_version = 10;
+                 COMMIT;",
+            )?;
+        }
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         // 下面几张表不占 user_version：书库的迁移序号归书库外壳那条分支，这里只按需建表。
         db.execute_batch(
@@ -1072,7 +1082,7 @@ impl Library {
                               WHERE bc.collection_id = c.id
                                 AND (b.file IS NOT NULL OR b.store_id IS NOT NULL))
                     END,
-                    c.hidden
+                    c.hidden, c.description
              FROM collections c
              ORDER BY c.system IS NULL, c.position, c.id",
         )?;
@@ -1084,19 +1094,63 @@ impl Library {
                 name: row.get(2)?,
                 count: row.get(3)?,
                 hidden: row.get(4)?,
+                description: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn create_collection(&self, name: &str, now: i64) -> Result<i64> {
-        let id = self.db.query_row(
-            "INSERT INTO collections (system, name, position, hidden, created_at)
-             VALUES (NULL, ?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM collections), 0, ?2)
-             RETURNING id",
-            params![name, now],
-            |row| row.get(0),
+    pub fn user_memberships(&self) -> Result<HashMap<String, Vec<i64>>> {
+        let mut statement = self.db.prepare(
+            "SELECT bc.book_id, c.id FROM book_collections bc
+             JOIN collections c ON c.id = bc.collection_id
+             WHERE c.system IS NULL ORDER BY c.position, c.id",
         )?;
+        let mut memberships = HashMap::<String, Vec<i64>>::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            memberships
+                .entry(row.get(0)?)
+                .or_default()
+                .push(row.get(1)?);
+        }
+        Ok(memberships)
+    }
+
+    pub fn save_collection(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        description: &str,
+        added: &[String],
+        removed: &[String],
+        now: i64,
+    ) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("藏书名称不能为空");
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let id = match id {
+            Some(id) => {
+                if tx.execute(
+                    "UPDATE collections SET name = ?2, description = ?3 WHERE id = ?1 AND system IS NULL",
+                    params![id, name, description.trim()],
+                )? == 0 {
+                    bail!("没有 id 为 {id} 的自建藏书");
+                }
+                id
+            }
+            None => tx.query_row(
+                "INSERT INTO collections (system, name, description, position, hidden, created_at)
+                 VALUES (NULL, ?1, ?2, (SELECT COALESCE(MAX(position), 0) + 1 FROM collections), 0, ?3)
+                 RETURNING id",
+                params![name, description.trim(), now], |row| row.get(0),
+            )?,
+        };
+        Self::insert_members(&tx, id, added, now)?;
+        Self::delete_members(&tx, id, removed)?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -1142,22 +1196,34 @@ impl Library {
                 bail!("分类 {collection} 的成员由书的状态决定，不能手动加")
             }
         }
+        let tx = self.db.unchecked_transaction()?;
+        Self::insert_members(&tx, collection, books, now)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn remove_from_collection(&self, collection: i64, books: &[String]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        Self::delete_members(&tx, collection, books)?;
+        Ok(tx.commit()?)
+    }
+
+    fn insert_members(db: &Connection, collection: i64, books: &[String], now: i64) -> Result<()> {
+        let mut insert = db.prepare_cached(
+            "INSERT OR IGNORE INTO book_collections (collection_id, book_id, added_at)
+             VALUES (?1, ?2, ?3)",
+        )?;
         for book in books {
-            self.db.execute(
-                "INSERT OR IGNORE INTO book_collections (collection_id, book_id, added_at)
-                 VALUES (?1, ?2, ?3)",
-                params![collection, book, now],
-            )?;
+            insert.execute(params![collection, book, now])?;
         }
         Ok(())
     }
 
-    pub fn remove_from_collection(&self, collection: i64, books: &[String]) -> Result<()> {
+    fn delete_members(db: &Connection, collection: i64, books: &[String]) -> Result<()> {
+        let mut delete = db.prepare_cached(
+            "DELETE FROM book_collections WHERE collection_id = ?1 AND book_id = ?2",
+        )?;
         for book in books {
-            self.db.execute(
-                "DELETE FROM book_collections WHERE collection_id = ?1 AND book_id = ?2",
-                params![collection, book],
-            )?;
+            delete.execute(params![collection, book])?;
         }
         Ok(())
     }

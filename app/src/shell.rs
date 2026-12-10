@@ -2,6 +2,7 @@
 //! Shell 是外壳唯一的状态持有者：它握着书库，把要显示的内容整理成 `Shelf` 交给 UIKit（tabs.rs、shelf.rs），
 //! 用户的操作作为 `ShellEvent` 交回来。阅读器开着时 Shell 只是把它画出来。
 
+use std::collections::HashMap;
 #[cfg(target_os = "ios")]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ pub struct Shelf {
     pub remove_downloads_when_finished: bool,
     pub books: Vec<Book>,
     pub collections: Vec<Collection>,
+    pub user_memberships: HashMap<String, Vec<i64>>,
     /// 在 Want to Read 里的书。
     pub want_to_read: Vec<String>,
     /// 从 Collections 面板点开的那个分类和它的书。
@@ -86,8 +88,15 @@ pub enum ShellEvent {
     SetRemoveDownloadsWhenFinished(bool),
     AddToCollection(i64, Vec<String>),
     RemoveFromCollection(i64, Vec<String>),
-    /// 新建分类，把这些书放进去（可以没有书）。
-    NewCollection(String, Vec<String>),
+    SaveCollection {
+        #[cfg(target_os = "ios")]
+        editor: objc2::rc::Retained<objc2_ui_kit::UIViewController>,
+        id: Option<i64>,
+        name: String,
+        description: String,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
     /// 用户分类删掉，系统分类藏起来。
     RemoveCollection(i64),
     /// 藏起来的系统分类放回来。
@@ -256,6 +265,7 @@ impl Shell {
                 remove_downloads_when_finished: false,
                 books: Vec::new(),
                 collections: Vec::new(),
+                user_memberships: HashMap::new(),
                 want_to_read: Vec::new(),
                 collection: None,
                 home: None,
@@ -474,10 +484,27 @@ impl Shell {
             ShellEvent::RemoveFromCollection(collection, ids) => {
                 self.library.remove_from_collection(collection, &ids)
             }
-            ShellEvent::NewCollection(name, ids) => self
-                .library
-                .create_collection(&name, unix_now())
-                .and_then(|id| self.library.add_to_collection(id, &ids, unix_now())),
+            ShellEvent::SaveCollection {
+                #[cfg(target_os = "ios")]
+                editor,
+                id,
+                name,
+                description,
+                added,
+                removed,
+            } => {
+                let result = self.library.save_collection(
+                    id,
+                    &name,
+                    &description,
+                    &added,
+                    &removed,
+                    unix_now(),
+                );
+                #[cfg(target_os = "ios")]
+                crate::collections::finish_save(&editor, result.is_ok());
+                result.map(|_| ())
+            }
             ShellEvent::RemoveCollection(id) => self.library.remove_collection(id),
             ShellEvent::ShowCollection(id) => self.library.show_collection(id),
             ShellEvent::ReorderCollections(ids) => self.library.set_collection_order(&ids),
@@ -1003,6 +1030,7 @@ impl Shell {
                 sort: self.state.sort,
                 remove_downloads_when_finished: self.library.remove_downloads_when_finished()?,
                 books: self.library.books(self.state.sort, None)?,
+                user_memberships: self.library.user_memberships()?,
                 collections,
                 want_to_read,
                 collection,

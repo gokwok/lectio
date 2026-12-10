@@ -13,6 +13,14 @@
 "Books" = "图书";
 "Downloaded" = "已下载";
 "New Collection…" = "新建藏书…";
+"Edit Collection" = "编辑藏书";
+"Description" = "简介";
+"Required" = "必填";
+"Optional" = "选填";
+"Search by title or author" = "按书名或作者搜索";
+"{0} selected" = "已选{0}本";
+"Select All {0} Results" = "选择全部{0}项结果";
+"Deselect All {0} Results" = "取消选择全部{0}项结果";
 "Hide" = "隐藏";
 "Delete" = "删除";
 
@@ -606,3 +614,4 @@
 "The file couldn’t be read as a book. Download or export a fresh copy." = "无法将此文件作为图书读取。请重新下载或导出一份副本。"; /* lectio-only */
 "Title or Author" = "书名或作者"; /* lectio-only */
 "No matching books on this device." = "此设备上没有匹配的图书。"; /* lectio-only */
+"Couldn’t Save Collection" = "未能保存藏书";

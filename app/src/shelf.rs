@@ -34,12 +34,13 @@ use objc2_ui_kit::{
     UIViewAutoresizing, UIViewContentMode, UIViewController,
 };
 
-use crate::collections::collection_title;
+use crate::collections::{collection_title, edit_collection, edit_collection_after_save};
 use crate::localization::{tr, tr_numbers};
 use crate::native::{action, label, serif_font, symbol};
 use crate::shell::{Shelf, ShellEvent, localized_fields};
 use crate::tabs::{
-    collapse_inline_title, emit, open_book_from_cover, pick_books, show_collections, top_controller,
+    collapse_inline_title, emit, library_shelf, open_book_from_cover, pick_books, show_collections,
+    top_controller,
 };
 
 // 网格量自新录屏 5.0、35.0 秒（`f005000.png`、`crops/grid_caption.png`）：两列封面，左列 x 32–207，
@@ -301,11 +302,12 @@ impl LibraryList {
                 source.set_selecting(true);
             }
         };
-        self.source
-            .ivars()
-            .chrome
-            .more
-            .setMenu(Some(&library_menu(&shelf, select, mtm)));
+        self.source.ivars().chrome.more.setMenu(Some(&library_menu(
+            &shelf,
+            self.source.ivars().collection.is_none(),
+            select,
+            mtm,
+        )));
         if books_unchanged {
             return;
         }
@@ -818,6 +820,7 @@ impl BookSource {
 /// Import Books… 留作 Lectio 的本地导入入口。
 fn library_menu(
     shelf: &Shelf,
+    root: bool,
     select: impl Fn() + 'static,
     mtm: MainThreadMarker,
 ) -> Retained<UIMenu> {
@@ -876,6 +879,22 @@ fn library_menu(
         &NSArray::from_retained_slice(&removal),
         mtm,
     );
+    let mut library_actions = vec![Retained::into_super(import)];
+    if root {
+        library_actions.insert(
+            0,
+            Retained::into_super(menu_action(
+                &tr("New Collection…"),
+                "text.badge.plus",
+                || {
+                    if let Some(shelf) = library_shelf() {
+                        edit_collection(shelf, None, Vec::new());
+                    }
+                },
+                mtm,
+            )),
+        );
+    }
     menu(
         "",
         &[
@@ -883,7 +902,7 @@ fn library_menu(
             Retained::into_super(inline_menu("", &views, mtm)),
             Retained::into_super(inline_menu(&tr("Sort by…"), &sorts, mtm)),
             Retained::into_super(inline_menu("", &[Retained::into_super(downloads)], mtm)),
-            Retained::into_super(inline_menu("", &[Retained::into_super(import)], mtm)),
+            Retained::into_super(inline_menu("", &library_actions, mtm)),
         ],
         mtm,
     )
@@ -1062,12 +1081,9 @@ pub(crate) fn add_to_collection_menu(
         &tr("New Collection…"),
         "plus",
         move || {
-            let ids = ids.clone();
-            let added = added.clone();
-            prompt_collection_name(move |name| {
-                emit(ShellEvent::NewCollection(name, ids()));
-                added();
-            });
+            if let Some(shelf) = library_shelf() {
+                edit_collection_after_save(shelf, None, ids(), added.clone());
+            }
         },
         mtm,
     );
@@ -1186,11 +1202,6 @@ pub(crate) fn confirm_remove(title: &str, ids: Vec<String>, removed: impl Fn() +
         mtm,
     ));
     top.presentViewController_animated_completion(&alert, true, None);
-}
-
-/// 问新分类的名字，填了名字点 Save 才调 `done`。
-pub(crate) fn prompt_collection_name(done: impl Fn(String) + 'static) {
-    prompt_name(&tr("New Collection"), "", done);
 }
 
 fn prompt_name(title: &str, initial: &str, done: impl Fn(String) + 'static) {
@@ -1536,15 +1547,34 @@ fn check_badge(cover: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
 
 /// 封面按原比例放进 `frame`，底边和左边贴齐；没有封面时画一张写着书名和作者的封面。
 pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> Retained<UIView> {
+    let (image, size) = sized_cover(book, frame.size, mtm);
+    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
+    view.setFrame(CGRect::new(
+        CGPoint::new(
+            frame.origin.x,
+            frame.origin.y + frame.size.height - size.height,
+        ),
+        size,
+    ));
+    view.setTag(COVER);
+    shade_cover(&view, CGRect::new(CGPoint::new(0.0, 0.0), size));
+    Retained::into_super(view)
+}
+
+pub(crate) fn sized_cover(
+    book: &Book,
+    bounds: CGSize,
+    mtm: MainThreadMarker,
+) -> (Retained<UIImage>, CGSize) {
     let art = book.cover.as_ref().and_then(cover_image);
     let size = match &art {
         Some(art) => {
             // SAFETY: 刚从文件读出的图片，尺寸随时可读。
             let natural = unsafe { art.size() };
-            let scale = (frame.size.width / natural.width).min(frame.size.height / natural.height);
+            let scale = (bounds.width / natural.width).min(bounds.height / natural.height);
             CGSize::new(natural.width * scale, natural.height * scale)
         }
-        None => frame.size,
+        None => bounds,
     };
     let key = (
         book.cover
@@ -1562,17 +1592,7 @@ pub(crate) fn cover_view(book: &Book, frame: CGRect, mtm: MainThreadMarker) -> R
         finished.borrow_mut().insert(key, image.clone());
         image
     });
-    let view = UIImageView::initWithImage(UIImageView::alloc(mtm), Some(&image));
-    view.setFrame(CGRect::new(
-        CGPoint::new(
-            frame.origin.x,
-            frame.origin.y + frame.size.height - size.height,
-        ),
-        size,
-    ));
-    view.setTag(COVER);
-    shade_cover(&view, CGRect::new(CGPoint::new(0.0, 0.0), size));
-    Retained::into_super(view)
+    (image, size)
 }
 
 thread_local! {

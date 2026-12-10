@@ -2,9 +2,12 @@
 //! 点一个分类关掉面板，在书库的导航里推入那个分类的书目页（I38）。Edit 态里删用户分类、藏系统分类，
 //! 藏起来的系统分类在编辑态里带绿色加号，可以加回来（I39）。
 
+mod editor;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+pub(crate) use editor::{edit_collection, edit_collection_after_save, finish_save};
 use lectio_core::library::{Collection, CollectionKind};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -23,7 +26,6 @@ use objc2_ui_kit::{
 
 use crate::localization::tr;
 use crate::native::{action, serif_font, symbol};
-use crate::shelf::prompt_collection_name;
 use crate::shell::{Shelf, ShellEvent, localized_decimal};
 use crate::tabs::{emit, open_collection};
 
@@ -340,9 +342,8 @@ define_class!(
                     open_collection(&collection);
                 }
                 Some(Row::New) => {
-                    prompt_collection_name(|name| {
-                        emit(ShellEvent::NewCollection(name, Vec::new()))
-                    });
+                    let shelf = self.ivars().shelf.borrow().clone();
+                    edit_collection(shelf, None, Vec::new());
                 }
                 None => {}
             }
