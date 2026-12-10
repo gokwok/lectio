@@ -18,11 +18,6 @@ pub struct Rect {
 pub enum ImagePageLayout {
     Single(Rect),
     Scroll(Rect),
-    Spread {
-        left: Rect,
-        right: Rect,
-        unpaired: Rect,
-    },
 }
 
 /// 分页的全部输入。长度单位是 pt；`line_height`、`paragraph_spacing` 是正文字号的倍数，
@@ -211,9 +206,6 @@ pub fn layout_image_pages(blocks: &[Block], layout: ImagePageLayout) -> Option<V
                 let next = figures.get(index + 1);
                 let area = match layout {
                     ImagePageLayout::Single(area) | ImagePageLayout::Scroll(area) => area,
-                    ImagePageLayout::Spread { right, .. } if index % 2 == 1 => right,
-                    ImagePageLayout::Spread { unpaired, .. } if next.is_none() => unpaired,
-                    ImagePageLayout::Spread { left, .. } => left,
                 };
                 let (width, height) = (width.max(1) as f32, height.max(1) as f32);
                 let scale = (area.width / width).min(area.height / height);

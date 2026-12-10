@@ -16,7 +16,7 @@ use gpui::{
     SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
     WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
-use lectio_core::epub::{Epub, PageDirection};
+use lectio_core::epub::{Epub, PageDirection, PageSide};
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
 use lectio_core::library::{
     Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
@@ -48,6 +48,7 @@ mod probe;
 mod search;
 #[cfg(target_os = "ios")]
 mod selection;
+mod spreads;
 
 /// 录屏第 73.5 秒的字号刻度有 15 点，开始时在第 5 档：20.2pt 是第 5 档，往上的档按大约一成递增。
 pub const FONT_SIZES: [f32; 15] = [
@@ -146,7 +147,7 @@ enum Guide {
     At(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Position {
     spine: usize,
     page: usize,
@@ -176,6 +177,7 @@ struct LayoutKey {
     width: f32,
     height: f32,
     safe: Edges<Pixels>,
+    direction: PageDirection,
     font_size: f32,
     family: SharedString,
     use_publisher_font: bool,
@@ -212,7 +214,7 @@ impl LayoutKey {
         }
     }
 
-    fn image_layout(&self) -> ImagePageLayout {
+    fn image_area(&self, side: PageSide) -> Rect {
         let margin = 6.0;
         let left = f32::from(self.safe.left) + margin;
         let right = f32::from(self.safe.right) + margin;
@@ -224,27 +226,28 @@ impl LayoutKey {
             width: (self.width - left - right).max(1.0),
             height: (self.height - top - bottom).max(1.0),
         };
+        match side {
+            PageSide::Center => full,
+            PageSide::Left => Rect {
+                width: (self.leaf_width() - left - margin).max(1.0),
+                ..full
+            },
+            PageSide::Right => Rect {
+                x: margin,
+                width: (self.leaf_width() - margin - right).max(1.0),
+                ..full
+            },
+        }
+    }
+
+    fn image_layout(&self) -> ImagePageLayout {
+        let full = self.image_area(PageSide::Center);
         if self.scroll {
             return ImagePageLayout::Scroll(Rect {
                 y: 0.0,
                 height: (self.height - CONTENT_TOP - CONTENT_BOTTOM).max(1.0),
                 ..full
             });
-        }
-        if self.spread {
-            let leaf = self.leaf_width();
-            return ImagePageLayout::Spread {
-                left: Rect {
-                    width: (leaf - left - margin).max(1.0),
-                    ..full
-                },
-                right: Rect {
-                    x: margin,
-                    width: (leaf - margin - right).max(1.0),
-                    ..full
-                },
-                unpaired: full,
-            };
         }
         ImagePageLayout::Single(full)
     }
@@ -326,7 +329,8 @@ pub struct Reader {
     epub: Arc<Mutex<Epub>>,
     latin_layout: bool,
     serif_family: SharedString,
-    chapters: Vec<Option<Arc<Vec<Page>>>>,
+    chapters: Vec<Option<Vec<Page>>>,
+    comic_spreads: spreads::ComicSpreads,
     /// 每章照翻页排法的各页起始偏移，页码都照它数：Scroll 时同一处的页码和翻页时一样。
     folios: Vec<Option<Vec<usize>>>,
     /// 每章的书内链接。不随排版变，重排时不清掉。
@@ -493,7 +497,8 @@ impl Reader {
             direction_override,
             saved: (saved, None, None),
             title: title.to_owned().into(),
-            chapters: vec![None; epub.spine.len()],
+            chapters: epub.spine.iter().map(|_| None).collect(),
+            comic_spreads: spreads::ComicSpreads::new(&epub),
             folios: vec![None; epub.spine.len()],
             links: epub.spine.iter().map(|_| Vec::new()).collect(),
             toc,
@@ -655,6 +660,7 @@ impl Reader {
             width,
             height,
             safe,
+            direction: self.page_direction(),
             font_size: FONT_SIZES[self.font_step],
             family: custom
                 .font
@@ -726,7 +732,13 @@ impl Reader {
                 }
                 CoverLanding::Page(objc2_core_foundation::CGRect::new(
                     objc2_core_foundation::CGPoint::new(
-                        f64::from(image.rect.x),
+                        f64::from(
+                            image.rect.x
+                                + self
+                                    .leaves(self.at)
+                                    .find(|(at, _)| *at == self.at)
+                                    .map_or(0.0, |(_, dx)| dx),
+                        ),
                         f64::from(image.rect.y),
                     ),
                     objc2_core_foundation::CGSize::new(
@@ -739,8 +751,8 @@ impl Reader {
         }
     }
 
-    fn pages(&self, spine: usize) -> Option<&Arc<Vec<Page>>> {
-        self.chapters.get(spine)?.as_ref()
+    fn pages(&self, spine: usize) -> Option<&[Page]> {
+        self.chapters.get(spine)?.as_deref()
     }
 
     fn page(&self, at: Position) -> Option<&Page> {
@@ -764,27 +776,46 @@ impl Reader {
     }
 
     fn leaves(&self, at: Position) -> impl Iterator<Item = (Position, f32)> + use<'_> {
-        (0..self.pages_per_turn()).filter_map(move |i| {
-            let leaf = Position {
-                page: at.page + i,
+        let width = self.leaf_width();
+        let leaves = if !self.spread {
+            [self.page(at).map(|_| (at, 0.0)), None]
+        } else if self.page(at).is_some_and(|page| page.image_only) {
+            self.comic_spreads
+                .at(at)
+                .map_or([Some((at, 0.0)), None], |spread| spread.leaves(width))
+        } else {
+            let second = Position {
+                page: at.page + 1,
                 ..at
             };
-            self.page(leaf)?;
-            Some((leaf, i as f32 * self.leaf_width()))
-        })
+            let first = self.page(at).map(|_| at);
+            let second = self.page(second).map(|_| second);
+            if self.forward_at_right() {
+                [first.map(|p| (p, 0.0)), second.map(|p| (p, width))]
+            } else {
+                [second.map(|p| (p, 0.0)), first.map(|p| (p, width))]
+            }
+        };
+        leaves.into_iter().flatten()
     }
 
     fn leaf_at_x(&self, x: f32) -> Option<(Position, f32)> {
-        let mut leaves = self.leaves(self.at);
-        let first = leaves.next()?;
-        if !self.spread || x < self.leaf_width() {
-            return Some(first);
+        if !self.spread {
+            return self.page(self.at).map(|_| (self.at, 0.0));
         }
-        leaves.next().or_else(|| {
-            self.page(first.0)
-                .is_some_and(|page| page.image_only)
-                .then_some(first)
-        })
+        let dx = if x < self.leaf_width() {
+            0.0
+        } else {
+            self.leaf_width()
+        };
+        self.leaves(self.at)
+            .find(|(_, origin)| *origin == dx)
+            .or_else(|| {
+                self.comic_spreads
+                    .at(self.at)
+                    .filter(|spread| spread.centered())
+                    .map(|_| (self.at, 0.0))
+            })
     }
 
     fn leaf_lines(&self, at: Position) -> impl Iterator<Item = (Position, &PageLine)> {
@@ -815,54 +846,15 @@ impl Reader {
         }
     }
 
-    /// 从 `at` 往这个方向翻是翻进相邻一章，而那章还没排好。
     fn unready(&self, at: Position, forward: bool) -> bool {
-        let Some(pages) = self.pages(at.spine) else {
-            return false;
-        };
-        let neighbour = if forward {
-            if at.page + self.pages_per_turn() < pages.len() {
-                return false;
-            }
-            at.spine + 1
-        } else {
-            if at.page > 0 {
-                return false;
-            }
-            let Some(spine) = at.spine.checked_sub(1) else {
-                return false;
-            };
-            spine
-        };
-        neighbour < self.chapters.len() && self.pages(neighbour).is_none()
+        self.spread_step(at, forward) == spreads::Step::Loading
     }
 
     fn step(&self, at: Position, forward: bool) -> Option<Position> {
-        let pages = self.pages(at.spine)?;
-        let count = self.pages_per_turn();
-        if forward {
-            if at.page + count < pages.len() {
-                return Some(Position {
-                    spine: at.spine,
-                    page: at.page + count,
-                });
-            }
-            let spine = at.spine + 1;
-            self.pages(spine)?;
-            return Some(Position { spine, page: 0 });
+        match self.spread_step(at, forward) {
+            spreads::Step::Page(at) => Some(at),
+            _ => None,
         }
-        if at.page > 0 {
-            return Some(Position {
-                spine: at.spine,
-                page: at.page - count,
-            });
-        }
-        let spine = at.spine.checked_sub(1)?;
-        let pages = self.pages(spine)?;
-        Some(Position {
-            spine,
-            page: (pages.len() - 1) / count * count,
-        })
     }
 
     /// 版心的高度：Scroll 时一屏露出这么多正文，页码照它估算。
@@ -1003,10 +995,7 @@ impl Reader {
             let page = Page::index_at(pages, self.anchor.char_offset);
             (page, line_top(&pages[page], self.anchor.char_offset))
         });
-        let count = self.pages_per_turn();
-        // 双页从章首页起配对，前面的章还在排也能立即显示。章末落单的一页留在左边。
-        let page = page / count * count;
-        self.at = Position { spine, page };
+        self.at = self.spread_start(Position { spine, page });
         self.scroll.y = y;
         self.scroll.velocity = 0.0;
         self.scroll.positioned = true;
@@ -1017,8 +1006,20 @@ impl Reader {
     /// 不补写的话书库会一直显示上次存的旧百分比。
     fn save_progress(&mut self) {
         // 书库里显示的百分比；全书还没排完时算不出来，留着上次的。
+        let read_through = self
+            .comic_spreads
+            .at(self.at)
+            .and_then(|spread| {
+                let last = spread.last();
+                let page = self.page(last)?;
+                Some(Locator {
+                    spine_index: last.spine,
+                    char_offset: page.start,
+                })
+            })
+            .unwrap_or_else(|| self.reading_at());
         let progress = self
-            .page_number(self.reading_at())
+            .page_number(read_through)
             .zip(self.total_pages())
             .map(|(page, total)| page as f64 / total as f64);
         let (saved, saved_progress, saved_chapter) = self.saved;
@@ -1326,6 +1327,7 @@ impl Reader {
             self.shown_generation = generation;
             self.scrolling = scroll;
             self.spread = spread;
+            self.comic_spreads.clear();
             self.chapters.iter_mut().for_each(|chapter| *chapter = None);
             if refreshed_folios.is_none() {
                 self.folios.fill(None);
@@ -1345,13 +1347,21 @@ impl Reader {
                 image_only: false,
             });
         }
-        self.chapters[spine] = Some(Arc::new(pages));
+        self.chapters[spine] = Some(pages);
+        if spread && let Some(key) = &self.layout_key {
+            self.comic_spreads
+                .resolve(spine, &mut self.chapters, key.direction, |side| {
+                    key.image_area(side)
+                });
+        }
         refreshed_folios.unwrap_or(&mut self.folios)[spine] = Some(if layout.folios.is_empty() {
             vec![0]
         } else {
             layout.folios
         });
-        if spine == self.anchor.spine_index {
+        if spine == self.anchor.spine_index
+            || (spread && self.page(self.at).is_some_and(|page| page.image_only))
+        {
             self.place();
         }
         if self.guide == Some(Guide::Pending)
@@ -2160,16 +2170,22 @@ impl Reader {
         true
     }
 
-    /// 屏幕上这一页的 spine 项和章内字符范围，书签照它加和删：翻页时是当前页；Scroll 时从版心顶上那一行
-    /// 到版心里同一章的最后一整行。
-    fn on_screen(&self) -> Option<(usize, Range<usize>)> {
+    fn on_screen(&self) -> Option<Range<Locator>> {
         if !self.scrolling {
-            let page = self.page(self.at)?;
-            let last = self
+            let first = self.page(self.at)?;
+            let (last, _) = self
                 .leaves(self.at)
-                .last()
-                .and_then(|(at, _)| self.page(at))?;
-            return Some((self.at.spine, page.start..last.end.max(page.start + 1)));
+                .max_by_key(|(at, _)| (at.spine, at.page))?;
+            let last_page = self.page(last)?;
+            return Some(
+                Locator {
+                    spine_index: self.at.spine,
+                    char_offset: first.start,
+                }..Locator {
+                    spine_index: last.spine,
+                    char_offset: last_page.end.max(last_page.start + 1),
+                },
+            );
         }
         let Locator {
             spine_index: spine,
@@ -2185,17 +2201,19 @@ impl Reader {
             .map(|(_, line)| line.end)
             .max()
             .unwrap_or(start);
-        Some((spine, start..end.max(start + 1)))
+        Some(
+            self.anchor..Locator {
+                spine_index: spine,
+                char_offset: end.max(start + 1),
+            },
+        )
     }
 
     fn toggle_bookmark(&mut self) {
-        let Some((spine, Range { start, end })) = self.on_screen() else {
+        let Some(range) = self.on_screen() else {
             return;
         };
-        let on_page = |bookmark: &Bookmark| {
-            bookmark.locator.spine_index == spine
-                && (start..end).contains(&bookmark.locator.char_offset)
-        };
+        let on_page = |bookmark: &Bookmark| range.contains(&bookmark.locator);
         let removed: Vec<Bookmark> = self.bookmarks.iter().copied().filter(on_page).collect();
         self.bookmarks.retain(|bookmark| !on_page(bookmark));
         for bookmark in &removed {
@@ -2208,10 +2226,7 @@ impl Reader {
         }
         let message = if removed.is_empty() {
             let bookmark = Bookmark {
-                locator: Locator {
-                    spine_index: spine,
-                    char_offset: start,
-                },
+                locator: range.start,
                 created_at: unix_now(),
             };
             if let Err(error) = self.library.add_bookmark(&self.book_id, bookmark) {
@@ -2227,11 +2242,10 @@ impl Reader {
     }
 
     fn is_bookmarked(&self) -> bool {
-        let Some((spine, range)) = self.on_screen() else {
-            return false;
-        };
-        self.bookmarks.iter().any(|bookmark| {
-            bookmark.locator.spine_index == spine && range.contains(&bookmark.locator.char_offset)
+        self.on_screen().is_some_and(|range| {
+            self.bookmarks
+                .iter()
+                .any(|bookmark| range.contains(&bookmark.locator))
         })
     }
 

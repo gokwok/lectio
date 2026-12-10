@@ -27,19 +27,7 @@ fn image_books_keep_their_page_order_and_reopen_after_resize() {
         width: 1060.0,
         height: 610.0,
     };
-    let left_leaf = Rect {
-        width: 512.0,
-        ..landscape
-    };
-    let right_leaf = Rect {
-        x: 18.0,
-        ..left_leaf
-    };
-    let spread = ImagePageLayout::Spread {
-        left: left_leaf,
-        right: right_leaf,
-        unpaired: landscape,
-    };
+    let spread = ImagePageLayout::Single(landscape);
     let sizes = [
         (1200, 1680),
         (1680, 640),
@@ -78,14 +66,7 @@ fn image_books_keep_their_page_order_and_reopen_after_resize() {
             assert_eq!(resized.len(), len);
             for (index, (page, resized_page)) in pages.iter().zip(&resized).enumerate() {
                 let bitmap = &sizes[order.len()];
-                let resized_viewport = if index % 2 == 1 {
-                    right_leaf
-                } else if index + 1 == len {
-                    landscape
-                } else {
-                    left_leaf
-                };
-                for (page, viewport) in [(page, portrait), (resized_page, resized_viewport)] {
+                for (page, viewport) in [(page, portrait), (resized_page, landscape)] {
                     assert_eq!(page.start..page.end, index..index + 1);
                     assert!(page.image_only && page.runs.is_empty());
                     let [image] = page.images.as_slice() else {
