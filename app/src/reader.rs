@@ -19,8 +19,8 @@ use gpui::{
 use lectio_core::epub::{Epub, PageDirection, PageSide};
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
 use lectio_core::library::{
-    Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
-    book_id,
+    Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ReadingPosition,
+    ThemeCustomization, book_id,
 };
 use lectio_core::selection::Selection;
 use lectio_core::typeset::{
@@ -280,6 +280,7 @@ struct Drag {
 struct Scroll {
     /// 版心顶边对着 `at` 那一页的哪个 y（页内坐标）。越过书的两头时正在回弹。
     y: f32,
+    image_anchor: Option<(Locator, f32)>,
     /// 每秒多少点，正数朝书的后面走。
     velocity: f32,
     last_frame: Instant,
@@ -323,7 +324,7 @@ pub struct Reader {
     epub_modified: Option<SystemTime>,
     published_direction: PageDirection,
     direction_override: Option<PageDirection>,
-    saved: (Locator, Option<f64>, Option<usize>),
+    saved: (ReadingPosition, Option<f64>, Option<usize>),
     title: SharedString,
     toc: Vec<TocChapter>,
     epub: Arc<Mutex<Epub>>,
@@ -439,7 +440,7 @@ impl Reader {
         let mut epub = Epub::open(path)?;
         let book_id = book_id(path)?;
         let library = Library::open(library_path)?;
-        let saved = library.open_book(&book_id, &epub.title, unix_now())?;
+        let saved = library.open_book_position(&book_id, &epub.title, unix_now())?;
         let direction_override = library.book_page_direction(&book_id)?;
         let bookmarks = library.bookmarks(&book_id)?;
         let highlights = highlights::load_annotations(&library, &book_id, &mut epub, &[])?;
@@ -488,7 +489,7 @@ impl Reader {
             "PingFang SC"
         };
         let now = Instant::now();
-        let anchor = saved;
+        let anchor = saved.locator;
         Ok(Reader {
             library,
             book_id,
@@ -529,6 +530,7 @@ impl Reader {
             },
             scroll: Scroll {
                 y: 0.0,
+                image_anchor: saved.image_fraction.map(|fraction| (anchor, fraction)),
                 velocity: 0.0,
                 last_frame: now,
                 positioned: false,
@@ -897,7 +899,7 @@ impl Reader {
             };
             let shown = self.scroll_pages().into_iter().any(|(at, y)| {
                 at == position
-                    && y >= CONTENT_TOP - 0.5
+                    && y + extent(last_page) >= CONTENT_TOP - 0.5
                     && y + extent(last_page) <= self.page_height - CONTENT_BOTTOM + 0.5
             });
             if shown {
@@ -940,6 +942,7 @@ impl Reader {
     }
 
     fn go_to(&mut self, at: Position) {
+        self.scroll.image_anchor = None;
         self.at = at;
         let Some(start) = self.page(at).map(|page| page.start) else {
             return;
@@ -979,6 +982,7 @@ impl Reader {
         self.mark = None;
         self.scrub_page = None;
         self.turn.drag = None;
+        self.scroll.image_anchor = None;
         self.anchor = locator;
         self.place();
         self.turn.offset = 0.0;
@@ -993,12 +997,33 @@ impl Reader {
         let spine = self.anchor.spine_index;
         let (page, y) = self.pages(spine).map_or((0, 0.0), |pages| {
             let page = Page::index_at(pages, self.anchor.char_offset);
-            (page, line_top(&pages[page], self.anchor.char_offset))
+            let y = if self.scrolling && pages[page].image_only {
+                self.scroll
+                    .image_anchor
+                    .filter(|(at, _)| *at == self.anchor)
+                    .map_or(0.0, |(_, fraction)| extent(&pages[page]) * fraction)
+            } else {
+                line_top(&pages[page], self.anchor.char_offset)
+            };
+            (page, y)
         });
         self.at = self.spread_start(Position { spine, page });
         self.scroll.y = y;
         self.scroll.velocity = 0.0;
         self.scroll.positioned = true;
+        if self.scrolling
+            && self.scroll.image_anchor.is_some()
+            && self.chapters.get(spine..).is_some_and(|chapters| {
+                !chapters.is_empty() && chapters.iter().all(Option::is_some)
+            })
+        {
+            let past_end = self.overscroll();
+            if past_end > 0.0 {
+                self.scroll.y -= past_end;
+                self.wrap_scroll();
+                self.follow_scroll();
+            }
+        }
     }
 
     /// 每次翻页落定、每次跳转都写，不去抖：书库开了 WAL，提交不等 fsync（见 `Library::open`），主线程上写得起。
@@ -1018,10 +1043,37 @@ impl Reader {
                 })
             })
             .unwrap_or_else(|| self.reading_at());
-        let progress = self
+        let mut progress = self
             .page_number(read_through)
             .zip(self.total_pages())
             .map(|(page, total)| page as f64 / total as f64);
+        if self.scrolling && self.page(self.at).is_some_and(|page| page.image_only) {
+            let bottom = self.page_height - CONTENT_BOTTOM;
+            if let Some((at, y)) = self
+                .scroll_pages()
+                .into_iter()
+                .rev()
+                .find(|(_, y)| *y < bottom)
+                && let Some(page) = self.page(at).filter(|page| page.image_only)
+                && let Some((number, total)) = self
+                    .page_number(Locator {
+                        spine_index: at.spine,
+                        char_offset: page.start,
+                    })
+                    .zip(self.total_pages())
+            {
+                let seen = ((bottom - y) / extent(page)).clamp(0.0, 1.0);
+                progress = Some(((number - 1) as f64 + f64::from(seen)) / total as f64);
+            }
+        }
+        let position = ReadingPosition {
+            locator: self.anchor,
+            image_fraction: self
+                .scroll
+                .image_anchor
+                .filter(|(at, _)| *at == self.anchor)
+                .map(|(_, fraction)| fraction),
+        };
         let (saved, saved_progress, saved_chapter) = self.saved;
         let mut chapter = self.current_toc(self.anchor);
         if self.toc.iter().any(|entry| {
@@ -1029,12 +1081,12 @@ impl Reader {
                 && entry.spine <= self.anchor.spine_index
                 && chapter.is_none_or(|index| entry.spine >= self.toc[index].spine)
         }) {
-            if self.anchor == saved {
+            if position == saved {
                 return;
             }
             chapter = None;
         }
-        if self.anchor == saved
+        if position == saved
             && (progress.is_none() || progress == saved_progress)
             && chapter == saved_chapter
         {
@@ -1043,9 +1095,9 @@ impl Reader {
         let title = chapter.map(|index| self.toc[index].title.as_ref());
         match self
             .library
-            .save_progress(&self.book_id, self.anchor, progress, title)
+            .save_book_position(&self.book_id, position, progress, title)
         {
-            Ok(()) => self.saved = (self.anchor, progress.or(saved_progress), chapter),
+            Ok(()) => self.saved = (position, progress.or(saved_progress), chapter),
             Err(error) => eprintln!("lectio: 阅读进度没有存上：{error:#}"),
         }
     }
@@ -1107,6 +1159,9 @@ impl Reader {
             self.turn.settling = false;
             self.turn.faded_from = None;
             self.scroll.velocity = 0.0;
+            if self.scrolling && self.scroll.image_anchor.is_some() {
+                self.scroll.positioned = true;
+            }
             self.held = None;
             #[cfg(target_os = "ios")]
             {
@@ -1600,16 +1655,13 @@ impl Reader {
         let Some(page) = self.page(at) else {
             return 0.0;
         };
-        let gap = match self.step(at, true) {
-            Some(next)
-                if page.image_only && self.page(next).is_some_and(|next| next.image_only) =>
-            {
-                8.0
-            }
-            Some(next) if next.spine != at.spine => CHAPTER_GAP,
-            _ => 0.0,
-        };
-        extent(page) + gap
+        if let Some(next) = self.step(at, true)
+            && next.spine != at.spine
+            && !(page.image_only && self.page(next).is_some_and(|next| next.image_only))
+        {
+            return extent(page) + CHAPTER_GAP;
+        }
+        extent(page)
     }
 
     /// Scroll 时露出来的各页和它们的原点在屏幕上的 y，从上到下。
@@ -1696,10 +1748,12 @@ impl Reader {
             return;
         };
         if page.image_only {
+            let fraction = (self.scroll.y / extent(page)).clamp(0.0, 1.0);
             self.anchor = Locator {
                 spine_index: self.at.spine,
                 char_offset: page.start,
             };
+            self.scroll.image_anchor = Some((self.anchor, fraction));
             return;
         }
         let y = self.scroll.y;
@@ -1725,6 +1779,7 @@ impl Reader {
                 char_offset: page.start,
             },
         };
+        self.scroll.image_anchor = None;
     }
 
     /// 手指拖着正文走 `delta` 点（正数朝书的后面）。越过书的两头时照 UIScrollView 越拉越紧。
@@ -2713,6 +2768,17 @@ impl Reader {
             };
             // 每一页的原点对齐设备像素：GPUI 把每个字形各自对齐，原点不对齐时各行会互相错动。
             let y = (y * scale).round() / scale;
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if page.image_only
+                && let [image] = page.images.as_slice()
+                && let Some(view) =
+                    self.page_images
+                        .strips
+                        .view(image, y - top, self.page_images.get(&image.href))
+            {
+                layers.push(view);
+                continue;
+            }
             let shown = page
                 .lines
                 .iter()
@@ -2725,14 +2791,14 @@ impl Reader {
                 .filter(|(spine, _)| *spine == at.spine)
                 .map(|(_, range)| range.clone());
             let paint = self.page_paint(at, None, mark, text, window, cx);
-            layers.push(page_view(0.0, y - top, width, extent(page), paint));
+            layers.push(page_view(0.0, y - top, width, extent(page), paint).into_any_element());
         }
         if strength > 0.0
             && let Some((dy, page, line)) = self.guided_at(guide)
         {
             let dy = (dy * scale).round() / scale - top;
             let paint = self.band_paint(page, &self.band(line, strength), dy, 0.0..bottom - top);
-            layers.push(page_view(0.0, 0.0, width, height, paint));
+            layers.push(page_view(0.0, 0.0, width, height, paint).into_any_element());
         }
         let clear = Rgba {
             a: 0.0,
@@ -3430,12 +3496,6 @@ pub(crate) fn unix_now() -> i64 {
 
 /// 一页上的东西排到多低：Scroll 时就是这一页的高度。
 fn extent(page: &Page) -> f32 {
-    if page.image_only
-        && let [image] = page.images.as_slice()
-    {
-        // Scroll image pages have equal padding above and below the bitmap.
-        return image.rect.y * 2.0 + image.rect.height;
-    }
     let text = page.lines.last().map_or(0.0, |line| line.bottom);
     page.images
         .iter()

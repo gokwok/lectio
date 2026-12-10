@@ -7,7 +7,7 @@ use image::metadata::Orientation;
 use image::{ImageDecoder, ImageEncoder, RgbImage};
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
-use lectio_core::library::{Library, Sort};
+use lectio_core::library::{Library, ReadingPosition, Sort};
 use lectio_core::typeset::{ImagePageLayout, Page, Rect, layout_image_pages};
 
 #[test]
@@ -132,6 +132,68 @@ fn image_books_keep_their_page_order_and_reopen_after_resize() {
             4.0 / 5.0
         );
     }
+}
+
+#[test]
+fn scroll_a_long_strip_and_reopen_at_the_same_panel_in_a_wider_window() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/manga-strip.epub");
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("library.sqlite");
+    let mut book = Epub::open(&path).unwrap();
+    let blocks = load_chapter(&mut book, 0).unwrap();
+    let scroll_at_width = |width| {
+        layout_image_pages(
+            &blocks,
+            ImagePageLayout::Scroll(Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height: 750.0,
+            }),
+        )
+        .unwrap()
+    };
+    let phone = scroll_at_width(400.0);
+    let image = &phone[0].images[0];
+    assert_eq!(
+        image.rect,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 8000.0
+        }
+    );
+    let library = Library::open(&database).unwrap();
+    let id = library.import(&path, 100).unwrap();
+    let first = library.open_book_position(&id, &book.title, 101).unwrap();
+    assert_eq!(first.image_fraction, None);
+    let scrolled = ReadingPosition {
+        locator: first.locator,
+        image_fraction: Some(3600.0 / image.rect.height),
+    };
+    library
+        .save_book_position(&id, scrolled, None, None)
+        .unwrap();
+    drop(library);
+
+    let library = Library::open(&database).unwrap();
+    let resumed = library.open_book_position(&id, &book.title, 102).unwrap();
+    let wide = scroll_at_width(800.0);
+    let image = &wide[Page::index_at(&wide, resumed.locator.char_offset)].images[0];
+    assert_eq!(image.rect.height * resumed.image_fraction.unwrap(), 7200.0);
+    let next = Locator {
+        spine_index: 0,
+        char_offset: wide[1].start,
+    };
+    library.save_progress(&id, next, None, None).unwrap();
+    assert_eq!(
+        library.open_book_position(&id, &book.title, 103).unwrap(),
+        ReadingPosition {
+            locator: next,
+            image_fraction: None
+        }
+    );
 }
 
 #[test]

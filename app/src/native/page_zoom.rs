@@ -27,7 +27,7 @@ pub(crate) fn open_image(load: impl FnOnce() -> Option<Vec<u8>> + Send + 'static
         let bytes = load()?;
         let data = CFData::from_bytes(&bytes);
         drop(bytes);
-        crate::raster_image::thumbnail(&data, BITMAP_EDGE as i32, BITMAP_PIXELS)
+        crate::raster_image::thumbnail(&data, 16_384, BITMAP_PIXELS)
     })
 }
 
@@ -165,8 +165,8 @@ impl PageZoomController {
         let fit = fit_width.min(viewport.height / page.height);
         let display_scale = unsafe { view.traitCollection().displayScale() }.max(1.0);
         let max = (1.5 / display_scale)
-            .max(fit_width)
-            .clamp(fit * 2.0, fit * 4.0);
+            .clamp(fit * 2.0, fit * 4.0)
+            .max(fit_width);
         let scroll = &views.scroll;
         scroll.setMaximumZoomScale(max.max(scroll.minimumZoomScale()));
         scroll.setMinimumZoomScale(fit);

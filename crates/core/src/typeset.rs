@@ -204,15 +204,22 @@ pub fn layout_image_pages(blocks: &[Block], layout: ImagePageLayout) -> Option<V
             .enumerate()
             .map(|(index, &(offset, href, width, height))| {
                 let next = figures.get(index + 1);
-                let area = match layout {
-                    ImagePageLayout::Single(area) | ImagePageLayout::Scroll(area) => area,
-                };
                 let (width, height) = (width.max(1) as f32, height.max(1) as f32);
-                let scale = (area.width / width).min(area.height / height);
-                let (width, height) = (width * scale, height * scale);
-                let row_height = match layout {
-                    ImagePageLayout::Scroll(_) => height.max(area.height / 3.0),
-                    _ => area.height,
+                let rect = match layout {
+                    ImagePageLayout::Single(area) => {
+                        let scale = (area.width / width).min(area.height / height);
+                        let (width, height) = (width * scale, height * scale);
+                        Rect {
+                            x: area.x + (area.width - width) * 0.5,
+                            y: area.y + (area.height - height) * 0.5,
+                            width,
+                            height,
+                        }
+                    }
+                    ImagePageLayout::Scroll(area) => Rect {
+                        height: area.width * (height / width),
+                        ..area
+                    },
                 };
                 Page {
                     start: if index == 0 { first } else { offset },
@@ -221,12 +228,7 @@ pub fn layout_image_pages(blocks: &[Block], layout: ImagePageLayout) -> Option<V
                     lines: Vec::new(),
                     images: vec![PageImage {
                         href: href.clone(),
-                        rect: Rect {
-                            x: area.x + (area.width - width) / 2.0,
-                            y: area.y + (row_height - height) / 2.0,
-                            width,
-                            height,
-                        },
+                        rect,
                     }],
                     image_only: true,
                 }

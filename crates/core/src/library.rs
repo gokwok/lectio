@@ -22,6 +22,13 @@ pub struct Library {
     root: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadingPosition {
+    pub locator: Locator,
+    /// Fraction of this image above the top of the scroll viewport.
+    pub image_fraction: Option<f32>,
+}
+
 /// 书库里的一本书。`file`、`cover` 已经接上书库目录，是绝对路径。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Book {
@@ -640,6 +647,14 @@ impl Library {
                 "BEGIN;
                  ALTER TABLE collections ADD COLUMN description TEXT NOT NULL DEFAULT '';
                  PRAGMA user_version = 10;
+                 COMMIT;",
+            )?;
+        }
+        if version < 11 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE books ADD COLUMN image_fraction REAL CHECK (image_fraction BETWEEN 0 AND 1);
+                 PRAGMA user_version = 11;
                  COMMIT;",
             )?;
         }
@@ -1538,23 +1553,30 @@ impl Library {
     /// 记下这本书在 `now` 打开过，返回上次读到的位置；第一次打开的书从头开始。
     /// 书不在书库里时建一条没有文件的记录（直接打开 LECTIO_BOOK 的老路径），之后导入同一本书会补上文件。
     pub fn open_book(&self, id: &str, title: &str, now: i64) -> Result<Locator> {
-        let locator = self.db.query_row(
+        Ok(self.open_book_position(id, title, now)?.locator)
+    }
+
+    pub fn open_book_position(&self, id: &str, title: &str, now: i64) -> Result<ReadingPosition> {
+        let position = self.db.query_row(
             "INSERT INTO books (id, file, title, author, cover, added_at, last_opened_at,
                                 spine_index, char_offset, progress, finished_at, manual_order)
              VALUES (?1, NULL, ?2, NULL, NULL, ?3, ?3, 0, 0, 0, NULL,
                      (SELECT COALESCE(MIN(manual_order), 0) - 1 FROM books))
              ON CONFLICT (id) DO UPDATE SET last_opened_at = excluded.last_opened_at,
                                            hidden_from_continue = 0
-             RETURNING spine_index, char_offset",
+             RETURNING spine_index, char_offset, image_fraction",
             params![id, title, now],
             |row| {
-                Ok(Locator {
-                    spine_index: row.get(0)?,
-                    char_offset: row.get(1)?,
+                Ok(ReadingPosition {
+                    locator: Locator {
+                        spine_index: row.get(0)?,
+                        char_offset: row.get(1)?,
+                    },
+                    image_fraction: row.get(2)?,
                 })
             },
         )?;
-        Ok(locator)
+        Ok(position)
     }
 
     pub fn page_folios(
@@ -1613,11 +1635,29 @@ impl Library {
         progress: Option<f64>,
         chapter_title: Option<&str>,
     ) -> Result<()> {
+        self.save_book_position(
+            id,
+            ReadingPosition {
+                locator,
+                image_fraction: None,
+            },
+            progress,
+            chapter_title,
+        )
+    }
+
+    pub fn save_book_position(
+        &self,
+        id: &str,
+        position: ReadingPosition,
+        progress: Option<f64>,
+        chapter_title: Option<&str>,
+    ) -> Result<()> {
         self.db.execute(
             "UPDATE books SET spine_index = ?2, char_offset = ?3, progress = COALESCE(?4, progress),
-                              chapter_title = ?5
+                              chapter_title = ?5, image_fraction = ?6
              WHERE id = ?1",
-            params![id, locator.spine_index, locator.char_offset, progress, chapter_title],
+            params![id, position.locator.spine_index, position.locator.char_offset, progress, chapter_title, position.image_fraction],
         )?;
         Ok(())
     }

@@ -849,7 +849,11 @@ impl Reader {
         }
         self.listening.foreground = active;
         if !active {
-            self.save_listening_position(self.listening.anchor());
+            if let Some(at) = self.listening.anchor() {
+                self.save_listening_position(Some(at));
+            } else {
+                self.save_progress();
+            }
         }
         if active && let Some(at) = self.listening.background_position.take() {
             self.relocate(at);

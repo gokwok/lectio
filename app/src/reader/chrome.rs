@@ -555,6 +555,7 @@ impl Reader {
                 self.set_overlay(Overlay::Chrome);
             }
             Event::CloseBook => {
+                self.save_progress();
                 self.end_listening();
                 self.dubbing = None;
                 self.following = None;

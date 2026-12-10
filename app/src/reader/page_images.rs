@@ -9,7 +9,13 @@ use gpui::{
 
 use super::{Position, Reader};
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[path = "strip_tiles.rs"]
+mod strip_tiles;
+
 pub(super) struct PageImages {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    pub(super) strips: strip_tiles::StripTiles,
     wanted: Vec<(String, Size<DevicePixels>)>,
     decoded: HashMap<String, (i32, Option<Arc<RenderImage>>)>,
     loading: Option<Task<()>>,
@@ -19,6 +25,8 @@ pub(super) struct PageImages {
 impl PageImages {
     pub(super) fn new() -> Self {
         Self {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            strips: strip_tiles::StripTiles::default(),
             wanted: Vec::new(),
             decoded: HashMap::new(),
             loading: None,
@@ -43,6 +51,8 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         let scale = window.scale_factor();
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        self.prefetch_strip_tiles(window, cx);
         let mut wanted = std::mem::take(&mut self.page_images.wanted);
         wanted.clear();
         let mut include = |at| {
@@ -128,6 +138,8 @@ impl Reader {
         };
         if cache.cleanup.is_none() {
             cache.cleanup = Some(cx.on_release_in(window, |reader, window, cx| {
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
+                reader.page_images.strips.clear(window, cx);
                 for image in reader
                     .page_images
                     .decoded
@@ -201,12 +213,7 @@ fn decode_preview(
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn raster_thumbnail(bytes: &[u8], limit: i32) -> Option<Arc<RenderImage>> {
-    use image::{Frame, RgbaImage};
-    use objc2_core_foundation::{CFData, CGPoint, CGRect, CGSize, kCFAllocatorNull};
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
-        CGImageByteOrderInfo, kCGColorSpaceSRGB,
-    };
+    use objc2_core_foundation::{CFData, kCFAllocatorNull};
 
     // SAFETY: Image I/O's source and thumbnail are both released before the borrowed bytes.
     let data = unsafe {
@@ -218,8 +225,19 @@ fn raster_thumbnail(bytes: &[u8], limit: i32) -> Option<Arc<RenderImage>> {
         )
     }?;
     let thumbnail = crate::raster_image::thumbnail(&data, limit, (limit as usize).pow(2))?;
-    let width = CGImage::width(Some(&thumbnail));
-    let height = CGImage::height(Some(&thumbnail));
+    render_bitmap(&thumbnail)
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn render_bitmap(bitmap: &objc2_core_graphics::CGImage) -> Option<Arc<RenderImage>> {
+    use image::{Frame, RgbaImage};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
+        CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    };
+    let width = CGImage::width(Some(bitmap));
+    let height = CGImage::height(Some(bitmap));
     let mut pixels = vec![0; width * height * 4];
     let colors = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     // SAFETY: The backing buffer is initialized and outlives the drawing context.
@@ -238,7 +256,7 @@ fn raster_thumbnail(bytes: &[u8], limit: i32) -> Option<Arc<RenderImage>> {
     CGContext::draw_image(
         Some(&context),
         CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64)),
-        Some(&thumbnail),
+        Some(bitmap),
     );
     drop(context);
     for pixel in pixels.as_chunks_mut::<4>().0 {

@@ -487,7 +487,8 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
 
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE collections DROP COLUMN description;
+        "ALTER TABLE books DROP COLUMN image_fraction;
+         ALTER TABLE collections DROP COLUMN description;
          ALTER TABLE books DROP COLUMN chapter_title;
          DROP TABLE page_folios;
          DROP TABLE download_settings;
@@ -584,7 +585,7 @@ fn upgrade_a_v4_library_and_keep_store_edition_after_reopening() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     let reminder = db.query_row(
         "SELECT coaching_hour, coaching_minute FROM reading_goals WHERE id = 0",
         [],
@@ -624,7 +625,8 @@ fn continue_reading_and_finish_a_book_this_year() {
     // A v3 library can already contain reading sessions.
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE collections DROP COLUMN description;
+        "ALTER TABLE books DROP COLUMN image_fraction;
+         ALTER TABLE collections DROP COLUMN description;
          ALTER TABLE books DROP COLUMN chapter_title;
          DROP TABLE page_folios;
          DROP TABLE download_settings;
