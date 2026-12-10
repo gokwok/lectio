@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::pdf::{self, PdfReader};
@@ -128,9 +128,9 @@ const READING_IDLE: Duration = Duration::from_secs(5 * 60);
 struct ReadingSession {
     id: i64,
     started: Instant,
-    started_at: i64,
+    started_at: Duration,
     recorded_until: i64,
-    last_activity: Instant,
+    active_until: Instant,
     _checkpoint: Task<()>,
 }
 
@@ -213,6 +213,7 @@ pub struct Shell {
     collection: Option<i64>,
     reader: Option<OpenReader>,
     foreground: bool,
+    page_active_until: Option<Instant>,
     reading: Option<ReadingSession>,
     /// LECTIO_PROBE 打开时给第一次打开的书用的探针日志。
     probe_log: Option<PathBuf>,
@@ -262,6 +263,7 @@ impl Shell {
             collection: None,
             reader: None,
             foreground: false,
+            page_active_until: None,
             reading: None,
             probe_log,
             error: None,
@@ -503,7 +505,10 @@ impl Shell {
                 if active {
                     self.reading_activity(cx);
                 } else {
-                    self.checkpoint_reading(Instant::now(), true);
+                    let now = Instant::now();
+                    self.page_active_until = None;
+                    self.checkpoint_reading(now, false);
+                    self.update_reading(now, cx);
                     #[cfg(target_os = "ios")]
                     if self.reader.is_some() {
                         self.schedule_coaching();
@@ -518,18 +523,8 @@ impl Shell {
             }
             ShellEvent::ReadingDateChanged => {
                 let now = Instant::now();
-                let activity = self
-                    .reading
-                    .as_ref()
-                    .map(|reading| reading.last_activity)
-                    .filter(|activity| now.duration_since(*activity) < READING_IDLE);
                 self.checkpoint_reading(now, true);
-                if let Some(activity) = activity {
-                    self.reading_activity(cx);
-                    if let Some(reading) = &mut self.reading {
-                        reading.last_activity = activity;
-                    }
-                }
+                self.update_reading(now, cx);
                 Ok(())
             }
         };
@@ -841,7 +836,8 @@ impl Shell {
     }
 
     #[cfg(target_os = "ios")]
-    fn sync_reader_audio(&mut self, cx: &Context<Self>) {
+    fn sync_reader_audio(&mut self, cx: &mut Context<Self>) {
+        self.update_reading(Instant::now(), cx);
         if let Some(OpenReader::Epub { view, media, .. }) = &self.reader
             && let Some(playing) = view.read(cx).listening_media()
         {
@@ -864,6 +860,7 @@ impl Shell {
 
     fn close_book(&mut self, cx: &mut Context<Self>) {
         self.checkpoint_reading(Instant::now(), true);
+        self.page_active_until = None;
         self.reader = None;
         self.state.open_book = None;
         #[cfg(target_os = "ios")]
@@ -886,18 +883,37 @@ impl Shell {
             return;
         }
         let now = Instant::now();
+        self.page_active_until = Some(now + READING_IDLE);
+        self.update_reading(now, cx);
+    }
+
+    fn update_reading(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let until = self.page_active_until;
+        // 后台回调可能延迟到唤醒时才执行，最多记到当前音频片段的结尾。
+        #[cfg(target_os = "ios")]
+        let until = until.max(
+            self.epub_reader()
+                .and_then(|view| now.checked_add(view.read(cx).remaining_playback()?)),
+        );
+        let Some(active_until) = until.filter(|&until| now < until) else {
+            self.checkpoint_reading(now, true);
+            return;
+        };
         if let Some(reading) = &mut self.reading
-            && now.duration_since(reading.last_activity) < READING_IDLE
+            && now <= reading.active_until
         {
-            reading.last_activity = now;
+            reading.active_until = active_until;
             return;
         }
         self.checkpoint_reading(now, true);
         let Some(book) = self.state.open_book.as_deref() else {
             return;
         };
-        let started_at = unix_now();
-        let id = match self.library.begin_reading(book, started_at) {
+        let started_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let start_second = started_at.as_secs() as i64;
+        let id = match self.library.begin_reading(book, start_second) {
             Ok(id) => id,
             Err(error) => {
                 eprintln!("lectio: {error:#}");
@@ -922,8 +938,8 @@ impl Shell {
             id,
             started: now,
             started_at,
-            recorded_until: started_at,
-            last_activity: now,
+            recorded_until: start_second,
+            active_until,
             _checkpoint: checkpoint,
         });
     }
@@ -932,16 +948,17 @@ impl Shell {
         let Some(reading) = &mut self.reading else {
             return;
         };
-        let idle = reading.last_activity + READING_IDLE;
-        let end =
-            reading.started_at + now.min(idle).duration_since(reading.started).as_secs() as i64;
+        let elapsed = now
+            .min(reading.active_until)
+            .duration_since(reading.started);
+        let end = (reading.started_at + elapsed).as_secs() as i64;
         if end > reading.recorded_until {
             match self.library.checkpoint_reading(reading.id, end) {
                 Ok(()) => reading.recorded_until = end,
                 Err(error) => eprintln!("lectio: {error:#}"),
             }
         }
-        if stop || now >= idle {
+        if stop || now >= reading.active_until {
             self.reading = None;
         }
     }

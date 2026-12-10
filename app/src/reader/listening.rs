@@ -70,7 +70,6 @@ struct Session {
     speaking: Option<Request>,
     paused: bool,
     heard: Option<Locator>,
-    activity: Instant,
 }
 
 impl Session {
@@ -349,7 +348,6 @@ impl Reader {
             speaking: None,
             paused: false,
             heard: None,
-            activity: Instant::now(),
         })));
         tabs::emit(ShellEvent::ReadingActivity);
         self.drive_listening(cx);
@@ -465,10 +463,6 @@ impl Reader {
                 }
                 None => {
                     segment.stopped_at = None;
-                    if session.activity.elapsed() >= Duration::from_secs(30) {
-                        tabs::emit(ShellEvent::ReadingActivity);
-                        session.activity = Instant::now();
-                    }
                 }
             }
         }
@@ -693,6 +687,17 @@ impl Reader {
         self.listening
             .media
             .then(|| self.listening.status() == Some(Status::Playing))
+    }
+
+    pub(crate) fn remaining_playback(&self) -> Option<Duration> {
+        let Some(State::Active(session)) = &self.listening.state else {
+            return None;
+        };
+        let segment = session.current.as_ref()?;
+        if session.paused || segment.playback != Playback::Playing || segment.stopped_at.is_some() {
+            return None;
+        }
+        Duration::try_from_secs_f64(segment.duration - unsafe { segment.audio.currentTime() }).ok()
     }
 
     pub(crate) fn play_listening(&mut self, audio: &AVAudioPlayer, cx: &mut Context<Self>) {
