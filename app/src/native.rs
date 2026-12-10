@@ -288,6 +288,7 @@ pub fn listen(cx: &mut Context<Reader>) {
 }
 
 pub fn listen_pdf(cx: &mut Context<crate::pdf::PdfReader>) {
+    set_curl_capture(false);
     listen_to(ReaderSink::Pdf(cx.weak_entity()), cx.to_async());
 }
 
