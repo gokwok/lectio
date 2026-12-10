@@ -1,6 +1,10 @@
 use std::fs::File;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::metadata::Orientation;
+use image::{ImageDecoder, ImageEncoder, RgbImage};
 use lectio_core::epub::Epub;
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
 use lectio_core::library::{Library, Sort};
@@ -181,6 +185,71 @@ fn a_missing_image_keeps_its_page_and_neighbors() {
             assert!(imagesize::blob_size(&bytes).is_ok());
         }
     }
+}
+
+#[test]
+fn an_exif_rotated_scan_fits_as_a_portrait_page() {
+    let scan = RgbImage::from_pixel(120, 60, image::Rgb([42, 83, 120]));
+    let mut jpeg = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut jpeg);
+    encoder
+        .set_exif_metadata(
+            b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+    encoder.encode_image(&scan).unwrap();
+    // APP1 can follow the frame dimensions and lie past the initial probe.
+    let app1 = jpeg
+        .windows(2)
+        .position(|marker| marker == [0xff, 0xe1])
+        .unwrap();
+    let length = u16::from_be_bytes([jpeg[app1 + 2], jpeg[app1 + 3]]) as usize;
+    let exif = jpeg.drain(app1..app1 + 2 + length).collect::<Vec<_>>();
+    let scan_start = jpeg
+        .windows(2)
+        .position(|marker| marker == [0xff, 0xda])
+        .unwrap();
+    let mut app15 = vec![0xff, 0xef];
+    app15.extend_from_slice(&5002u16.to_be_bytes());
+    app15.resize(5004, 0);
+    drop(jpeg.splice(scan_start..scan_start, app15.into_iter().chain(exif)));
+    let mut decoder = JpegDecoder::new(Cursor::new(&jpeg)).unwrap();
+    assert_eq!(decoder.dimensions(), (120, 60));
+    assert_eq!(decoder.orientation().unwrap(), Orientation::Rotate90);
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut archive = zip::ZipWriter::new(File::create(file.path()).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        ("mimetype", b"application/epub+zip".as_slice()),
+        ("META-INF/container.xml", br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#),
+        ("book.opf", br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">lectio-rotated-scan</dc:identifier><dc:title>Rotated scan</dc:title><dc:language>en</dc:language></metadata><manifest><item id="page" href="page.xhtml" media-type="application/xhtml+xml"/><item id="scan" href="scan.jpg" media-type="image/jpeg"/></manifest><spine><itemref idref="page"/></spine></package>"#),
+        ("page.xhtml", br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Scan</title></head><body><img src="scan.jpg" alt="Page scan"/></body></html>"#),
+        ("scan.jpg", &jpeg),
+    ] {
+        archive.start_file(name, options).unwrap();
+        archive.write_all(bytes).unwrap();
+    }
+    archive.finish().unwrap();
+    let mut book = Epub::open(file.path()).unwrap();
+    let blocks = load_chapter(&mut book, 0).unwrap();
+    let viewport = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 400.0,
+        height: 640.0,
+    };
+    let pages = layout_image_pages(&blocks, ImagePageLayout::Single(viewport)).unwrap();
+    assert_eq!(
+        pages[0].images[0].rect,
+        Rect {
+            x: 50.0,
+            y: 20.0,
+            width: 320.0,
+            height: 640.0
+        }
+    );
 }
 
 #[test]

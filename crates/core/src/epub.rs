@@ -6,6 +6,7 @@ use std::ptr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use icu_locale::{Locale, LocaleExpander, subtags::script};
+use image::metadata::Orientation;
 use objc2_core_foundation::{CFMutableString, CFString};
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
@@ -253,13 +254,60 @@ impl Epub {
                 break;
             }
             (&mut entry).take(remaining).read_to_end(&mut bytes)?;
-            if let Ok(size) = imagesize::blob_size(&bytes) {
+            if let Some(size) = image_header_size(&bytes, false) {
                 return Ok(size);
             }
         }
         // JPEG can put multiple large metadata segments before the frame header.
         entry.read_to_end(&mut bytes)?;
-        imagesize::blob_size(&bytes).with_context(|| format!("读不出图片尺寸 {href}"))
+        image_header_size(&bytes, true).with_context(|| format!("读不出图片尺寸 {href}"))
+    }
+}
+
+fn image_header_size(bytes: &[u8], complete: bool) -> Option<imagesize::ImageSize> {
+    let mut size = imagesize::blob_size(bytes).ok()?;
+    if jpeg_swaps_axes(bytes).or(complete.then_some(false))? {
+        std::mem::swap(&mut size.width, &mut size.height);
+    }
+    Some(size)
+}
+
+fn jpeg_swaps_axes(bytes: &[u8]) -> Option<bool> {
+    let Some(mut markers) = bytes.strip_prefix(b"\xff\xd8") else {
+        return Some(false);
+    };
+    loop {
+        if *markers.first()? != 0xff {
+            return Some(false);
+        }
+        let code = markers.iter().position(|&byte| byte != 0xff)?;
+        let (&marker, segment) = markers[code..].split_first()?;
+        match marker {
+            0xda | 0xd9 | 0xd8 | 0x00 => return Some(false),
+            0x01 | 0xd0..=0xd7 => {
+                markers = segment;
+                continue;
+            }
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes(*segment.first_chunk()?));
+        if length < 2 {
+            return Some(false);
+        }
+        let (segment, rest) = segment.split_at_checked(length)?;
+        if marker == 0xe1
+            && let Some(tiff) = segment[2..].strip_prefix(b"Exif\0\0")
+            && let Some(orientation) = Orientation::from_exif_chunk(tiff)
+        {
+            return Some(matches!(
+                orientation,
+                Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            ));
+        }
+        markers = rest;
     }
 }
 
