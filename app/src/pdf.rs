@@ -681,18 +681,28 @@ impl Render for PdfReader {
         let viewport = window.viewport_size();
         self.width = viewport.width;
         let safe = window.insets().safe_area;
-        let top = safe.top + px(54.0);
-        let bottom = viewport.height - safe.bottom - px(60.0);
-        let left = safe.left + px(14.0);
-        let right = viewport.width - safe.right - px(14.0);
-        let area = Bounds::from_corners(
-            point(left, top),
-            point(right.max(left + px(1.0)), bottom.max(top + px(1.0))),
+        let page_area = Bounds::new(
+            point(safe.left, safe.top),
+            size(
+                (viewport.width - safe.left - safe.right).max(px(1.0)),
+                (viewport.height - safe.top - safe.bottom).max(px(1.0)),
+            ),
         );
+        let area = if self.chrome {
+            Bounds::new(
+                point(page_area.left(), page_area.top() + px(54.0)),
+                size(
+                    page_area.size.width,
+                    (page_area.size.height - px(114.0)).max(px(1.0)),
+                ),
+            )
+        } else {
+            page_area
+        };
         let scale = window.scale_factor();
         self.viewport = (
-            (f32::from(area.size.width) * scale).floor().max(1.0) as u32,
-            (f32::from(area.size.height) * scale).floor().max(1.0) as u32,
+            (f32::from(page_area.size.width) * scale).floor().max(1.0) as u32,
+            (f32::from(page_area.size.height) * scale).floor().max(1.0) as u32,
         );
         let key = RasterKey {
             page: self.desired,
