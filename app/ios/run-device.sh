@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 编译 Lectio 的真机版，签名后装到连着的 iPhone 或 iPad 上并启动。LECTIO_DEVICE=<UDID> 指定哪一台。
-# 用法：app/ios/run-device.sh [--debug] [--probe] <要打开的 EPUB 路径>
+# 用法：app/ios/run-device.sh [--debug] [--probe] [要打开的 EPUB 路径]
 #       app/ios/run-device.sh --pull-probe
 # --probe 带着 LECTIO_PROBE=1 启动：App 自己翻 24 页，把帧间隔和正文字体写进容器里的 Documents/probe.log
 # （见 app/src/reader/probe.rs）；约一分钟后用 --pull-probe 取回到 target/probe.log 并打印出来。
@@ -40,7 +40,7 @@ device="${LECTIO_DEVICE:-}"
 import json, sys
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
     hw = d["hardwareProperties"]
-    if hw.get("reality") == "physical" and hw.get("deviceType") in ("iPhone", "iPad") and d["connectionProperties"].get("pairingState") == "paired":
+    if hw.get("reality") == "physical" and hw.get("deviceType") in ("iPhone", "iPad") and d["connectionProperties"].get("pairingState") == "paired" and d["connectionProperties"].get("tunnelState") != "unavailable":
         print(hw["udid"]); sys.exit()
 ' "$scratch/devices.json")"
 if [[ -z "$device" ]]; then
@@ -56,7 +56,11 @@ if [[ "$pull_probe" == 1 ]]; then
     exit
 fi
 
-book="${1:?需要 EPUB 路径}"
+book="${1:-}"
+if [[ -n "$book" && ! -f "$book" ]]; then
+    echo "找不到图书：$book" >&2
+    exit 1
+fi
 cd "$root"
 IPHONEOS_DEPLOYMENT_TARGET=26.0 \
     cargo build -p lectio --target aarch64-apple-ios ${cargo_flags[@]+"${cargo_flags[@]}"}
@@ -107,7 +111,9 @@ xcrun actool "$root/app/ios/Lectio.icon" --compile "$app" --platform iphoneos \
     --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
     --app-icon Lectio --output-partial-info-plist /dev/null >/dev/null
 cp "$provision" "$app/embedded.mobileprovision"
-cp "$book" "$app/book.epub"
+if [[ -n "$book" ]]; then
+    cp "$book" "$app/book.epub"
+fi
 codesign --force --sign "$identity" --entitlements "$scratch/entitlements.plist" "$app"
 
 xcrun devicectl device install app --device "$device" "$app"
