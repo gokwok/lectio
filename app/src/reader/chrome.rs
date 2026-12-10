@@ -191,6 +191,11 @@ impl Reader {
         let center_travel = end - start - PROGRESS_HEIGHT;
         let fraction =
             ((f32::from(event.position.x) - center_start) / center_travel).clamp(0.0, 1.0);
+        let fraction = if self.forward_at_right() {
+            fraction
+        } else {
+            1.0 - fraction
+        };
         let page = (fraction * (total - 1) as f32).round() as usize;
         if event.phase != TouchPhase::Ended {
             self.scrub_page = Some(page + 1);
@@ -290,6 +295,8 @@ impl Reader {
                     .bg(with_alpha(theme.text, 0.08))
                     .child(
                         div()
+                            .absolute()
+                            .when(!self.forward_at_right(), |fill| fill.right_0())
                             .h_full()
                             .w(px(PROGRESS_HEIGHT + (track - PROGRESS_HEIGHT) * progress))
                             .rounded_full()
@@ -345,6 +352,20 @@ impl Reader {
                         page: Page::index_at(pages, locator.char_offset),
                     };
                     self.open_image_zoom(at);
+                }
+            }
+            Event::SetPageDirection(direction) => {
+                if let Err(error) = self
+                    .library
+                    .set_book_page_direction(&self.book_id, direction)
+                {
+                    eprintln!("lectio: 保存翻页方向失败：{error:#}");
+                    return;
+                }
+                let previous = self.page_direction();
+                self.direction_override = direction;
+                if self.page_direction() != previous {
+                    self.clear_queued_curls();
                 }
             }
             Event::OpenContents => {
@@ -702,6 +723,7 @@ impl Reader {
             menu: crate::native::ReaderMenu::Epub {
                 line_guide: self.guide.map(|_| self.dimming),
             },
+            direction_override: self.direction_override,
             zoom: self.zoom_pages(),
             home_indicator_hidden: self.overlay == Overlay::None,
         }

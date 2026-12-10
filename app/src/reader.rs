@@ -16,7 +16,7 @@ use gpui::{
     SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
     WindowTextSystem, canvas, div, font, point, prelude::*, px,
 };
-use lectio_core::epub::Epub;
+use lectio_core::epub::{Epub, PageDirection};
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
 use lectio_core::library::{
     Appearance, Bookmark, Columns, Dimming, Library, PageTurn, ReaderSettings, ThemeCustomization,
@@ -318,6 +318,8 @@ pub struct Reader {
     library: Library,
     book_id: String,
     epub_modified: Option<SystemTime>,
+    published_direction: PageDirection,
+    direction_override: Option<PageDirection>,
     saved: (Locator, Option<f64>, Option<usize>),
     title: SharedString,
     toc: Vec<TocChapter>,
@@ -434,6 +436,7 @@ impl Reader {
         let book_id = book_id(path)?;
         let library = Library::open(library_path)?;
         let saved = library.open_book(&book_id, &epub.title, unix_now())?;
+        let direction_override = library.book_page_direction(&book_id)?;
         let bookmarks = library.bookmarks(&book_id)?;
         let highlights = highlights::load_annotations(&library, &book_id, &mut epub, &[])?;
         let clips = library.clip_selections(&book_id)?;
@@ -486,6 +489,8 @@ impl Reader {
             library,
             book_id,
             epub_modified,
+            published_direction: epub.page_direction,
+            direction_override,
             saved: (saved, None, None),
             title: title.to_owned().into(),
             chapters: vec![None; epub.spine.len()],
@@ -744,6 +749,14 @@ impl Reader {
 
     fn leaf_width(&self) -> f32 {
         self.page_width / self.pages_per_turn() as f32
+    }
+
+    fn page_direction(&self) -> PageDirection {
+        self.direction_override.unwrap_or(self.published_direction)
+    }
+
+    fn forward_at_right(&self) -> bool {
+        self.page_direction() == PageDirection::Ltr
     }
 
     fn pages_per_turn(&self) -> usize {
@@ -1419,7 +1432,7 @@ impl Reader {
         if !self.land(forward) {
             return;
         }
-        self.turn.offset += if forward {
+        self.turn.offset += if forward == self.forward_at_right() {
             self.page_width
         } else {
             -self.page_width
@@ -1905,11 +1918,8 @@ impl Reader {
                     return;
                 }
                 let raw = dx;
-                let open = if raw < 0.0 {
-                    self.step(self.at, true).is_some()
-                } else {
-                    self.step(self.at, false).is_some()
-                };
+                let forward = (raw < 0.0) == self.forward_at_right();
+                let open = self.step(self.at, forward).is_some();
                 // 书的两头没有下一页：像系统滚动视图一样越拉越紧。
                 self.turn.offset = if open {
                     raw
@@ -1961,15 +1971,16 @@ impl Reader {
                             .map_or(0.0, |(_, x, _)| x - drag.start_x)
                     };
                     let width = self.page_width;
-                    let forward = offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0);
-                    let backward = offset > 0.0 && (offset > width * 0.25 || velocity > 300.0);
-                    if !self.drags_pages() {
-                        if forward || backward {
+                    let swiped_left = offset < 0.0 && (offset < -width * 0.25 || velocity < -300.0);
+                    let swiped_right = offset > 0.0 && (offset > width * 0.25 || velocity > 300.0);
+                    if swiped_left || swiped_right {
+                        let forward = swiped_left == self.forward_at_right();
+                        if self.drags_pages() {
+                            self.turn_page_by_hand(forward, velocity);
+                        } else {
                             self.turn(forward, true);
                         }
-                    } else if forward || backward {
-                        self.turn_page_by_hand(forward, velocity);
-                    } else {
+                    } else if self.drags_pages() {
                         self.turn.velocity = velocity;
                         self.turn.settling = true;
                         self.turn.last_frame = now;
@@ -2077,8 +2088,8 @@ impl Reader {
                 Overlay::None
             };
             self.set_overlay(next);
-        } else if let Some(forward) = page_tap(x, self.page_width) {
-            self.turn(forward, true);
+        } else if let Some(right) = page_tap(x, self.page_width) {
+            self.turn(right == self.forward_at_right(), true);
         } else if self.overlay == Overlay::None {
             self.set_overlay(Overlay::Chrome);
         } else {
@@ -2963,15 +2974,16 @@ impl Render for Reader {
         if !self.scrolling {
             pages.push((self.at, offset, guide));
         }
-        if offset > 0.0
-            && let Some(previous) = self.step(self.at, false)
+        let forward = (offset < 0.0) == self.forward_at_right();
+        if offset != 0.0
+            && let Some(neighbor) = self.step(self.at, forward)
         {
-            pages.push((previous, offset - width, self.last_line_guide(previous)));
-        }
-        if offset < 0.0
-            && let Some(next) = self.step(self.at, true)
-        {
-            pages.push((next, offset + width, Guide::Pending));
+            let guide = if forward {
+                Guide::Pending
+            } else {
+                self.last_line_guide(neighbor)
+            };
+            pages.push((neighbor, offset - width.copysign(offset), guide));
         }
         // Fast Fade：淡出的那一页垫在下面，新的一页连同底色按进度盖上来。
         let mut fading_in = None;

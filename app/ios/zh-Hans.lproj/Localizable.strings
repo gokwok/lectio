@@ -632,3 +632,8 @@
 "Title or Author" = "书名或作者"; /* lectio-only */
 "No matching books on this device." = "此设备上没有匹配的图书。"; /* lectio-only */
 "Couldn’t Save Collection" = "未能保存藏书";
+
+"Page Direction" = "翻页方向";
+"Follow Book" = "跟随图书";
+"Left to Right" = "从左向右";
+"Right to Left" = "从右向左";

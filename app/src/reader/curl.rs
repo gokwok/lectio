@@ -156,7 +156,12 @@ impl Reader {
             };
             self.curl.images.remove(oldest);
         }
-        let keys = [0, 1, 2].map(|slot| {
+        let physical_order = if self.forward_at_right() {
+            [0, 1, 2]
+        } else {
+            [0, 2, 1]
+        };
+        let keys = physical_order.map(|slot| {
             lists
                 .iter()
                 .find(|(listed, _, _)| *listed == slot)
@@ -234,7 +239,7 @@ impl Reader {
         }
         // 书的两头那边没有页，这一下就不翻了；相邻一章还在排，或手指拖起的卷页正在走，这一下等着。
         while let Some(&forward) = self.curl.queue.front() {
-            match native::curl_turn(forward) {
+            match native::curl_turn(forward == self.forward_at_right()) {
                 CurlTurn::Started => {
                     self.curl.queue.pop_front();
                     self.curl.busy = true;
@@ -281,9 +286,9 @@ impl Reader {
     }
 
     /// 卷页落定：翻过去了就换页、存进度。浮层几帧后撤下（`drive_curl`）。
-    pub(super) fn curl_ended(&mut self, forward: bool, completed: bool) {
+    pub(super) fn curl_ended(&mut self, toward_right_page: bool, completed: bool) {
         if completed && self.curl.generation == self.generation {
-            self.land(forward);
+            self.land(toward_right_page == self.forward_at_right());
             self.save_progress();
         }
         self.curl.hide_in = Some(HIDE_AFTER_FRAMES);

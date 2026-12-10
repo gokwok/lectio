@@ -9,6 +9,7 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use gpui::{AsyncApp, Bounds, Context, FontWeight, Pixels, SharedString, WeakEntity, Window};
+use lectio_core::epub::PageDirection;
 use lectio_core::flow::Locator;
 use lectio_core::library::{Appearance, Dimming, HighlightStyle, PageTurn, ThemeCustomization};
 use lectio_core::selection::Selection;
@@ -75,6 +76,7 @@ pub enum Event {
     ToggleBookmark,
     Share,
     ZoomPage(ZoomPage),
+    SetPageDirection(Option<PageDirection>),
     OpenContents,
     OpenSettings,
     /// 面板上的 ✕。
@@ -157,6 +159,7 @@ pub struct Chrome {
     pub bookmarked: bool,
     pub dark: bool,
     pub menu: ReaderMenu,
+    pub direction_override: Option<PageDirection>,
     pub zoom: [Option<ZoomPage>; 2],
     /// 只剩书页时（界面栏和面板都收着）让系统自动藏起底部的横条，和 Apple 图书一样。
     pub home_indicator_hidden: bool,
@@ -433,10 +436,12 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             }
             views.overlay.setOverrideUserInterfaceStyle(style);
         }
-        if previous
-            .is_none_or(|previous| previous.menu != chrome.menu || previous.zoom != chrome.zoom)
-        {
-            let zoom = chrome
+        if previous.is_none_or(|previous| {
+            previous.menu != chrome.menu
+                || previous.zoom != chrome.zoom
+                || previous.direction_override != chrome.direction_override
+        }) {
+            let mut page_items: Vec<_> = chrome
                 .zoom
                 .into_iter()
                 .flatten()
@@ -454,12 +459,16 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
                     ))
                 })
                 .collect();
+            page_items.push(Retained::into_super(direction_menu(
+                chrome.direction_override,
+                mtm,
+            )));
             let menu = match chrome.menu {
-                ReaderMenu::Epub { line_guide } => more_menu(line_guide, zoom, mtm),
+                ReaderMenu::Epub { line_guide } => more_menu(line_guide, page_items, mtm),
                 ReaderMenu::Pdf {
                     contents,
                     appearance,
-                } => pdf_menu(contents, appearance, zoom, mtm),
+                } => pdf_menu(contents, appearance, page_items, mtm),
             };
             views.more.setMenu(Some(&menu));
         }
@@ -1308,6 +1317,32 @@ fn more_menu(
         )),
     ]);
     UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
+}
+
+fn direction_menu(
+    direction_override: Option<PageDirection>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    let directions = [
+        (None, "Follow Book"),
+        (Some(PageDirection::Ltr), "Left to Right"),
+        (Some(PageDirection::Rtl), "Right to Left"),
+    ]
+    .map(|(direction, title)| {
+        let item = menu_item(title, "", Event::SetPageDirection(direction), mtm);
+        if direction_override == direction {
+            item.setState(UIMenuElementState::On);
+        }
+        Retained::into_super(item)
+    });
+    UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str(&tr("Page Direction")),
+        symbol("arrow.left.arrow.right", MENU_SYMBOL).as_deref(),
+        None,
+        UIMenuOptions::empty(),
+        &NSArray::from_retained_slice(&directions),
+        mtm,
+    )
 }
 
 fn pdf_menu(

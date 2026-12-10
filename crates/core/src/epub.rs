@@ -19,9 +19,23 @@ pub struct Epub {
     pub title: String,
     pub author: Option<String>,
     pub language: Option<String>,
+    pub page_direction: PageDirection,
     pub spine: Vec<SpineItem>,
     pub toc: Vec<TocEntry>,
     pub cover_image: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageDirection {
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageSide {
+    Left,
+    Right,
+    Center,
 }
 
 /// `href` 是 zip 内的完整路径，可直接交给 [`Epub::read`]。
@@ -30,6 +44,7 @@ pub struct SpineItem {
     pub href: String,
     pub media_type: String,
     pub linear: bool,
+    pub page_side: Option<PageSide>,
 }
 
 pub struct TocEntry {
@@ -76,7 +91,8 @@ impl Epub {
         let mut language = None;
         let mut cover_id_epub2 = None;
         let mut manifest: HashMap<String, ManifestItem> = HashMap::new();
-        let mut spine_refs: Vec<(String, bool)> = Vec::new();
+        let mut spine_refs = Vec::new();
+        let mut page_direction = PageDirection::Ltr;
         let mut ncx_id = None;
         let mut reading: Option<&'static str> = None;
         let mut text = String::new();
@@ -90,7 +106,12 @@ impl Epub {
                     b"title" if is_start && title.is_none() => reading = Some("title"),
                     b"creator" if is_start && author.is_none() => reading = Some("creator"),
                     b"language" if is_start && language.is_none() => reading = Some("language"),
-                    b"spine" => ncx_id = attr(&e, b"toc")?,
+                    b"spine" => {
+                        ncx_id = attr(&e, b"toc")?;
+                        if attr(&e, b"page-progression-direction")?.as_deref() == Some("rtl") {
+                            page_direction = PageDirection::Rtl;
+                        }
+                    }
                     b"item" => {
                         let Some(id) = attr(&e, b"id")? else { continue };
                         let Some(href) = attr(&e, b"href")? else {
@@ -110,7 +131,23 @@ impl Epub {
                             continue;
                         };
                         let linear = attr(&e, b"linear")?.as_deref() != Some("no");
-                        spine_refs.push((idref, linear));
+                        let properties = attr(&e, b"properties")?.unwrap_or_default();
+                        let side =
+                            properties
+                                .split_ascii_whitespace()
+                                .find_map(|word| match word {
+                                    "page-spread-left" | "rendition:page-spread-left" => {
+                                        Some(PageSide::Left)
+                                    }
+                                    "page-spread-right" | "rendition:page-spread-right" => {
+                                        Some(PageSide::Right)
+                                    }
+                                    "rendition:page-spread-center" | "page-spread-center" => {
+                                        Some(PageSide::Center)
+                                    }
+                                    _ => None,
+                                });
+                        spine_refs.push((idref, linear, side));
                     }
                     // EPUB 2 的封面写法：<meta name="cover" content="封面图片的 id"/>
                     b"meta" if attr(&e, b"name")?.as_deref() == Some("cover") => {
@@ -135,7 +172,7 @@ impl Epub {
         }
 
         let mut spine = Vec::with_capacity(spine_refs.len());
-        for (idref, linear) in spine_refs {
+        for (idref, linear, page_side) in spine_refs {
             let Some(item) = manifest.get(&idref) else {
                 bail!("spine 引用了不存在的 manifest 项 {idref}");
             };
@@ -144,6 +181,7 @@ impl Epub {
                 href: item.href.clone(),
                 media_type: item.media_type.clone(),
                 linear,
+                page_side,
             });
         }
 
@@ -175,6 +213,7 @@ impl Epub {
             title: title.unwrap_or_default(),
             author,
             language,
+            page_direction,
             spine,
             toc,
             cover_image,

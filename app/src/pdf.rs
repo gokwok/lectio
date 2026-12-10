@@ -3,7 +3,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::CStr;
-#[cfg(target_os = "ios")]
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null_mut};
@@ -18,6 +17,7 @@ use gpui::{
     TouchPhase, Window, canvas, div, point, prelude::*, px, size,
 };
 use image::{ExtendedColorType, Frame, ImageEncoder, RgbaImage, codecs::png::PngEncoder};
+use lectio_core::epub::PageDirection;
 use lectio_core::library::{Appearance, Book, Library, ReaderSettings};
 use objc2_core_foundation::{CFRetained, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -234,7 +234,6 @@ impl PageRaster {
     }
 }
 
-#[cfg(target_os = "ios")]
 fn dictionary(parent: CGPDFDictionaryRef, key: &CStr) -> CGPDFDictionaryRef {
     let mut value = null_mut();
     unsafe { CGPDFDictionary::dictionary(parent, NonNull::from(key).cast(), &mut value) };
@@ -248,7 +247,6 @@ fn array(parent: CGPDFDictionaryRef, key: &CStr) -> CGPDFArrayRef {
     value
 }
 
-#[cfg(target_os = "ios")]
 fn name(parent: CGPDFDictionaryRef, key: &CStr) -> Option<CString> {
     let mut value = std::ptr::null();
     unsafe { CGPDFDictionary::name(parent, NonNull::from(key).cast(), &mut value) }
@@ -387,7 +385,7 @@ struct Raster {
 }
 
 impl Raster {
-    fn open(path: &Path, key: RasterKey) -> Result<Self> {
+    fn open(path: &Path, key: RasterKey) -> Result<(Self, PageDirection)> {
         // Pages and contexts never leave the thread that opened their CGPDFDocument.
         let start = Instant::now();
         let document = open_document(path)?;
@@ -412,11 +410,23 @@ impl Raster {
                 pixels.len(),
             );
         }
-        Ok(Self {
-            width,
-            height,
-            stripes,
-        })
+        let catalog = CGPDFDocument::catalog(Some(&document));
+        let preferences = dictionary(catalog, c"ViewerPreferences");
+        let direction = if !preferences.is_null()
+            && name(preferences, c"Direction").as_deref() == Some(c"R2L")
+        {
+            PageDirection::Rtl
+        } else {
+            PageDirection::Ltr
+        };
+        Ok((
+            Self {
+                width,
+                height,
+                stripes,
+            },
+            direction,
+        ))
     }
 
     fn bytes(&self) -> usize {
@@ -462,6 +472,8 @@ pub struct PdfReader {
     drag: Option<PdfDrag>,
     width: Pixels,
     settings: ReaderSettings,
+    direction_override: Option<PageDirection>,
+    published_direction: PageDirection,
     #[cfg(target_os = "ios")]
     surroundings_dark: bool,
     #[cfg(target_os = "ios")]
@@ -482,6 +494,7 @@ impl PdfReader {
         let saved = library.open_book(&book.id, &book.title, unix_now())?;
         let page = saved.spine_index.min(total - 1);
         let settings = library.book_settings(&book.id, Reader::default_settings())?;
+        let direction_override = library.book_page_direction(&book.id)?;
         let saved_chapter = (page == saved.spine_index)
             .then_some(book.chapter_title.as_deref())
             .flatten();
@@ -506,6 +519,8 @@ impl PdfReader {
             drag: None,
             width: px(0.0),
             settings,
+            direction_override,
+            published_direction: PageDirection::Ltr,
             #[cfg(target_os = "ios")]
             surroundings_dark: false,
             #[cfg(target_os = "ios")]
@@ -597,7 +612,8 @@ impl PdfReader {
                 reader.pending = None;
                 if reader.wanted().any(|wanted| wanted == key) {
                     match result {
-                        Ok(raster) => {
+                        Ok((raster, direction)) => {
+                            reader.published_direction = direction;
                             reader.cache.push(CachedPage {
                                 key,
                                 raster: Arc::new(raster),
@@ -623,6 +639,10 @@ impl PdfReader {
                 cx.notify();
             });
         }));
+    }
+
+    fn forward_at_right(&self) -> bool {
+        self.direction_override.unwrap_or(self.published_direction) == PageDirection::Ltr
     }
 
     fn touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) {
@@ -658,6 +678,11 @@ impl PdfReader {
                 let fraction = ((f32::from(event.position.x - area.left()) - 3.5)
                     / (f32::from(area.size.width) - 7.0))
                     .clamp(0.0, 1.0);
+                let fraction = if self.forward_at_right() {
+                    fraction
+                } else {
+                    1.0 - fraction
+                };
                 let page = (fraction * (self.total - 1) as f32).round() as usize;
                 if event.phase == TouchPhase::Ended {
                     self.desired = page;
@@ -703,7 +728,7 @@ impl PdfReader {
         let width = f32::from(self.width);
         let turn = if within_tap {
             match crate::reader::page_tap(f32::from(event.start_position.x), width) {
-                Some(forward) => Some(forward),
+                Some(right) => Some(right),
                 None => {
                     self.chrome = !self.chrome;
                     None
@@ -716,7 +741,8 @@ impl PdfReader {
         } else {
             None
         };
-        if let Some(forward) = turn {
+        if let Some(right) = turn {
+            let forward = right == self.forward_at_right();
             self.chrome = false;
             self.desired = if forward {
                 (self.desired + 1).min(self.total - 1)
@@ -1016,6 +1042,8 @@ impl Render for PdfReader {
                         })
                         .child(
                             div()
+                                .absolute()
+                                .when(!self.forward_at_right(), |fill| fill.right_0())
                                 .h_full()
                                 .w(px(7.0 + (track - 7.0) * progress))
                                 .rounded_full()
@@ -1058,6 +1086,13 @@ impl PdfReader {
             {
                 crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
                 native::page_zoom::open_pdf(&self.path, page);
+            }
+            Event::SetPageDirection(direction) => {
+                if let Err(error) = self.library.set_book_page_direction(&self.id, direction) {
+                    eprintln!("lectio: 保存翻页方向失败：{error:#}");
+                    return;
+                }
+                self.direction_override = direction;
             }
             Event::OpenContents if !self.chapters.is_empty() => {
                 self.contents = true;
@@ -1147,6 +1182,7 @@ impl PdfReader {
                     contents: !self.chapters.is_empty(),
                     appearance: self.settings.appearance,
                 },
+                direction_override: self.direction_override,
                 zoom: [
                     self.zoom_page
                         .filter(|_| visible && self.scrub_page.is_none())

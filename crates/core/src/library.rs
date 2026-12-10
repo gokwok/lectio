@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
 use crate::dubbing::{Clip, DEFAULT_VOICE_MODEL, DubbingSettings};
-use crate::epub::Epub;
+use crate::epub::{Epub, PageDirection};
 use crate::flow::Locator;
 use crate::mobi;
 use crate::selection::Selection;
@@ -667,6 +667,10 @@ impl Library {
                  columns TEXT NOT NULL,
                  justify INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS book_page_directions (
+                 book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+                 rtl INTEGER NOT NULL CHECK (rtl IN (0, 1))
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS book_settings (
                  book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
                  theme TEXT NOT NULL,
@@ -1791,6 +1795,44 @@ impl Library {
             line_guide,
             dimming,
         })
+    }
+
+    pub fn book_page_direction(&self, book_id: &str) -> Result<Option<PageDirection>> {
+        let rtl = self
+            .db
+            .query_row(
+                "SELECT rtl FROM book_page_directions WHERE book_id = ?1",
+                [book_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        Ok(rtl.map(|rtl| {
+            if rtl {
+                PageDirection::Rtl
+            } else {
+                PageDirection::Ltr
+            }
+        }))
+    }
+
+    pub fn set_book_page_direction(
+        &self,
+        book_id: &str,
+        direction: Option<PageDirection>,
+    ) -> Result<()> {
+        if let Some(direction) = direction {
+            self.db.execute(
+                "INSERT INTO book_page_directions (book_id, rtl) VALUES (?1, ?2)
+                 ON CONFLICT (book_id) DO UPDATE SET rtl = excluded.rtl",
+                params![book_id, direction == PageDirection::Rtl],
+            )?;
+        } else {
+            self.db.execute(
+                "DELETE FROM book_page_directions WHERE book_id = ?1",
+                [book_id],
+            )?;
+        }
+        Ok(())
     }
 
     /// 这本书的阅读设置；还没存过时是上次改过的那份（`reader_settings`）。

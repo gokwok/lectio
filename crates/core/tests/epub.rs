@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-use lectio_core::epub::Epub;
+use lectio_core::epub::{Epub, PageDirection, PageSide};
 use lectio_core::flow::{Block, BlockKind, load_chapter};
+use lectio_core::library::Library;
 
 // 测试书有版权，只放在本机的 fixtures/local/（被 .git/info/exclude 忽略），不进仓库。
 fn local_fixture(name: &str) -> PathBuf {
@@ -10,6 +11,39 @@ fn local_fixture(name: &str) -> PathBuf {
         .join(name);
     assert!(path.exists(), "缺少本地测试书 {}", path.display());
     path
+}
+
+#[test]
+fn manga_uses_the_publishers_direction_unless_overridden_for_that_book() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let manga = fixtures.join("manga-rtl.epub");
+    let epub = Epub::open(&manga).unwrap();
+    assert_eq!(epub.page_direction, PageDirection::Rtl);
+    let sides: Vec<_> = epub.spine.iter().map(|item| item.page_side).collect();
+    use PageSide::{Center, Left, Right};
+    assert_eq!(sides, [Right, Left, Right, Center, Right, Left].map(Some));
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("library.sqlite");
+    let library = Library::open(&db).unwrap();
+    let id = library.import(&manga, 0).unwrap();
+    let other = library
+        .import(&fixtures.join("image-plates.epub"), 1)
+        .unwrap();
+    assert_eq!(library.book_page_direction(&id).unwrap(), None);
+    library
+        .set_book_page_direction(&id, Some(PageDirection::Ltr))
+        .unwrap();
+    drop(library);
+
+    let library = Library::open(&db).unwrap();
+    assert_eq!(
+        library.book_page_direction(&id).unwrap(),
+        Some(PageDirection::Ltr)
+    );
+    assert_eq!(library.book_page_direction(&other).unwrap(), None);
+    library.set_book_page_direction(&id, None).unwrap();
+    assert_eq!(library.book_page_direction(&id).unwrap(), None);
 }
 
 #[test]
