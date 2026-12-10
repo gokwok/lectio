@@ -26,6 +26,8 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 #[cfg(target_os = "ios")]
+use objc2_core_graphics::{CGBitmapContextCreateImage, CGImage};
+#[cfg(target_os = "ios")]
 use objc2_core_graphics::{CGPDFArray, CGPDFArrayRef};
 
 use crate::localization::{tr, tr_numbers};
@@ -114,73 +116,122 @@ fn pdf_text(dictionary: CGPDFDictionaryRef, key: &CStr) -> Option<String> {
 fn rasterize(
     document: &CGPDFDocument,
     index: usize,
-    (max_width, max_height): (u32, u32),
+    viewport: (u32, u32),
 ) -> Result<(u32, u32, Vec<u8>)> {
-    let page = CGPDFDocument::page(Some(document), index + 1).context("Missing PDF page")?;
-    let crop = CGPDFPage::box_rect(Some(&page), CGPDFBox::CropBox);
-    let media = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
-    let width = (crop.origin.x + crop.size.width).min(media.origin.x + media.size.width)
-        - crop.origin.x.max(media.origin.x);
-    let height = (crop.origin.y + crop.size.height).min(media.origin.y + media.size.height)
-        - crop.origin.y.max(media.origin.y);
-    ensure!(
-        width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
-        "Invalid PDF page size"
-    );
-    let (width, height) = if CGPDFPage::rotation_angle(Some(&page)).rem_euclid(180) == 90 {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let scale = (f64::from(max_width) / width)
-        .min(f64::from(max_height) / height)
-        .min((MAX_PAGE_PIXELS / width / height).sqrt());
-    let (pixel_width, pixel_height) = (
-        (width * scale).floor().clamp(1.0, f64::from(max_width)) as u32,
-        (height * scale).floor().clamp(1.0, f64::from(max_height)) as u32,
-    );
-    let stride = pixel_width as usize * 4;
-    let mut pixels = vec![0; stride * pixel_height as usize];
-    let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-        .context("Could not create PDF color space")?;
-    let bitmap_info =
-        CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
-    // The context is confined to this call and released before the backing bytes are used.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast(),
-            pixel_width as usize,
-            pixel_height as usize,
-            8,
-            stride,
-            Some(&color_space),
-            bitmap_info,
-        )
+    let raster = PageRaster::new(document, index, viewport, MAX_PAGE_PIXELS)?;
+    let mut pixels = vec![0; raster.width as usize * raster.height as usize * 4];
+    // Drop the context before using the bytes it borrows.
+    drop(unsafe { raster.render(pixels.as_mut_ptr().cast()) }?);
+    Ok((raster.width, raster.height, pixels))
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn zoom_page_image(
+    path: &Path,
+    index: usize,
+    edge: u32,
+    max_pixels: f64,
+) -> Result<CFRetained<CGImage>> {
+    let document = open_document(path)?;
+    let raster = PageRaster::new(&document, index, (edge, edge), max_pixels)?;
+    // Quartz owns the bitmap, so its image can outlive this context without a Rust buffer copy.
+    let context = unsafe { raster.render(null_mut()) }?;
+    CGBitmapContextCreateImage(Some(&context)).context("Could not create PDF page image")
+}
+
+struct PageRaster {
+    page: CFRetained<CGPDFPage>,
+    crop: CGRect,
+    points: CGSize,
+    width: u32,
+    height: u32,
+}
+
+impl PageRaster {
+    fn new(
+        document: &CGPDFDocument,
+        index: usize,
+        (max_width, max_height): (u32, u32),
+        max_pixels: f64,
+    ) -> Result<Self> {
+        let page = index
+            .checked_add(1)
+            .and_then(|number| CGPDFDocument::page(Some(document), number))
+            .context("Missing PDF page")?;
+        let crop = CGPDFPage::box_rect(Some(&page), CGPDFBox::CropBox);
+        let media = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
+        let width = (crop.origin.x + crop.size.width).min(media.origin.x + media.size.width)
+            - crop.origin.x.max(media.origin.x);
+        let height = (crop.origin.y + crop.size.height).min(media.origin.y + media.size.height)
+            - crop.origin.y.max(media.origin.y);
+        ensure!(
+            width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
+            "Invalid PDF page size"
+        );
+        let (width, height) = if CGPDFPage::rotation_angle(Some(&page)).rem_euclid(180) == 90 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let scale = (f64::from(max_width) / width)
+            .min(f64::from(max_height) / height)
+            .min((max_pixels / width / height).sqrt());
+        Ok(Self {
+            page,
+            crop,
+            points: CGSize::new(width, height),
+            width: (width * scale).floor().clamp(1.0, f64::from(max_width)) as u32,
+            height: (height * scale).floor().clamp(1.0, f64::from(max_height)) as u32,
+        })
     }
-    .context("Could not allocate PDF bitmap")?;
-    let surface = CGRect::new(
-        CGPoint::ZERO,
-        CGSize::new(f64::from(pixel_width), f64::from(pixel_height)),
-    );
-    CGContext::set_rgb_fill_color(Some(&context), 1.0, 1.0, 1.0, 1.0);
-    CGContext::fill_rect(Some(&context), surface);
-    // Quartz centers larger targets without enlarging the PDF. Apply the pixel scale explicitly.
-    let pixel_scale = (surface.size.width / width).min(surface.size.height / height);
-    CGContext::scale_ctm(Some(&context), pixel_scale, pixel_scale);
-    let box_in_points = CGRect::new(
-        CGPoint::ZERO,
-        CGSize::new(
-            surface.size.width / pixel_scale,
-            surface.size.height / pixel_scale,
-        ),
-    );
-    let transform =
-        CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, box_in_points, 0, true);
-    CGContext::concat_ctm(Some(&context), transform);
-    CGContext::clip_to_rect(Some(&context), crop);
-    CGContext::draw_pdf_page(Some(&context), Some(&page));
-    drop(context);
-    Ok((pixel_width, pixel_height, pixels))
+
+    // A non-null buffer must hold the whole bitmap and outlive the returned context.
+    unsafe fn render(&self, pixels: *mut std::ffi::c_void) -> Result<CFRetained<CGContext>> {
+        let color_space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .context("Could not create PDF color space")?;
+        let bitmap_info =
+            CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0;
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels,
+                self.width as usize,
+                self.height as usize,
+                8,
+                self.width as usize * 4,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .context("Could not allocate PDF bitmap")?;
+        let surface = CGRect::new(
+            CGPoint::ZERO,
+            CGSize::new(self.width.into(), self.height.into()),
+        );
+        CGContext::set_rgb_fill_color(Some(&context), 1.0, 1.0, 1.0, 1.0);
+        CGContext::fill_rect(Some(&context), surface);
+        // Quartz centers larger targets without enlarging the PDF. Apply the pixel scale explicitly.
+        let pixel_scale =
+            (surface.size.width / self.points.width).min(surface.size.height / self.points.height);
+        CGContext::scale_ctm(Some(&context), pixel_scale, pixel_scale);
+        let box_in_points = CGRect::new(
+            CGPoint::ZERO,
+            CGSize::new(
+                surface.size.width / pixel_scale,
+                surface.size.height / pixel_scale,
+            ),
+        );
+        let transform = CGPDFPage::drawing_transform(
+            Some(&self.page),
+            CGPDFBox::CropBox,
+            box_in_points,
+            0,
+            true,
+        );
+        CGContext::concat_ctm(Some(&context), transform);
+        CGContext::clip_to_rect(Some(&context), self.crop);
+        CGContext::draw_pdf_page(Some(&context), Some(&self.page));
+        Ok(context)
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -385,6 +436,12 @@ impl CachedPage {
     }
 }
 
+struct PdfDrag {
+    started: Instant,
+    #[cfg(target_os = "ios")]
+    zoom: Option<usize>,
+}
+
 pub struct PdfReader {
     library: Library,
     id: String,
@@ -402,7 +459,7 @@ pub struct PdfReader {
     chrome: bool,
     scrub_bounds: Option<Bounds<Pixels>>,
     scrub_page: Option<usize>,
-    drag_started: Option<Instant>,
+    drag: Option<PdfDrag>,
     width: Pixels,
     settings: ReaderSettings,
     #[cfg(target_os = "ios")]
@@ -413,6 +470,8 @@ pub struct PdfReader {
     contents: bool,
     #[cfg(target_os = "ios")]
     previous_status: Option<(bool, bool)>,
+    #[cfg(target_os = "ios")]
+    zoom_page: Option<(usize, Bounds<Pixels>)>,
 }
 
 impl gpui::EventEmitter<CloseBook> for PdfReader {}
@@ -444,7 +503,7 @@ impl PdfReader {
             chrome: true,
             scrub_bounds: None,
             scrub_page: None,
-            drag_started: None,
+            drag: None,
             width: px(0.0),
             settings,
             #[cfg(target_os = "ios")]
@@ -455,6 +514,8 @@ impl PdfReader {
             contents: false,
             #[cfg(target_os = "ios")]
             previous_status: None,
+            #[cfg(target_os = "ios")]
+            zoom_page: None,
         })
     }
 
@@ -578,7 +639,16 @@ impl PdfReader {
             {
                 self.scrub_page = Some(self.page);
             } else {
-                self.drag_started = Some(Instant::now());
+                self.drag = Some(PdfDrag {
+                    started: Instant::now(),
+                    #[cfg(target_os = "ios")]
+                    zoom: self
+                        .zoom_page
+                        .filter(|(page, area)| {
+                            *page == self.desired && area.contains(&event.position)
+                        })
+                        .map(|(page, _)| page),
+                });
             }
         }
         if self.scrub_page.is_some() {
@@ -600,18 +670,38 @@ impl PdfReader {
             return;
         }
         if event.phase == TouchPhase::Cancelled {
-            self.drag_started = None;
+            self.drag = None;
+        }
+        let dx = f32::from(event.position.x - event.start_position.x);
+        let dy = f32::from(event.position.y - event.start_position.y);
+        let within_tap = dx.hypot(dy) <= crate::reader::TOUCH_SLOP;
+        #[cfg(target_os = "ios")]
+        if event.phase == TouchPhase::Moved
+            && !within_tap
+            && let Some(drag) = &mut self.drag
+        {
+            drag.zoom = None;
         }
         if event.phase != TouchPhase::Ended {
             return;
         }
-        let Some(started) = self.drag_started.take() else {
+        let Some(drag) = self.drag.take() else {
             return;
         };
-        let dx = f32::from(event.position.x - event.start_position.x);
-        let dy = f32::from(event.position.y - event.start_position.y);
+        let elapsed = drag.started.elapsed();
+        #[cfg(target_os = "ios")]
+        if within_tap && elapsed >= crate::reader::LONG_PRESS {
+            if let Some((page, area)) = self.zoom_page
+                && drag.zoom == Some(page)
+                && page == self.desired
+                && area.contains(&event.position)
+            {
+                crate::native::page_zoom::open_pdf(&self.path, page);
+            }
+            return;
+        }
         let width = f32::from(self.width);
-        let turn = if dx.hypot(dy) <= crate::reader::TOUCH_SLOP {
+        let turn = if within_tap {
             match crate::reader::page_tap(f32::from(event.start_position.x), width) {
                 Some(forward) => Some(forward),
                 None => {
@@ -620,7 +710,7 @@ impl PdfReader {
                 }
             }
         } else if dx.abs() > dy.abs()
-            && (dx.abs() > width * 0.25 || dx.abs() / started.elapsed().as_secs_f32() > 300.0)
+            && (dx.abs() > width * 0.25 || dx.abs() / elapsed.as_secs_f32() > 300.0)
         {
             Some(dx < 0.0)
         } else {
@@ -764,11 +854,41 @@ impl Render for PdfReader {
         if !warming.is_empty() {
             window.request_animation_frame();
         }
+        let align = move |point: Pixels| px((f32::from(point) * scale).round() / scale);
         let shown = self
             .shown
             .filter(|_| !error)
             .and_then(|key| self.cache.iter().find(|cached| cached.key == key))
-            .map(|cached| cached.raster.clone());
+            .map(|cached| {
+                let raster = &cached.raster;
+                let width = raster.width as f32;
+                let height = raster.height as f32;
+                let fit =
+                    (f32::from(area.size.width) / width).min(f32::from(area.size.height) / height);
+                let native = if (fit * scale - 1.0).abs() < 0.01 {
+                    1.0 / scale
+                } else {
+                    fit
+                };
+                let x = align(area.left() + (area.size.width - px(width * native)) / 2.0);
+                let y = align(area.top() + (area.size.height - px(height * native)) / 2.0);
+                let bounds = Bounds::new(
+                    point(x, y),
+                    size(
+                        align(px(width * native)),
+                        align(y + px(height * native)) - y,
+                    ),
+                );
+                (raster.clone(), native, bounds)
+            });
+        #[cfg(target_os = "ios")]
+        {
+            self.zoom_page = self
+                .shown
+                .filter(|key| key.page == self.desired)
+                .zip(shown.as_ref())
+                .map(|(key, (_, _, bounds))| (key.page, *bounds));
+        }
         let paint = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -798,29 +918,17 @@ impl Render for PdfReader {
                         uploaded.set(*to);
                     }
                 });
-                if let Some(raster) = &shown {
-                    let width = raster.width as f32;
-                    let height = raster.height as f32;
-                    let fit = (f32::from(area.size.width) / width)
-                        .min(f32::from(area.size.height) / height);
-                    let native = if (fit * scale - 1.0).abs() < 0.01 {
-                        1.0 / scale
-                    } else {
-                        fit
-                    };
-                    let align = |point: Pixels| px((f32::from(point) * scale).round() / scale);
-                    let x = align(area.left() + (area.size.width - px(width * native)) / 2.0);
-                    let y = align(area.top() + (area.size.height - px(height * native)) / 2.0);
+                if let Some((raster, native, bounds)) = &shown {
                     for (index, stripe) in raster.stripes.iter().enumerate() {
                         let top = index * STRIPE_HEIGHT;
-                        let y0 = align(y + px(top as f32 * native));
+                        let y0 = align(bounds.top() + px(top as f32 * native));
                         let y1 = align(
-                            y + px(
-                                (top + STRIPE_HEIGHT).min(raster.height as usize) as f32 * native
-                            ),
+                            bounds.top()
+                                + px((top + STRIPE_HEIGHT).min(raster.height as usize) as f32
+                                    * native),
                         );
                         let rect =
-                            Bounds::new(point(x, y0), size(align(px(width * native)), y1 - y0));
+                            Bounds::new(point(bounds.left(), y0), size(bounds.size.width, y1 - y0));
                         let _ = window.paint_image(
                             rect,
                             rect,
@@ -930,7 +1038,7 @@ impl Render for PdfReader {
 #[cfg(target_os = "ios")]
 impl PdfReader {
     pub fn on_native(&mut self, event: crate::native::Event, cx: &mut Context<Self>) {
-        use crate::native::{self, Contents, Event};
+        use crate::native::{self, Contents, Event, ZoomPage};
         match event {
             Event::CloseBook => {
                 native::close_sheet();
@@ -940,6 +1048,16 @@ impl PdfReader {
                     crate::appearance::apply(mtm);
                 }
                 cx.emit(CloseBook);
+            }
+            Event::ZoomPage(ZoomPage::Pdf(page))
+                if self.chrome
+                    && !self.contents
+                    && self.scrub_page.is_none()
+                    && page == self.desired
+                    && self.zoom_page.is_some_and(|(shown, _)| shown == page) =>
+            {
+                crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
+                native::page_zoom::open_pdf(&self.path, page);
             }
             Event::OpenContents if !self.chapters.is_empty() => {
                 self.contents = true;
@@ -1029,6 +1147,12 @@ impl PdfReader {
                     contents: !self.chapters.is_empty(),
                     appearance: self.settings.appearance,
                 },
+                zoom: [
+                    self.zoom_page
+                        .filter(|_| visible && self.scrub_page.is_none())
+                        .map(|(page, _)| crate::native::ZoomPage::Pdf(page)),
+                    None,
+                ],
             },
             changed,
         );

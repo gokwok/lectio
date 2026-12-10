@@ -94,7 +94,7 @@ const SCROLL_FADE: f32 = 14.0;
 /// UIScrollView 的正常减速：每过一毫秒，速度剩下这么多。
 const DECELERATION: f32 = 0.998;
 /// 按住不动这么久算长按（`long_press`）：之后的拖动不再翻页。
-const LONG_PRESS: Duration = Duration::from_millis(500);
+pub(crate) const LONG_PRESS: Duration = Duration::from_millis(500);
 /// 预热字形（`warm_view`）在一帧里最晚做到 render 开始后多久：120Hz 一帧 8.3ms，正常的一帧主线程上约 1ms。
 const WARM_UNTIL: Duration = Duration::from_millis(4);
 
@@ -1994,7 +1994,7 @@ impl Reader {
     }
 
     /// 页面上的长按，`position` 是窗口里的 GPUI 逻辑点。GPUI 拿到的触摸（`touch`）和卷页接管触摸时
-    /// UIKit 的长按（`native.rs` 的 `PagePress`）都从这里进来。按在引导条上拖引导条，其余的交给 `press_text`。
+    /// UIKit 的长按（`native.rs` 的 `PagePress`）都从这里进来。
     pub(super) fn long_press(&mut self, press: Press, position: Point<Pixels>) {
         let x = f32::from(position.x);
         let y = f32::from(position.y);
@@ -2008,6 +2008,10 @@ impl Reader {
                             .and_then(|(at, _)| self.page(at))
                             .is_some_and(|leaf| std::ptr::eq(leaf, page)))
             });
+            #[cfg(target_os = "ios")]
+            if !on_band && self.selecting.is_none() && self.zoom_image_at(x, y) {
+                return;
+            }
             self.held = Some(if on_band { Held::Guide } else { Held::Text });
         }
         match self.held {

@@ -182,6 +182,9 @@
 "Add Bookmark" = "添加书签";
 "Remove Bookmark" = "移除书签";
 "Menu" = "菜单";
+"Zoom Page" = "放大页面";
+"Zoom Left Page" = "放大左页";
+"Zoom Right Page" = "放大右页";
 "Decrease Text Size" = "缩小文字大小";
 "Increase Text Size" = "增加文字大小";
 "A" = "A"; /* unverified */

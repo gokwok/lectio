@@ -9,10 +9,14 @@ use gpui::{
 use crate::localization::tr;
 use crate::localization::tr_numbers;
 use lectio_core::flow::Locator;
+#[cfg(target_os = "ios")]
+use lectio_core::typeset::{Page, PageImage};
 
+#[cfg(target_os = "ios")]
+use super::{CONTENT_BOTTOM, CONTENT_TOP, FONT_SIZES, Guide, Overlay, Position, SCROLL_FADE};
 use super::{FADE, HEADER_Y, NOTICE, Reader, centered_line};
 #[cfg(target_os = "ios")]
-use super::{FONT_SIZES, Guide, Overlay};
+use crate::native::{self, ZoomPage};
 
 // 量自 t010：按钮直径 44pt，圆心离屏幕边 42pt；“…”按钮直径 48pt，圆心在 (387.5, 903.5)；
 // 进度条从 x=122 到 317，粗 7pt，中心 y=896.5；“5 of 702”中心 y=916。
@@ -26,6 +30,111 @@ const MORE_CENTER: (f32, f32) = (387.5, 903.5);
 const PROGRESS_Y: f32 = 896.5;
 const PROGRESS_HEIGHT: f32 = 7.0;
 const POSITION_Y: f32 = 916.0;
+
+#[cfg(target_os = "ios")]
+impl Reader {
+    fn can_zoom_image(&self) -> bool {
+        self.layout_key.is_some()
+            && self.shown_generation == self.generation
+            && !self.overlay.is_sheet()
+            && self.scrub_page.is_none()
+            && !self.curl_in_flight()
+            && self.turn.offset == 0.0
+    }
+
+    fn zoom_image(page: &Page) -> Option<&PageImage> {
+        let [image] = page.images.as_slice() else {
+            return None;
+        };
+        (page.image_only
+            && !image
+                .href
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg")))
+        .then_some(image)
+    }
+
+    pub(super) fn zoom_image_at(&mut self, x: f32, y: f32) -> bool {
+        if !self.can_zoom_image()
+            || (self.scrolling
+                && !(CONTENT_TOP - SCROLL_FADE..self.page_height - CONTENT_BOTTOM + SCROLL_FADE)
+                    .contains(&y))
+        {
+            return false;
+        }
+        let at = self.visible_pages().into_iter().find_map(|(at, dx, dy)| {
+            let image = Self::zoom_image(self.page(at)?)?;
+            self.page_images.get(&image.href)?;
+            let rect = image.rect;
+            ((rect.x + dx..rect.x + dx + rect.width).contains(&x)
+                && (rect.y + dy..rect.y + dy + rect.height).contains(&y))
+            .then_some(at)
+        });
+        at.is_some_and(|at| self.open_image_zoom(at))
+    }
+
+    fn zoom_pages(&self) -> [Option<ZoomPage>; 2] {
+        if self.overlay != Overlay::Chrome || !self.can_zoom_image() {
+            return [None, None];
+        }
+        let candidate = |at: Position| {
+            let page = self.page(at)?;
+            let image = Self::zoom_image(page)?;
+            if self.page_images.finished(&image.href) && self.page_images.get(&image.href).is_none()
+            {
+                return None;
+            }
+            let locator = Locator {
+                spine_index: at.spine,
+                char_offset: page.start,
+            };
+            Some((locator, page.end, image.rect))
+        };
+        if self.scrolling {
+            let anchor = self.anchor;
+            let top = CONTENT_TOP;
+            let bottom = self.page_height - CONTENT_BOTTOM;
+            let target = self
+                .scroll_pages()
+                .into_iter()
+                .filter_map(|(at, dy)| {
+                    let (locator, end, rect) = candidate(at)?;
+                    let visible = (dy + rect.y + rect.height).min(bottom) - (dy + rect.y).max(top);
+                    let anchored = locator.spine_index == anchor.spine_index
+                        && (locator.char_offset..end).contains(&anchor.char_offset);
+                    (visible > 0.0).then_some((locator, anchored, visible))
+                })
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            return [target.map(|(locator, _, _)| ZoomPage::Epub(locator)), None];
+        }
+        let mut leaves = self.leaves(self.at);
+        let left = leaves
+            .next()
+            .and_then(|(at, _)| candidate(at).map(|(locator, _, _)| locator));
+        let Some((right, _)) = leaves.next() else {
+            return [left.map(ZoomPage::Epub), None];
+        };
+        [
+            left.map(ZoomPage::LeftEpub),
+            candidate(right).map(|(locator, _, _)| ZoomPage::RightEpub(locator)),
+        ]
+    }
+
+    fn open_image_zoom(&mut self, at: Position) -> bool {
+        let Some(image) = self.page(at).and_then(Self::zoom_image) else {
+            return false;
+        };
+        let href = image.href.clone();
+        let epub = self.epub.clone();
+        if !native::page_zoom::open_image(move || epub.lock().ok()?.read(&href).ok()) {
+            return false;
+        }
+        self.scroll.velocity = 0.0;
+        self.turn.drag = None;
+        self.clear_queued_curls();
+        true
+    }
+}
 
 impl Reader {
     fn progress_track(&self) -> (f32, f32) {
@@ -145,12 +254,13 @@ impl Reader {
         let (start, end) = self.progress_track();
         let track = end - start;
         let bottom = height - 956.0;
+        let centered_folio = !self.spread || self.page(self.at).is_some_and(|page| page.image_only);
 
         div()
             .absolute()
             .inset_0()
             .opacity(presence)
-            .when(!self.spread, |chrome| {
+            .when(centered_folio, |chrome| {
                 chrome
                     .child(
                         centered_line(HEADER_Y, 15.0)
@@ -188,7 +298,7 @@ impl Reader {
             )
             .children(
                 position
-                    .filter(|_| !self.spread || self.scrub_page.is_some())
+                    .filter(|_| centered_folio || self.scrub_page.is_some())
                     .map(|(number, total)| {
                         centered_line(bottom + POSITION_Y, 15.0)
                             .font_weight(FontWeight::MEDIUM)
@@ -212,6 +322,7 @@ impl Reader {
                 | Event::Jump(..)
                 | Event::JumpChapter(..)
                 | Event::OpenHit(..)
+                | Event::ZoomPage(..)
                 | Event::ReturnFromJump
         ) {
             crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
@@ -219,6 +330,23 @@ impl Reader {
         match event {
             Event::ToggleBookmark => self.toggle_bookmark(),
             Event::Share => crate::native::share(&self.title),
+            Event::ZoomPage(target) => {
+                let (ZoomPage::Epub(locator)
+                | ZoomPage::LeftEpub(locator)
+                | ZoomPage::RightEpub(locator)) = target
+                else {
+                    return;
+                };
+                if self.zoom_pages().contains(&Some(target))
+                    && let Some(pages) = self.pages(locator.spine_index)
+                {
+                    let at = Position {
+                        spine: locator.spine_index,
+                        page: Page::index_at(pages, locator.char_offset),
+                    };
+                    self.open_image_zoom(at);
+                }
+            }
             Event::OpenContents => {
                 crate::native::open_contents(self.native_contents());
                 self.set_overlay(Overlay::Contents);
@@ -574,6 +702,7 @@ impl Reader {
             menu: crate::native::ReaderMenu::Epub {
                 line_guide: self.guide.map(|_| self.dimming),
             },
+            zoom: self.zoom_pages(),
             home_indicator_hidden: self.overlay == Overlay::None,
         }
     }

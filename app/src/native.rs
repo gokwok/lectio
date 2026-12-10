@@ -65,6 +65,7 @@ pub use customize::{
 
 pub mod highlights;
 pub(crate) mod listening;
+pub(crate) mod page_zoom;
 pub mod selection;
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ pub enum Event {
     CloseBook,
     ToggleBookmark,
     Share,
+    ZoomPage(ZoomPage),
     OpenContents,
     OpenSettings,
     /// 面板上的 ✕。
@@ -155,6 +157,7 @@ pub struct Chrome {
     pub bookmarked: bool,
     pub dark: bool,
     pub menu: ReaderMenu,
+    pub zoom: [Option<ZoomPage>; 2],
     /// 只剩书页时（界面栏和面板都收着）让系统自动藏起底部的横条，和 Apple 图书一样。
     pub home_indicator_hidden: bool,
 }
@@ -168,6 +171,14 @@ pub enum ReaderMenu {
         contents: bool,
         appearance: Appearance,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomPage {
+    Epub(Locator),
+    LeftEpub(Locator),
+    RightEpub(Locator),
+    Pdf(usize),
 }
 
 /// 目录面板显示的内容。面板开着时 Reader 每帧交来一份，和上次不同才刷新视图。
@@ -422,13 +433,33 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             }
             views.overlay.setOverrideUserInterfaceStyle(style);
         }
-        if previous.is_none_or(|previous| previous.menu != chrome.menu) {
+        if previous
+            .is_none_or(|previous| previous.menu != chrome.menu || previous.zoom != chrome.zoom)
+        {
+            let zoom = chrome
+                .zoom
+                .into_iter()
+                .flatten()
+                .map(|page| {
+                    let title = match page {
+                        ZoomPage::Epub(_) | ZoomPage::Pdf(_) => "Zoom Page",
+                        ZoomPage::LeftEpub(_) => "Zoom Left Page",
+                        ZoomPage::RightEpub(_) => "Zoom Right Page",
+                    };
+                    Retained::into_super(menu_item(
+                        title,
+                        "plus.magnifyingglass",
+                        Event::ZoomPage(page),
+                        mtm,
+                    ))
+                })
+                .collect();
             let menu = match chrome.menu {
-                ReaderMenu::Epub { line_guide } => more_menu(line_guide, mtm),
+                ReaderMenu::Epub { line_guide } => more_menu(line_guide, zoom, mtm),
                 ReaderMenu::Pdf {
                     contents,
                     appearance,
-                } => pdf_menu(contents, appearance, mtm),
+                } => pdf_menu(contents, appearance, zoom, mtm),
             };
             views.more.setMenu(Some(&menu));
         }
@@ -743,7 +774,6 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
     );
     let more = glass_button("ellipsis");
     highlights::accessibility_label(&more, "Menu");
-    more.setMenu(Some(&more_menu(None, mtm)));
     more.setShowsMenuAsPrimaryAction(true);
     // 菜单从底部的按钮往上长。默认顺序会把第一项翻到离按钮最近处，Apple 图书是 Line Guide 一排在最上面。
     more.setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
@@ -1186,7 +1216,11 @@ fn soften_edge_shadow() {
 
 /// “…”菜单，照录屏第 16 秒：上面一排 Line Guide、Share，下面 Contents、Search Book、Themes & Settings。
 /// Line Guide 开着时那一项展开成子菜单（录屏第 24 秒）：压暗档位和 Turn Off Line Guide。
-fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIMenu> {
+fn more_menu(
+    line_guide: Option<Dimming>,
+    mut items: Vec<Retained<UIMenuElement>>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
     let line_guide = match line_guide {
         None => Retained::into_super(menu_item(
             "Line Guide",
@@ -1246,40 +1280,42 @@ fn more_menu(line_guide: Option<Dimming>, mtm: MainThreadMarker) -> Retained<UIM
         mtm,
     );
     row.setPreferredElementSize(UIMenuElementSize::Medium);
-    UIMenu::menuWithChildren(
-        &NSArray::from_retained_slice(&[
-            Retained::into_super(row),
-            Retained::into_super(menu_item(
-                "Contents",
-                "list.bullet.rectangle.portrait",
-                Event::OpenContents,
-                mtm,
-            )),
-            Retained::into_super(menu_item(
-                "Search Book",
-                "magnifyingglass",
-                Event::OpenSearch,
-                mtm,
-            )),
-            Retained::into_super(menu_item(
-                listening::TITLE,
-                "headphones",
-                Event::Listening(listening::Command::Open),
-                mtm,
-            )),
-            Retained::into_super(menu_item(
-                "Themes & Settings",
-                "textformat.size",
-                Event::OpenSettings,
-                mtm,
-            )),
-        ]),
-        mtm,
-    )
+    items.insert(0, Retained::into_super(row));
+    items.extend([
+        Retained::into_super(menu_item(
+            "Contents",
+            "list.bullet.rectangle.portrait",
+            Event::OpenContents,
+            mtm,
+        )),
+        Retained::into_super(menu_item(
+            "Search Book",
+            "magnifyingglass",
+            Event::OpenSearch,
+            mtm,
+        )),
+        Retained::into_super(menu_item(
+            listening::TITLE,
+            "headphones",
+            Event::Listening(listening::Command::Open),
+            mtm,
+        )),
+        Retained::into_super(menu_item(
+            "Themes & Settings",
+            "textformat.size",
+            Event::OpenSettings,
+            mtm,
+        )),
+    ]);
+    UIMenu::menuWithChildren(&NSArray::from_retained_slice(&items), mtm)
 }
 
-fn pdf_menu(contents: bool, current: Appearance, mtm: MainThreadMarker) -> Retained<UIMenu> {
-    let mut items: Vec<Retained<UIMenuElement>> = Vec::new();
+fn pdf_menu(
+    contents: bool,
+    current: Appearance,
+    mut items: Vec<Retained<UIMenuElement>>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
     if contents {
         items.push(Retained::into_super(menu_item(
             "Contents",
