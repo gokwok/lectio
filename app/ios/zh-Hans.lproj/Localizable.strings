@@ -634,6 +634,10 @@
 "Couldn’t Save Collection" = "未能保存藏书";
 
 "Page Direction" = "翻页方向";
+"Pages" = "页面";
+"Reading Settings" = "阅读设置";
+"Brightness" = "亮度";
+"Vertical Scrolling" = "垂直滚动";
 "Follow Book" = "跟随图书";
 "Left to Right" = "从左向右";
 "Right to Left" = "从右向左";

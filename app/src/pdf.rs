@@ -1171,6 +1171,7 @@ impl PdfReader {
                     size(px(48.0), px(48.0)),
                 ),
                 bookmark: Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
+                comic_buttons: None,
                 scrub: self.scrub_bounds,
                 back: None,
                 opacity: if visible { 1.0 } else { 0.0 },

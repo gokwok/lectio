@@ -14,7 +14,7 @@ use gpui::{
     App, BoxShadow, ContentMask, Context, DispatchPhase, Edges, Font, FontId, FontWeight, GlyphId,
     Image, IntoElement, Pixels, PlatformTextSystem, Point, Render, RenderImage, Rgba, SharedString,
     SpringConfig, SpringState, Task, TextRun, TextSystem, TouchDragEvent, TouchPhase, Window,
-    WindowTextSystem, canvas, div, font, point, prelude::*, px,
+    WindowTextSystem, canvas, div, font, point, prelude::*, px, rgb,
 };
 use lectio_core::epub::{Epub, PageDirection, PageSide};
 use lectio_core::flow::{BlockKind, Link, Locator, read_chapter, resolve_link};
@@ -42,6 +42,8 @@ pub use highlights::SelectionAction;
 mod listening;
 #[cfg(target_os = "ios")]
 pub(crate) use listening::ListeningRequests;
+#[cfg(target_os = "ios")]
+mod comic;
 mod page_images;
 #[cfg(target_os = "ios")]
 mod probe;
@@ -49,6 +51,8 @@ mod search;
 #[cfg(target_os = "ios")]
 mod selection;
 mod spreads;
+#[cfg(target_os = "ios")]
+mod zoom;
 
 /// 录屏第 73.5 秒的字号刻度有 15 点，开始时在第 5 档：20.2pt 是第 5 档，往上的档按大约一成递增。
 pub const FONT_SIZES: [f32; 15] = [
@@ -215,26 +219,24 @@ impl LayoutKey {
     }
 
     fn image_area(&self, side: PageSide) -> Rect {
-        let margin = 6.0;
-        let left = f32::from(self.safe.left) + margin;
-        let right = f32::from(self.safe.right) + margin;
-        let top = f32::from(self.safe.top) + margin;
-        let bottom = f32::from(self.safe.bottom) + margin;
+        let left = f32::from(self.safe.left);
+        let right = f32::from(self.safe.right);
+        let vertical = f32::from(self.safe.top.max(self.safe.bottom));
         let full = Rect {
             x: left,
-            y: top,
+            y: vertical,
             width: (self.width - left - right).max(1.0),
-            height: (self.height - top - bottom).max(1.0),
+            height: (self.height - 2.0 * vertical).max(1.0),
         };
         match side {
             PageSide::Center => full,
             PageSide::Left => Rect {
-                width: (self.leaf_width() - left - margin).max(1.0),
+                width: (self.leaf_width() - left - 1.0).max(1.0),
                 ..full
             },
             PageSide::Right => Rect {
-                x: margin,
-                width: (self.leaf_width() - margin - right).max(1.0),
+                x: 1.0,
+                width: (self.leaf_width() - right - 1.0).max(1.0),
                 ..full
             },
         }
@@ -338,6 +340,8 @@ pub struct Reader {
     links: Vec<Vec<Link>>,
     images: HashMap<String, Arc<Image>>,
     page_images: page_images::PageImages,
+    #[cfg(target_os = "ios")]
+    comic_navigation: Option<comic::Navigation>,
     layout_key: Option<LayoutKey>,
     generation: usize,
     shown_generation: usize,
@@ -349,6 +353,8 @@ pub struct Reader {
     /// 用户最后停留处的位置。重排按它找页，连续改几次字号也不会一点点往前漂。
     anchor: Locator,
     turn: Turn,
+    #[cfg(target_os = "ios")]
+    comic_zoom: zoom::ComicZoom,
     scroll: Scroll,
     page_width: f32,
     page_height: f32,
@@ -508,6 +514,8 @@ impl Reader {
             serif_family: serif_family.into(),
             images: HashMap::new(),
             page_images: page_images::PageImages::new(),
+            #[cfg(target_os = "ios")]
+            comic_navigation: None,
             layout_key: None,
             generation: 0,
             shown_generation: 0,
@@ -528,6 +536,8 @@ impl Reader {
                 last_frame: now,
                 faded_from: None,
             },
+            #[cfg(target_os = "ios")]
+            comic_zoom: zoom::ComicZoom::new(),
             scroll: Scroll {
                 y: 0.0,
                 image_anchor: saved.image_fraction.map(|fraction| (anchor, fraction)),
@@ -773,6 +783,26 @@ impl Reader {
         self.page_direction() == PageDirection::Ltr
     }
 
+    pub(super) fn comic_page(&self) -> bool {
+        self.page(self.at).is_some_and(|page| page.image_only)
+    }
+
+    fn page_background(&self) -> Rgba {
+        if self.comic_page() {
+            rgb(0x101012)
+        } else {
+            self.theme().background()
+        }
+    }
+
+    fn page_turn_style(&self) -> PageTurn {
+        if self.comic_page() && self.page_turn == PageTurn::Curl {
+            PageTurn::Slide
+        } else {
+            self.page_turn
+        }
+    }
+
     fn pages_per_turn(&self) -> usize {
         if self.spread { 2 } else { 1 }
     }
@@ -982,6 +1012,8 @@ impl Reader {
         self.mark = None;
         self.scrub_page = None;
         self.turn.drag = None;
+        #[cfg(target_os = "ios")]
+        self.comic_zoom.clear();
         self.scroll.image_anchor = None;
         self.anchor = locator;
         self.place();
@@ -1034,6 +1066,7 @@ impl Reader {
         let read_through = self
             .comic_spreads
             .at(self.at)
+            .filter(|_| self.spread)
             .and_then(|spread| {
                 let last = spread.last();
                 let page = self.page(last)?;
@@ -1168,6 +1201,13 @@ impl Reader {
                 self.clear_selection();
                 self.clear_queued_curls();
             }
+        }
+        #[cfg(target_os = "ios")]
+        if self.layout_key.as_ref().is_some_and(|old| {
+            (old.width, old.height, old.spread, old.scroll, old.direction)
+                != (key.width, key.height, key.spread, key.scroll, key.direction)
+        }) {
+            self.comic_zoom.clear();
         }
         self.generation += 1;
         self.waiting.clear();
@@ -1403,10 +1443,13 @@ impl Reader {
             });
         }
         self.chapters[spine] = Some(pages);
-        if spread && let Some(key) = &self.layout_key {
+        if !scroll
+            && (spread || cfg!(target_os = "ios"))
+            && let Some(key) = &self.layout_key
+        {
             self.comic_spreads
                 .resolve(spine, &mut self.chapters, key.direction, |side| {
-                    key.image_area(side)
+                    spread.then(|| key.image_area(side))
                 });
         }
         refreshed_folios.unwrap_or(&mut self.folios)[spine] = Some(if layout.folios.is_empty() {
@@ -1444,6 +1487,8 @@ impl Reader {
         // 面板开着却不再刷新（模拟器上点完 Search Book 立刻点搜索框时遇到过）。
         if overlay.is_sheet() {
             self.turn.drag = None;
+            #[cfg(target_os = "ios")]
+            self.comic_zoom.clear();
         }
     }
 
@@ -1467,7 +1512,7 @@ impl Reader {
             self.set_overlay(Overlay::None);
         }
         #[cfg(target_os = "ios")]
-        if self.page_turn == PageTurn::Curl {
+        if self.page_turn_style() == PageTurn::Curl {
             self.queue_curl(forward);
             return;
         }
@@ -1524,7 +1569,7 @@ impl Reader {
     /// 拖动是不是拖着页面横滑。卷页时拖动归 UIKit 的翻页控制器，Mac 上的调试窗口没有卷页，照横滑；
     /// Fast Fade 的页面不跟手，松手时按扫的方向淡到相邻一页。
     fn drags_pages(&self) -> bool {
-        match self.page_turn {
+        match self.page_turn_style() {
             PageTurn::Slide | PageTurn::Scroll => true,
             PageTurn::Curl => cfg!(not(target_os = "ios")),
             PageTurn::FastFade => false,
@@ -1883,6 +1928,10 @@ impl Reader {
         let x = f32::from(event.position.x);
         if self.scrub_touch(event, cx) {
             cx.notify();
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        if self.touch_comic_zoom(event, cx) {
             return;
         }
         match event.phase {
@@ -2350,7 +2399,7 @@ impl Reader {
                         ("You can still turn pages.", center_y + 11.0),
                     ] {
                         let mut line =
-                            centered_glyphs(&tr(label), y, width, 8.0, self.theme().text(), window);
+                            centered_glyphs(&tr(label), y, width, 8.0, rgb(0xe4e4e8), window);
                         for item in &mut line {
                             item.shift_x(shift);
                         }
@@ -2760,7 +2809,7 @@ impl Reader {
         let top = CONTENT_TOP - SCROLL_FADE;
         let bottom = height - CONTENT_BOTTOM + SCROLL_FADE;
         let scale = window.scale_factor();
-        let background = self.theme().background();
+        let background = self.page_background();
         let mut layers = Vec::new();
         for (at, y) in self.scroll_pages() {
             let Some(page) = self.page(at) else {
@@ -2816,7 +2865,7 @@ impl Reader {
                     gpui::linear_color_stop(clear, 1.0),
                 ))
         };
-        let folio_paint = if folio > 0.0 {
+        let folio_paint = if folio > 0.0 && !self.comic_page() {
             self.folio_paint(folio, self.page_number(self.reading_at()), window)
         } else {
             Vec::new()
@@ -2946,6 +2995,10 @@ impl Render for Reader {
 
         let turning = self.advance_turn(now);
         let turning = (self.scrolling && self.advance_scroll(now)) || turning;
+        #[cfg(target_os = "ios")]
+        let turning = self.advance_comic_zoom(now) || turning;
+        #[cfg(target_os = "ios")]
+        self.bind_comic_pinch(window, cx);
         let faded = self
             .turn
             .faded_from
@@ -2997,7 +3050,7 @@ impl Render for Reader {
             let update_appearance = || {
                 let status_bar_changed = crate::ios::set_status_bar(
                     self.overlay == Overlay::None,
-                    if theme.dark {
+                    if theme.dark || self.comic_page() {
                         gpui_ios::StatusBarContentStyle::Light
                     } else {
                         gpui_ios::StatusBarContentStyle::Dark
@@ -3031,6 +3084,9 @@ impl Render for Reader {
                 crate::native::without_appearance_animation(update_appearance);
             } else {
                 update_appearance();
+            }
+            if !appearance_pending {
+                self.sync_comic_strip(chrome);
             }
             if self.drive_selection(now) {
                 window.request_animation_frame();
@@ -3092,24 +3148,35 @@ impl Render for Reader {
         let selection_paint = Some(self.selection_paint());
         #[cfg(not(target_os = "ios"))]
         let selection_paint: Option<Vec<Paint>> = None;
+        #[cfg(target_os = "ios")]
+        let zoom_paint = self.comic_zoom_paint();
+        #[cfg(not(target_os = "ios"))]
+        let zoom_paint: Option<Vec<Paint>> = None;
 
         div()
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(theme.background())
-            .child(div().absolute().size_full().opacity(text_opacity).children(
-                pages.into_iter().map(|(at, dx, guide)| {
-                    let paint = self.spread_paint(at, chrome, guide_at(guide), true, window, cx);
-                    page_view(dx, 0.0, width, height, paint)
-                }),
-            ))
+            .bg(self.page_background())
+            .child(
+                div().absolute().size_full().opacity(text_opacity).children(
+                    pages
+                        .into_iter()
+                        .filter(|_| zoom_paint.is_none())
+                        .map(|(at, dx, guide)| {
+                            let paint =
+                                self.spread_paint(at, chrome, guide_at(guide), true, window, cx);
+                            page_view(dx, 0.0, width, height, paint)
+                        }),
+                ),
+            )
+            .children(zoom_paint.map(|paint| page_view(0.0, 0.0, width, height, paint)))
             .children(fading_in.map(|((at, dx, guide), progress)| {
                 let paint = self.spread_paint(at, chrome, guide_at(guide), true, window, cx);
                 div()
                     .absolute()
                     .size_full()
-                    .bg(theme.background())
+                    .bg(self.page_background())
                     .opacity(progress)
                     .child(page_view(dx, 0.0, width, height, paint))
             }))
@@ -3124,9 +3191,10 @@ impl Render for Reader {
                 root.child(page_view(offset, 0.0, width, height, paint))
             })
             .child(self.gesture_layer(cx))
-            .when(chrome > 0.0, |root| {
-                root.child(self.render_chrome(chrome, now, height))
-            })
+            .when(
+                chrome > 0.0 && (cfg!(not(target_os = "ios")) || !self.comic_page()),
+                |root| root.child(self.render_chrome(chrome, now, height)),
+            )
             .when_some(warm, |root, (key, (paint, complete))| {
                 let warmed = self.warmed.clone();
                 root.child(warm_view(

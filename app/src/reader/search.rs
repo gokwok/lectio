@@ -100,7 +100,7 @@ impl Reader {
             results,
             searching: self.search.searching,
             recent: self.search.recent.clone(),
-            dark: self.theme().dark,
+            dark: self.comic_page() || self.theme().dark,
         }
     }
 }

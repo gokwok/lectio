@@ -114,7 +114,7 @@ impl ComicSpreads {
         spine: usize,
         chapters: &mut [Option<Vec<Page>>],
         direction: PageDirection,
-        area_for: impl Fn(PageSide) -> Rect,
+        area_for: impl Fn(PageSide) -> Option<Rect>,
     ) {
         let first_side = match direction {
             PageDirection::Ltr => PageSide::Left,
@@ -200,7 +200,9 @@ impl ComicSpreads {
                 for (p, side) in std::iter::once((at, side)).chain(second.map(|p| (p, second_side)))
                 {
                     self.resolved.insert(p, spread);
-                    let area = area_for(side);
+                    let Some(area) = area_for(side) else {
+                        continue;
+                    };
                     let rect = &mut chapters[p.spine].as_mut().unwrap()[p.page].images[0].rect;
                     let fit = (area.width / rect.width).min(area.height / rect.height);
                     let (width, height) = (rect.width * fit, rect.height * fit);
@@ -300,7 +302,7 @@ mod tests {
             for idx in 0..book.spine.len() {
                 let blocks = load_chapter(&mut book, idx).unwrap();
                 chapters[idx] = layout_image_pages(&blocks, ImagePageLayout::Single(viewport));
-                spreads.resolve(idx, &mut chapters, direction, |_| viewport);
+                spreads.resolve(idx, &mut chapters, direction, |_| Some(viewport));
             }
             // Unmarked cover, wide scan, the next two portrait pages, then a lone final page.
             for (spine, expected_folio) in [1, 2, 4, 4, 5].into_iter().enumerate() {
@@ -328,18 +330,15 @@ mod tests {
                     height: 600.0,
                 };
                 chapters[spine] = layout_image_pages(&blocks, ImagePageLayout::Single(viewport));
-                plan.resolve(
-                    spine,
-                    &mut chapters,
-                    book.page_direction,
-                    |side| match side {
+                plan.resolve(spine, &mut chapters, book.page_direction, |side| {
+                    Some(match side {
                         PageSide::Center => viewport,
                         _ => Rect {
                             width: 496.0,
                             ..viewport
                         },
-                    },
-                );
+                    })
+                });
                 for (at, spread) in &plan.resolved {
                     if let Some(previous) = observed.insert(*at, spread.leaves(512.0)) {
                         assert_eq!(

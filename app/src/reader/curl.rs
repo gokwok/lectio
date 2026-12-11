@@ -94,7 +94,7 @@ impl Reader {
             native::hide_curl();
         }
         // 换到 Curl 后 Scroll 的排版还在屏幕上时，一整章排成的一页不画成整页图。
-        if self.page_turn != PageTurn::Curl || self.scrolling {
+        if self.page_turn_style() != PageTurn::Curl || self.scrolling {
             native::set_curl_capture(false);
             self.curl.queue.clear();
             self.curl.images.clear();

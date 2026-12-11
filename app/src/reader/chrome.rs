@@ -121,6 +121,9 @@ impl Reader {
     }
 
     fn open_image_zoom(&mut self, at: Position) -> bool {
+        if self.zoom_comic_at(at) {
+            return true;
+        }
         let Some(image) = self.page(at).and_then(Self::zoom_image) else {
             return false;
         };
@@ -150,6 +153,10 @@ impl Reader {
             && self.shown_generation == self.generation
             && self.total_pages().is_some_and(|total| total > 1))
         .then(|| {
+            #[cfg(target_os = "ios")]
+            if self.comic_page() {
+                return self.comic_strip_bounds();
+            }
             let (start, end) = self.progress_track();
             bounds(
                 point(px(start), px(self.page_height - 956.0 + PROGRESS_Y - 22.0)),
@@ -186,9 +193,17 @@ impl Reader {
             self.scrub_page = None;
             return true;
         };
+        let comic = cfg!(target_os = "ios") && self.comic_page();
         let (start, end) = self.progress_track();
-        let center_start = start + PROGRESS_HEIGHT / 2.0;
-        let center_travel = end - start - PROGRESS_HEIGHT;
+        let (center_start, center_travel) =
+            (start + PROGRESS_HEIGHT / 2.0, end - start - PROGRESS_HEIGHT);
+        #[cfg(target_os = "ios")]
+        let (center_start, center_travel) = if comic {
+            let bounds = self.comic_strip_bounds();
+            (f32::from(bounds.origin.x), f32::from(bounds.size.width))
+        } else {
+            (center_start, center_travel)
+        };
         let fraction =
             ((f32::from(event.position.x) - center_start) / center_travel).clamp(0.0, 1.0);
         let fraction = if self.forward_at_right() {
@@ -196,7 +211,11 @@ impl Reader {
         } else {
             1.0 - fraction
         };
-        let page = (fraction * (total - 1) as f32).round() as usize;
+        let page = if comic {
+            ((fraction * total as f32) as usize).min(total - 1)
+        } else {
+            (fraction * (total - 1) as f32).round() as usize
+        };
         if event.phase != TouchPhase::Ended {
             self.scrub_page = Some(page + 1);
             return true;
@@ -214,6 +233,9 @@ impl Reader {
                     },
                     cx,
                 );
+                if comic {
+                    self.set_overlay(super::Overlay::None);
+                }
                 break;
             }
             index -= starts.len();
@@ -364,16 +386,34 @@ impl Reader {
                 }
                 let previous = self.page_direction();
                 self.direction_override = direction;
+                crate::native::comic::update_direction(direction);
                 if self.page_direction() != previous {
                     self.clear_queued_curls();
                 }
             }
             Event::OpenContents => {
-                crate::native::open_contents(self.native_contents());
+                if self.overlay.is_sheet() {
+                    return;
+                }
+                if !self.open_comic_pages() {
+                    crate::native::open_contents(self.native_contents());
+                }
                 self.set_overlay(Overlay::Contents);
             }
             Event::OpenSettings => {
-                crate::native::open_settings(self.native_settings(Instant::now()));
+                if self.overlay.is_sheet() {
+                    return;
+                }
+                if self.comic_page() {
+                    if !crate::native::comic::open_settings(
+                        self.page_turn == lectio_core::library::PageTurn::Scroll,
+                        self.direction_override,
+                    ) {
+                        return;
+                    }
+                } else {
+                    crate::native::open_settings(self.native_settings(Instant::now()));
+                }
                 self.set_overlay(Overlay::Settings);
             }
             Event::FontSmaller => {
@@ -529,6 +569,9 @@ impl Reader {
                 }
             }
             Event::OpenSearch => {
+                if self.overlay.is_sheet() {
+                    return;
+                }
                 crate::native::open_search(self.native_search());
                 self.set_overlay(Overlay::Search);
             }
@@ -630,7 +673,7 @@ impl Reader {
             bookmarks,
             highlights,
             chapters_only: false,
-            dark: self.theme().dark,
+            dark: self.comic_page() || self.theme().dark,
         }
     }
 
@@ -696,36 +739,75 @@ impl Reader {
                 gpui::size(px(diameter), px(diameter)),
             )
         };
+        let comic = self.comic_page();
+        let safe = self.layout_key.as_ref().map(|key| key.safe);
+        let left = safe.map_or(0.0, |safe| f32::from(safe.left)) + BUTTON_CENTER_X;
+        let right = width - (safe.map_or(0.0, |safe| f32::from(safe.right)) + BUTTON_CENTER_X);
+        let header = safe.map_or(HEADER_Y, |safe| (f32::from(safe.top) + 27.0).max(42.0));
+        let strip = self.comic_strip_bounds();
         crate::native::Chrome {
-            close: circle(BUTTON_CENTER_X, HEADER_Y, BUTTON),
-            bookmark: circle(width - BUTTON_CENTER_X, HEADER_Y, BUTTON),
-            more: circle(
-                width - 440.0 + MORE_CENTER.0,
-                height - 956.0 + MORE_CENTER.1,
-                MORE_BUTTON,
-            ),
+            close: if comic {
+                circle(left, header, BUTTON)
+            } else {
+                circle(BUTTON_CENTER_X, HEADER_Y, BUTTON)
+            },
+            bookmark: if comic {
+                circle(right, header, BUTTON)
+            } else {
+                circle(width - BUTTON_CENTER_X, HEADER_Y, BUTTON)
+            },
+            more: if comic {
+                circle(right - 104.0, header, BUTTON)
+            } else {
+                circle(
+                    width - 440.0 + MORE_CENTER.0,
+                    height - 956.0 + MORE_CENTER.1,
+                    MORE_BUTTON,
+                )
+            },
+            comic_buttons: comic.then(|| {
+                [
+                    circle(left + 52.0, header, BUTTON),
+                    circle(right - 52.0, header, BUTTON),
+                ]
+            }),
             scrub: self.scrub_bounds(),
             back: self
                 .back
                 .as_ref()
-                .filter(|_| !self.overlay.is_sheet() && !self.curl_in_flight())
+                .filter(|_| {
+                    !self.overlay.is_sheet()
+                        && !self.curl_in_flight()
+                        && (!comic || self.overlay == Overlay::Chrome)
+                })
                 .and_then(|(locator, _)| {
                     let page = self.page_number(*locator)?;
-                    let frame = bounds(
-                        point(px(16.0), px(height - 54.0)),
-                        size(px(160.0), px(38.0)),
-                    );
+                    let frame = if comic {
+                        bounds(
+                            point(strip.origin.x, strip.origin.y - px(46.0)),
+                            size(px(160.0), px(38.0)),
+                        )
+                    } else {
+                        bounds(
+                            point(px(16.0), px(height - 54.0)),
+                            size(px(160.0), px(38.0)),
+                        )
+                    };
                     Some((frame, page))
                 }),
             opacity: controls,
             bookmark_opacity: bookmark,
             bookmarked: self.is_bookmarked(),
-            dark: self.theme().dark,
+            dark: comic || self.theme().dark,
             menu: crate::native::ReaderMenu::Epub {
                 line_guide: self.guide.map(|_| self.dimming),
             },
             direction_override: self.direction_override,
-            zoom: self.zoom_pages(),
+            zoom: if comic {
+                [None, None]
+            } else {
+                self.zoom_pages()
+            },
             home_indicator_hidden: self.overlay == Overlay::None,
         }
     }

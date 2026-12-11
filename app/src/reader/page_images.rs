@@ -64,7 +64,12 @@ impl Reader {
                     continue;
                 };
                 let edge = image.rect.width.max(image.rect.height);
-                let pixels = ((edge * scale / 128.0).ceil() * 128.0).clamp(128.0, 3072.0);
+                #[cfg(target_os = "ios")]
+                let zoom = self.comic_image_scale(leaf);
+                #[cfg(not(target_os = "ios"))]
+                let zoom = 1.0;
+                let limit = if zoom > 1.0 { 4096.0 } else { 3072.0 };
+                let pixels = ((edge * scale * zoom / 128.0).ceil() * 128.0).clamp(128.0, limit);
                 let requested = size(
                     DevicePixels((image.rect.width / edge * pixels).round().max(1.0) as i32),
                     DevicePixels((image.rect.height / edge * pixels).round().max(1.0) as i32),

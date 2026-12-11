@@ -28,8 +28,8 @@ use objc2_foundation::{
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSFontAttributeName, NSForegroundColorAttributeName,
     NSIndexPathUIKitAdditions, NSLayoutConstraint, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSTextAlignment, UIAction, UIActivityIndicatorView,
-    UIActivityIndicatorViewStyle, UIActivityViewController,
+    NSObjectUIAccessibility, NSParagraphStyleAttributeName, NSTextAlignment, UIAction,
+    UIActivityIndicatorView, UIActivityIndicatorViewStyle, UIActivityViewController,
     UIAdaptivePresentationControllerDelegate, UIBackgroundConfiguration, UIBezierPath, UIButton,
     UIButtonConfiguration, UIButtonConfigurationCornerStyle, UIButtonConfigurationTitleAlignment,
     UIColor, UIContentUnavailableConfiguration, UIContentUnavailableView,
@@ -59,6 +59,7 @@ use crate::localization::{tr, tr_numbers};
 use crate::reader::{Press, Reader, SelectionAction};
 use crate::theme::Theme;
 
+pub(crate) mod comic;
 mod customize;
 pub use customize::{
     Customize, Preview, activate_reader_font, close_customize, open_customize, update_customize,
@@ -151,6 +152,7 @@ pub struct Chrome {
     pub close: Bounds<Pixels>,
     pub bookmark: Bounds<Pixels>,
     pub more: Bounds<Pixels>,
+    pub comic_buttons: Option<[Bounds<Pixels>; 2]>,
     pub scrub: Option<Bounds<Pixels>>,
     pub back: Option<(Bounds<Pixels>, usize)>,
     /// ✕ 和“…”的不透明度。书签另给，设置面板打开时只有它留着。
@@ -271,6 +273,10 @@ struct Views {
     close: Retained<UIButton>,
     bookmark: Retained<UIButton>,
     more: Retained<UIButton>,
+    comic_settings: Retained<UIButton>,
+    comic_pages: Retained<UIButton>,
+    comic_search: Retained<UIButton>,
+    comic_strip: comic::Strip,
     back: Retained<UIButton>,
     chrome: Option<Chrome>,
     /// 这一帧有按钮该显现却还藏着，等下一帧（见 `chrome`）。
@@ -303,6 +309,7 @@ pub fn listen(cx: &mut Context<Reader>) {
 
 pub fn listen_pdf(cx: &mut Context<crate::pdf::PdfReader>) {
     set_curl_capture(false);
+    comic_strip(None);
     listen_to(ReaderSink::Pdf(cx.weak_entity()), cx.to_async());
 }
 
@@ -342,6 +349,14 @@ pub(crate) fn overlay_view() -> Option<Retained<UIView>> {
             views.borrow().as_ref()?.overlay.clone(),
         ))
     })
+}
+
+pub(crate) fn comic_strip(state: Option<comic::StripState<'_>>) {
+    VIEWS.with(|views| {
+        if let Some(views) = views.borrow().as_ref() {
+            views.comic_strip.sync(state);
+        }
+    });
 }
 
 /// 每帧调用。第一次调用时建好浮层和按钮，之后只在值变了时改 UIKit。
@@ -385,10 +400,17 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             views.back.setFrame(frame);
         }
         let (mut revealed, mut held_back) = (status_bar_changed, false);
+        let comic = chrome.comic_buttons.is_some();
+        let [pages, search] = chrome.comic_buttons.unwrap_or([chrome.close; 2]);
+        let comic_opacity = if comic { chrome.opacity } else { 0.0 };
+        let menu_opacity = if comic { 0.0 } else { chrome.opacity };
         for (button, frame, opacity) in [
             (&views.close, chrome.close, chrome.opacity),
             (&views.bookmark, chrome.bookmark, chrome.bookmark_opacity),
-            (&views.more, chrome.more, chrome.opacity),
+            (&views.more, chrome.more, menu_opacity),
+            (&views.comic_settings, chrome.more, comic_opacity),
+            (&views.comic_pages, pages, comic_opacity),
+            (&views.comic_search, search, comic_opacity),
         ] {
             button.setFrame(cg_rect(frame));
             button.setAlpha(f64::from(opacity));
@@ -436,11 +458,14 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             }
             views.overlay.setOverrideUserInterfaceStyle(style);
         }
-        if previous.is_none_or(|previous| {
-            previous.menu != chrome.menu
-                || previous.zoom != chrome.zoom
-                || previous.direction_override != chrome.direction_override
-        }) {
+        if !comic
+            && previous.is_none_or(|previous| {
+                previous.menu != chrome.menu
+                    || previous.zoom != chrome.zoom
+                    || previous.direction_override != chrome.direction_override
+                    || previous.comic_buttons.is_some()
+            })
+        {
             let mut page_items: Vec<_> = chrome
                 .zoom
                 .into_iter()
@@ -488,7 +513,16 @@ pub fn restore_shell_appearance() {
         let views = slot.as_mut()?;
         views.chrome = None;
         // 按钮浮层一直留在窗口上：关书时不收起，关书过渡和下一次开书的第一帧里都还看得见上一次的 ✕ 和书签。
-        for button in [&views.close, &views.bookmark, &views.more, &views.back] {
+        views.comic_strip.reset();
+        for button in [
+            &views.close,
+            &views.bookmark,
+            &views.more,
+            &views.back,
+            &views.comic_settings,
+            &views.comic_pages,
+            &views.comic_search,
+        ] {
             button.setAlpha(0.0);
             button.setHidden(true);
         }
@@ -790,7 +824,30 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         &glass_configuration(None, mtm),
         Some(&action(|| emit(Event::ReturnFromJump), mtm)),
     );
-    for button in [&close, &bookmark, &more, &back] {
+    let comic_settings = glass_button("slider.horizontal.3");
+    let comic_pages = glass_button("square.grid.2x2");
+    let comic_search = glass_button("magnifyingglass");
+    for (button, name, event) in [
+        (&comic_settings, "Reading Settings", Event::OpenSettings),
+        (&comic_pages, "Pages", Event::OpenContents),
+        (&comic_search, "Search Book", Event::OpenSearch),
+    ] {
+        highlights::accessibility_label(button, name);
+        button.addAction_forControlEvents(
+            &action(move || emit(event.clone()), mtm),
+            UIControlEvents::PrimaryActionTriggered,
+        );
+    }
+    let comic_strip = comic::Strip::new(&overlay, mtm);
+    for button in [
+        &close,
+        &bookmark,
+        &more,
+        &back,
+        &comic_settings,
+        &comic_pages,
+        &comic_search,
+    ] {
         button.setHidden(true);
         overlay.addSubview(button);
     }
@@ -804,6 +861,10 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         close,
         bookmark,
         more,
+        comic_settings,
+        comic_pages,
+        comic_search,
+        comic_strip,
         back,
         chrome: None,
         held_back: false,
@@ -1491,6 +1552,10 @@ struct Sheet {
 }
 
 enum SheetContent {
+    Comic,
+    ComicSettings {
+        direction_button: Retained<UIButton>,
+    },
     Contents {
         list: Retained<ContentsList>,
         table: Retained<UITableView>,
@@ -2755,6 +2820,31 @@ const STAR_INSET: f64 = 14.5;
 const CUSTOMIZE_TOP: f64 = 408.0;
 const CUSTOMIZE_HEIGHT: f64 = 46.5;
 
+fn brightness_slider(root: &UIView, frame: CGRect, mtm: MainThreadMarker) -> Retained<UISlider> {
+    let slider = UISlider::initWithFrame(UISlider::alloc(mtm), frame);
+    slider.setMinimumTrackTintColor(Some(&UIColor::labelColor()));
+    slider.setAccessibilityLabel(Some(&NSString::from_str(&tr("Brightness"))), mtm);
+    if let Some(screen) = screen(root) {
+        slider.setValue(screen.brightness() as f32);
+    }
+    let weak = Weak::from_retained(&slider);
+    slider.addAction_forControlEvents(
+        &action(
+            move || {
+                let Some(slider) = weak.load() else { return };
+                if let Some(screen) = screen(&slider) {
+                    screen.setBrightness(CGFloat::from(slider.value()));
+                    // App 自己改亮度时系统不发 UIScreenBrightnessDidChangeNotification。
+                    emit(Event::Brightness(slider.value()));
+                }
+            },
+            mtm,
+        ),
+        UIControlEvents::ValueChanged,
+    );
+    slider
+}
+
 /// 设置面板上随 Reader 的值变化的视图。
 #[derive(Clone)]
 struct SettingsViews {
@@ -2919,34 +3009,13 @@ pub fn open_settings(settings: Settings) {
         sun.setCenter(CGPoint::new(center_x, BRIGHTNESS_Y));
         view.addSubview(&sun);
     }
-    let slider = UISlider::initWithFrame(
-        UISlider::alloc(mtm),
+    let slider = brightness_slider(
+        &root_view,
         CGRect::new(
             CGPoint::new(TRACK.0, BRIGHTNESS_Y - 15.0),
             CGSize::new(TRACK.1 - TRACK.0, 30.0),
         ),
-    );
-    slider.setMinimumTrackTintColor(Some(&UIColor::labelColor()));
-    // 亮度是系统的状态，不归 Reader 管：滑块直接读写屏幕亮度。
-    if let Some(screen) = screen(&root_view) {
-        slider.setValue(screen.brightness() as f32);
-    }
-    let weak = Weak::from_retained(&slider);
-    slider.addAction_forControlEvents(
-        &action(
-            move || {
-                let Some(slider) = weak.load() else {
-                    return;
-                };
-                if let Some(screen) = screen(&slider) {
-                    screen.setBrightness(CGFloat::from(slider.value()));
-                    // App 自己改亮度时系统不发 UIScreenBrightnessDidChangeNotification。
-                    emit(Event::Brightness(slider.value()));
-                }
-            },
-            mtm,
-        ),
-        UIControlEvents::ValueChanged,
+        mtm,
     );
     view.addSubview(&slider);
 
