@@ -326,18 +326,7 @@ impl LibraryList {
     }
 
     pub fn cover(&self, book: &str) -> Option<Retained<UIView>> {
-        self.grid.layoutIfNeeded();
-        let index =
-            self.source.with_books(|books| {
-                self.source.ivars().rows.borrow().iter().position(
-                    |row| matches!(row, ShelfRow::Book(index) if books[*index].id == book),
-                )
-            })?;
-        let index = NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0);
-        self.grid
-            .cellForItemAtIndexPath(&index)?
-            .contentView()
-            .viewWithTag(COVER)
+        self.source.cover(book)
     }
 
     /// 换上新的一份 `Shelf`：菜单的勾、网格或列表、每一格都照它重来。布局直接换，没有过渡（K6）。
@@ -491,26 +480,62 @@ impl LibraryList {
 
     fn update_collection_overview(&self, shelf: &Shelf) {
         let state = self.source.ivars();
-        let next = self.source.user_collection(shelf).map(|collection| {
+        let mtm = self.controller.mtm();
+        let next = self.source.user_collection(shelf).and_then(|collection| {
             self.controller
                 .setTitle(Some(&NSString::from_str(&collection.name)));
+            let books = self.source.books_in(shelf);
             let id = collection.id;
-            let weak = Weak::from_retained(&self.source);
-            let overview = CollectionOverview::new(
-                collection,
-                self.source.books_in(shelf),
-                !shelf.books.is_empty(),
-                move || {
-                    let Some(source) = weak.load() else { return };
-                    let shelf = source.ivars().shelf.borrow().clone();
-                    if let Some(shelf) = shelf {
-                        edit_collection(shelf, Some(id), Vec::new());
-                    }
-                },
-                self.controller.mtm(),
-            );
+            let weak_manage = Weak::from_retained(&self.source);
+            let manage = move || {
+                let Some(source) = weak_manage.load() else {
+                    return;
+                };
+                if let Some(shelf) = source.ivars().shelf.borrow().clone() {
+                    edit_collection(shelf, Some(id), Vec::new());
+                }
+            };
+            if books.is_empty() {
+                let configuration = UIContentUnavailableConfiguration::emptyConfiguration(mtm);
+                configuration.setImage(symbol("books.vertical", 0.0).as_deref());
+                configuration.setText(Some(&NSString::from_str(&tr("No Books"))));
+                let description = collection.description.trim();
+                let message = if !description.is_empty() {
+                    description.to_owned()
+                } else if shelf.books.is_empty() {
+                    tr("Import books into your library to add them here.")
+                } else {
+                    tr("Books you add to this collection appear here.")
+                };
+                configuration.setSecondaryText(Some(&NSString::from_str(&message)));
+                let button = UIButtonConfiguration::glassButtonConfiguration(mtm);
+                if shelf.books.is_empty() {
+                    button.setTitle(Some(&NSString::from_str(&tr("Import Books"))));
+                    configuration.setButton(&button);
+                    configuration
+                        .buttonProperties()
+                        .setPrimaryAction(Some(&action(pick_books, mtm)));
+                } else {
+                    button.setTitle(Some(&NSString::from_str(&tr("Add Books"))));
+                    configuration.setButton(&button);
+                    configuration
+                        .buttonProperties()
+                        .setPrimaryAction(Some(&action(manage, mtm)));
+                }
+                self.empty.setConfiguration(&configuration);
+                return None;
+            }
+            let weak_open = Weak::from_retained(&self.source);
+            let open_book = move |book: &str| {
+                if let Some(cover) = weak_open.load().and_then(|source| source.cover(book)) {
+                    open_book_from_cover(book, &cover);
+                } else {
+                    emit(ShellEvent::OpenBook(book.to_owned()));
+                }
+            };
+            let overview = CollectionOverview::new(collection, books, open_book, manage, mtm);
             overview.set_actions_enabled(matches!(*state.mode.borrow(), ShelfMode::Browse));
-            overview
+            Some(overview)
         });
         if let Some(previous) = state.overview.replace(next) {
             let container = previous.view.superview();
@@ -802,6 +827,21 @@ define_class!(
 );
 
 impl BookSource {
+    fn cover(&self, book: &str) -> Option<Retained<UIView>> {
+        let grid = self.ivars().grid.borrow().load()?;
+        grid.layoutIfNeeded();
+        let index =
+            self.with_books(|books| {
+                self.ivars().rows.borrow().iter().position(
+                    |row| matches!(row, ShelfRow::Book(index) if books[*index].id == book),
+                )
+            })?;
+        let index = NSIndexPath::indexPathForItem_inSection(index as NSInteger, 0);
+        grid.cellForItemAtIndexPath(&index)?
+            .contentView()
+            .viewWithTag(COVER)
+    }
+
     fn context_menu_at(
         &self,
         indexes: &NSArray<NSIndexPath>,
@@ -818,7 +858,7 @@ impl BookSource {
                 false,
                 self.mtm(),
             )),
-            ShelfItem::Collection(..) => None,
+            ShelfItem::Collection(collection, _) => Some(collection_menu(collection, self.mtm())),
         })??;
         let provider = RcBlock::new(move |_: NonNull<NSArray<UIMenuElement>>| {
             Retained::autorelease_ptr(menu.clone())
@@ -1158,6 +1198,21 @@ fn library_menu(shelf: &Shelf, source: &BookSource) -> Retained<UIMenu> {
                 || {
                     if let Some(shelf) = library_shelf() {
                         edit_collection(shelf, None, Vec::new());
+                    }
+                },
+                mtm,
+            )),
+        );
+    } else if let Some(collection) = source.user_collection(shelf) {
+        let id = collection.id;
+        library_actions.insert(
+            0,
+            Retained::into_super(menu_action(
+                &tr("Edit Collection"),
+                "pencil",
+                move || {
+                    if let Some(shelf) = library_shelf() {
+                        edit_collection(shelf, Some(id), Vec::new());
                     }
                 },
                 mtm,
@@ -1731,54 +1786,29 @@ fn fill_collection_cell(
     size: CGSize,
     mtm: MainThreadMarker,
 ) {
-    let (art_size, text_origin, text_width) = match layout {
-        LibraryView::Grid => {
-            let height = size.width * COVER_RATIO;
-            (
-                CGSize::new(size.width, height),
-                CGPoint::new(0.0, height + 5.0),
-                size.width,
-            )
-        }
-        LibraryView::List => {
-            add_list_separator(content, size.width, mtm);
-            let chevron = UIImageView::initWithImage(
-                UIImageView::alloc(mtm),
-                symbol("chevron.forward", 13.0).as_deref(),
-            );
-            unsafe { chevron.setTintColor(Some(&UIColor::tertiaryLabelColor())) };
-            chevron.setContentMode(UIViewContentMode::Center);
-            chevron.setFrame(CGRect::new(
-                CGPoint::new(size.width - 28.0, 23.0),
-                CGSize::new(28.0, 32.0),
-            ));
-            content.addSubview(&chevron);
-            (
-                LIST_THUMBNAIL,
-                CGPoint::new(TEXT_X, 16.0),
-                size.width - TEXT_X - 36.0,
-            )
-        }
+    let art_size = match layout {
+        LibraryView::Grid => CGSize::new(size.width, size.width * COVER_RATIO),
+        LibraryView::List => LIST_THUMBNAIL,
     };
 
     let artwork = UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, art_size));
-    artwork.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
-    artwork
-        .layer()
-        .setCornerRadius((art_size.width * 0.07).clamp(4.0, 12.0));
     let layers = covers.iter().flatten().count().saturating_sub(1) as CGFloat;
-    let card_size = CGSize::new(art_size.width * 0.73, art_size.height * 0.78);
+    let front_scale = if layers == 0.0 { 0.94 } else { 0.84 };
+    let step_x = art_size.width * 0.075;
+    let step_y = art_size.height * 0.065;
+    let total_width = art_size.width * front_scale + layers * step_x;
+    let base_x = match layout {
+        LibraryView::Grid => (art_size.width - total_width) / 2.0,
+        LibraryView::List => 0.0,
+    };
     for (depth, book) in covers.into_iter().enumerate().rev() {
         let Some(book) = book else { continue };
-        let offset = depth as CGFloat - layers / 2.0;
-        let frame = CGRect::new(
-            CGPoint::new(
-                (art_size.width - card_size.width) / 2.0 + offset * art_size.width * 0.085,
-                (art_size.height - card_size.height) / 2.0 - offset * art_size.height * 0.06,
-            ),
-            card_size,
-        );
-        let card = cover_view(book, frame, mtm);
+        let depth = depth as CGFloat;
+        let scale = front_scale - depth * 0.06;
+        let card_size = CGSize::new(art_size.width * scale, art_size.height * scale);
+        let x = base_x + depth * step_x;
+        let y = (art_size.height - depth * step_y - card_size.height).max(0.0);
+        let card = cover_view(book, CGRect::new(CGPoint::new(x, y), card_size), mtm);
         card.setTag(0);
         artwork.addSubview(&card);
     }
@@ -1793,41 +1823,132 @@ fn fill_collection_cell(
         },
         &[collection.count],
     );
-    let title = label(
-        &name,
-        15.0,
-        unsafe { UIFontWeightSemibold },
-        &UIColor::labelColor(),
-        mtm,
-    );
-    title.setFrame(CGRect::new(text_origin, CGSize::new(text_width, 20.0)));
-    title.setIsAccessibilityElement(false, mtm);
-    content.addSubview(&title);
-    let detail = label(
-        &count,
-        12.0,
-        unsafe { UIFontWeightRegular },
-        &UIColor::secondaryLabelColor(),
-        mtm,
-    );
-    detail.setFrame(CGRect::new(
-        CGPoint::new(text_origin.x, text_origin.y + 19.0),
-        CGSize::new(text_width, 16.0),
-    ));
-    detail.setIsAccessibilityElement(false, mtm);
-    content.addSubview(&detail);
+    let more = collection_button(collection, mtm);
+    match layout {
+        LibraryView::Grid => {
+            let caption_y = art_size.height + 8.0;
+            let max_width = (size.width - 40.0).max(0.0);
+            let title = label(
+                &name,
+                15.0,
+                unsafe { UIFontWeightSemibold },
+                &UIColor::labelColor(),
+                mtm,
+            );
+            title.setIsAccessibilityElement(false, mtm);
+            let count_suffix = format!(
+                " · {}",
+                crate::shell::localized_decimal(collection.count as f64, 0, 0)
+            );
+            let detail = label(
+                &count_suffix,
+                14.0,
+                unsafe { UIFontWeightRegular },
+                &UIColor::secondaryLabelColor(),
+                mtm,
+            );
+            detail.setIsAccessibilityElement(false, mtm);
+            let detail_width = detail
+                .intrinsicContentSize()
+                .width
+                .ceil()
+                .min(max_width * 0.4);
+            let title_width = title
+                .intrinsicContentSize()
+                .width
+                .ceil()
+                .min((max_width - detail_width).max(0.0));
+            title.setFrame(CGRect::new(
+                CGPoint::new(0.0, caption_y),
+                CGSize::new(title_width, 24.0),
+            ));
+            detail.setFrame(CGRect::new(
+                CGPoint::new(title_width, caption_y),
+                CGSize::new(detail_width, 24.0),
+            ));
+            content.addSubview(&title);
+            content.addSubview(&detail);
+            more.setFrame(CGRect::new(
+                CGPoint::new(size.width - 36.0, caption_y - 4.0),
+                CGSize::new(36.0, 32.0),
+            ));
+        }
+        LibraryView::List => {
+            let text_width = size.width - TEXT_X - 44.0;
+            let line = |text: &str, font_size: CGFloat, color: &UIColor, center: CGFloat| {
+                let line = label(text, font_size, unsafe { UIFontWeightRegular }, color, mtm);
+                line.setFrame(CGRect::new(
+                    CGPoint::new(TEXT_X, center - 10.0),
+                    CGSize::new(text_width, 20.0),
+                ));
+                line.setIsAccessibilityElement(false, mtm);
+                content.addSubview(&line);
+            };
+            line(&name, 15.0, &UIColor::labelColor(), 22.0);
+            line(&count, 15.0, &UIColor::secondaryLabelColor(), 37.0);
+            let description = collection.description.trim();
+            if !description.is_empty() {
+                line(description, 13.0, &UIColor::tertiaryLabelColor(), 57.0);
+            }
+            more.setFrame(CGRect::new(
+                CGPoint::new(size.width - 36.0, 41.0),
+                CGSize::new(36.0, 32.0),
+            ));
+            add_list_separator(content, size.width, mtm);
+        }
+    }
 
-    let collection = collection.clone();
+    let opened = collection.clone();
     let button = UIButton::new(mtm);
     button.setFrame(CGRect::new(CGPoint::ZERO, size));
     button.setAccessibilityLabel(Some(&NSString::from_str(&name)), mtm);
     button.setAccessibilityValue(Some(&NSString::from_str(&count)), mtm);
     button.addAction_forControlEvents(
-        &action(move || open_collection(&collection), mtm),
+        &action(move || open_collection(&opened), mtm),
         UIControlEvents::PrimaryActionTriggered,
     );
     press_feedback(&button, &artwork);
     content.addSubview(&button);
+    content.addSubview(&more);
+}
+
+fn collection_menu(collection: &Collection, mtm: MainThreadMarker) -> Retained<UIMenu> {
+    let id = collection.id;
+    let edit = menu_action(
+        &tr("Edit Collection"),
+        "pencil",
+        move || {
+            if let Some(shelf) = library_shelf() {
+                edit_collection(shelf, Some(id), Vec::new());
+            }
+        },
+        mtm,
+    );
+    let delete = menu_action(
+        &tr("Delete"),
+        "trash",
+        move || emit(ShellEvent::RemoveCollection(id)),
+        mtm,
+    );
+    delete.setAttributes(UIMenuElementAttributes::Destructive);
+    menu(
+        "",
+        &[
+            Retained::into_super(inline_menu("", &[Retained::into_super(edit)], mtm)),
+            Retained::into_super(inline_menu("", &[Retained::into_super(delete)], mtm)),
+        ],
+        mtm,
+    )
+}
+
+fn collection_button(collection: &Collection, mtm: MainThreadMarker) -> Retained<UIButton> {
+    let configuration = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    configuration.setImage(symbol("ellipsis", 15.0).as_deref());
+    configuration.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
+    let button = UIButton::buttonWithConfiguration_primaryAction(&configuration, None);
+    button.setMenu(Some(&collection_menu(collection, mtm)));
+    button.setShowsMenuAsPrimaryAction(true);
+    button
 }
 
 fn add_list_separator(content: &UIView, width: CGFloat, mtm: MainThreadMarker) {

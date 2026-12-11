@@ -4,35 +4,38 @@ use std::rc::Rc;
 
 use lectio_core::library::{Book, CollectionKind};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_core_foundation::{CGRect, CGSize};
-use objc2_foundation::{NSIndexPath, NSIndexSet, NSInteger, NSString};
+use objc2_foundation::{NSDictionary, NSIndexPath, NSIndexSet, NSInteger, NSString};
 use objc2_ui_kit::{
-    NSIndexPathUIKitAdditions, NSObjectUIAccessibility, UIAccessibilityTraitButton,
-    UIAccessibilityTraitSelected, UIAccessibilityTraitStaticText, UIAlertAction,
-    UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIBarButtonItem,
+    NSFontAttributeName, NSIndexPathUIKitAdditions, NSObjectUIAccessibility,
+    UIAccessibilityTraitButton, UIAccessibilityTraitSelected, UIAccessibilityTraitStaticText,
+    UIAlertAction, UIAlertActionStyle, UIAlertController, UIAlertControllerStyle, UIBarButtonItem,
     UIBarButtonItemStyle, UIColor, UIContentSizeCategoryAdjusting, UIControlEvents, UIFont,
-    UIFontTextStyleBody, UIFontTextStyleCaption1, UILabel, UIListContentConfiguration,
-    UIModalPresentationStyle, UINavigationController, UIReturnKeyType, UIScrollViewDelegate,
-    UIScrollViewKeyboardDismissMode, UISearchBar, UISearchBarStyle, UITableView,
-    UITableViewAutomaticDimension, UITableViewCell, UITableViewCellAccessoryType,
+    UIFontTextStyleBody, UIFontTextStyleCaption1, UIFontWeightBold, UILabel,
+    UIListContentConfiguration, UIModalPresentationStyle, UINavigationController, UIReturnKeyType,
+    UIScrollViewDelegate, UIScrollViewKeyboardDismissMode, UISearchBar, UISearchBarStyle,
+    UITableView, UITableViewAutomaticDimension, UITableViewCell, UITableViewCellAccessoryType,
     UITableViewCellSelectionStyle, UITableViewCellStyle, UITableViewDataSource,
     UITableViewDelegate, UITableViewRowAnimation, UITableViewStyle, UITextField,
     UITextFieldViewMode, UIView, UIViewController,
 };
 
 use crate::localization::tr;
-use crate::native::{action, field_text, set_text_input_trait};
+use crate::native::{action, field_text, serif_font, set_text_input_trait, symbol};
 use crate::shelf::sized_cover;
 use crate::shell::{Shelf, ShellEvent, localized_decimal, localized_fields};
 use crate::store::{activate, vertical};
 use crate::tabs::{emit, top_controller};
 
+const TITLE: f64 = 19.0;
 const BOOK_CELL: &str = "collection-editor-book";
-const BOOK_SECTION: NSInteger = 1;
+const METADATA_SECTION: NSInteger = 0;
+const SEARCH_SECTION: NSInteger = 1;
+const BOOK_SECTION: NSInteger = 2;
 
 struct SearchResults {
     books: Vec<usize>,
@@ -54,7 +57,10 @@ struct EditorState {
     name: Retained<UITextField>,
     description: Retained<UITextField>,
     search: Retained<UITextField>,
-    fields: [Retained<UITableViewCell>; 3],
+    fields: [Retained<UITableViewCell>; 2],
+    search_cell: Retained<UITableViewCell>,
+    books_header: Retained<UIView>,
+    count_label: Retained<UILabel>,
     table: Retained<UITableView>,
     save: Retained<UIBarButtonItem>,
     saving: Cell<bool>,
@@ -140,14 +146,45 @@ pub(crate) fn edit_collection_after_save(
         None,
     );
     save.setStyle(UIBarButtonItemStyle::Prominent);
+    save.setTintColor(Some(&UIColor::labelColor()));
     let table = UITableView::initWithFrame_style(
         UITableView::alloc(mtm),
         CGRect::ZERO,
         UITableViewStyle::InsetGrouped,
     );
+    unsafe { table.setTintColor(Some(&UIColor::labelColor())) };
     table.setKeyboardDismissMode(UIScrollViewKeyboardDismissMode::OnDrag);
     table.setRowHeight(unsafe { UITableViewAutomaticDimension });
     table.setEstimatedRowHeight(52.0);
+
+    let books_header = UIView::new(mtm);
+    let count_label = UILabel::new(mtm);
+    unsafe {
+        count_label.setFont(Some(&UIFont::preferredFontForTextStyle(
+            UIFontTextStyleCaption1,
+        )));
+        count_label.setTextColor(Some(&UIColor::secondaryLabelColor()));
+    }
+    count_label.setAdjustsFontForContentSizeCategory(true);
+    count_label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    books_header.addSubview(&count_label);
+    activate(
+        &[
+            count_label
+                .leadingAnchor()
+                .constraintEqualToAnchor_constant(&books_header.leadingAnchor(), 20.0),
+            count_label
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&books_header.trailingAnchor(), -20.0),
+            count_label
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&books_header.topAnchor(), 6.0),
+            count_label
+                .bottomAnchor()
+                .constraintEqualToAnchor_constant(&books_header.bottomAnchor(), -6.0),
+        ],
+        mtm,
+    );
 
     let editor: Retained<CollectionEditor> = unsafe {
         msg_send![
@@ -160,7 +197,10 @@ pub(crate) fn edit_collection_after_save(
                 name,
                 description,
                 search,
-                fields: [name_cell, description_cell, search_cell],
+                fields: [name_cell, description_cell],
+                search_cell,
+                books_header,
+                count_label,
                 table: table.clone(),
                 save,
                 saving: Cell::new(false),
@@ -268,6 +308,17 @@ pub(crate) fn edit_collection_after_save(
         UINavigationController::alloc(mtm),
         &editor,
     );
+    let bar = navigation.navigationBar();
+    let font = serif_font(TITLE, unsafe { UIFontWeightBold });
+    // SAFETY: 字体属性的值是 UIFont，颜色是系统色。
+    unsafe {
+        bar.setTintColor(Some(&UIColor::labelColor()));
+        let values: [&AnyObject; 1] = [&font];
+        bar.setTitleTextAttributes(Some(&NSDictionary::from_slices(
+            &[NSFontAttributeName],
+            &values,
+        )));
+    }
     navigation.setModalPresentationStyle(UIModalPresentationStyle::PageSheet);
     navigation.setModalInPresentation(true);
     presenter.presentViewController_animated_completion(&navigation, true, None);
@@ -386,25 +437,29 @@ define_class!(
     unsafe impl UITableViewDataSource for CollectionEditor {
         #[unsafe(method(numberOfSectionsInTableView:))]
         fn sections(&self, _table: &UITableView) -> NSInteger {
-            2
+            3
         }
 
         #[unsafe(method(tableView:numberOfRowsInSection:))]
         fn rows(&self, _table: &UITableView, section: NSInteger) -> NSInteger {
-            if section == BOOK_SECTION {
-                let results = self.ivars().results.borrow();
-                (results.books.len().max(1) + usize::from(results.has_bulk_action())) as NSInteger
-            } else {
-                self.ivars().fields.len() as NSInteger
+            match section {
+                METADATA_SECTION => self.ivars().fields.len() as NSInteger,
+                SEARCH_SECTION => NSInteger::from(!self.ivars().shelf.books.is_empty()),
+                BOOK_SECTION => {
+                    let results = self.ivars().results.borrow();
+                    (results.books.len().max(1) + usize::from(results.has_bulk_action()))
+                        as NSInteger
+                }
+                _ => 0,
             }
         }
 
         #[unsafe(method_id(tableView:cellForRowAtIndexPath:))]
         fn cell(&self, table: &UITableView, index: &NSIndexPath) -> Retained<UITableViewCell> {
-            if index.section() == BOOK_SECTION {
-                self.book_cell(table, index)
-            } else {
-                self.ivars().fields[index.row() as usize].clone()
+            match index.section() {
+                METADATA_SECTION => self.ivars().fields[index.row() as usize].clone(),
+                SEARCH_SECTION => self.ivars().search_cell.clone(),
+                _ => self.book_cell(table, index),
             }
         }
     }
@@ -412,6 +467,15 @@ define_class!(
     unsafe impl UIScrollViewDelegate for CollectionEditor {}
 
     unsafe impl UITableViewDelegate for CollectionEditor {
+        #[unsafe(method_id(tableView:viewForHeaderInSection:))]
+        fn header_view(
+            &self,
+            _table: &UITableView,
+            section: NSInteger,
+        ) -> Option<Retained<UIView>> {
+            (section == BOOK_SECTION && !self.ivars().shelf.books.is_empty())
+                .then(|| self.ivars().books_header.clone())
+        }
         #[unsafe(method(tableView:didSelectRowAtIndexPath:))]
         fn select(&self, table: &UITableView, index: &NSIndexPath) {
             table.deselectRowAtIndexPath_animated(index, true);
@@ -512,20 +576,22 @@ impl CollectionEditor {
     fn configure_bulk_action(&self, cell: &UITableViewCell) {
         let mtm = self.mtm();
         let count = localized_decimal(self.ivars().results.borrow().books.len() as f64, 0, 0);
-        let label = if self.all_matches_selected() {
-            "Deselect All {0} Results"
+        let (label, icon) = if self.all_matches_selected() {
+            ("Deselect All {0} Results", "minus.circle")
         } else {
-            "Select All {0} Results"
+            ("Select All {0} Results", "checkmark.circle")
         };
         let content = UIListContentConfiguration::cellConfiguration(mtm);
+        content.setImage(symbol(icon, 0.0).as_deref());
+        content
+            .imageProperties()
+            .setTintColor(Some(&UIColor::secondaryLabelColor()));
         content.setText(Some(&NSString::from_str(&localized_fields(
             label,
             &[&count],
         ))));
         content.textProperties().setNumberOfLines(0);
-        content
-            .textProperties()
-            .setColor(&UIColor::systemBlueColor());
+        content.textProperties().setColor(&UIColor::labelColor());
         cell.setAccessoryType(UITableViewCellAccessoryType::None);
         cell.setAccessibilityTraits(unsafe { UIAccessibilityTraitButton }, mtm);
         cell.setSelectionStyle(UITableViewCellSelectionStyle::Default);
@@ -597,8 +663,9 @@ impl CollectionEditor {
     fn update_count(&self) {
         let count = self.ivars().selected.borrow().len();
         let count = localized_decimal(count as f64, 0, 0);
-        self.navigationItem()
-            .setSubtitle(Some(&NSString::from_str(&localized_fields(
+        self.ivars()
+            .count_label
+            .setText(Some(&NSString::from_str(&localized_fields(
                 "{0} selected",
                 &[&count],
             ))));
