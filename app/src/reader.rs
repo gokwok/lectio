@@ -789,7 +789,7 @@ impl Reader {
 
     fn page_background(&self) -> Rgba {
         if self.comic_page() {
-            rgb(0x101012)
+            rgb(0x000000)
         } else {
             self.theme().background()
         }
@@ -2797,6 +2797,13 @@ impl Reader {
 
     /// Scroll 时的正文：露出来的各页叠在版心里，上下两头朝底色淡出；页眉、页码钉在原处，页码是估算的。
     /// `strength`、`guide` 是 Line Guide 的显现程度和引导位置，和翻页时一样。
+    fn scroll_image_rect(&self, mut rect: Rect, y: f32) -> Rect {
+        rect.y += y;
+        #[cfg(target_os = "ios")]
+        let rect = self.zoom_scroll_rect(rect);
+        rect
+    }
+
     fn scroll_view(
         &self,
         folio: f32,
@@ -2820,13 +2827,23 @@ impl Reader {
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             if page.image_only
                 && let [image] = page.images.as_slice()
-                && let Some(view) =
-                    self.page_images
-                        .strips
-                        .view(image, y - top, self.page_images.get(&image.href))
             {
-                layers.push(view);
-                continue;
+                let mut rect = self.scroll_image_rect(image.rect, y);
+                rect.y -= top;
+                let preview = self.page_images.get(&image.href);
+                if let Some(view) = self
+                    .page_images
+                    .strips
+                    .view(&image.href, rect, preview.clone())
+                {
+                    layers.push(view);
+                    continue;
+                }
+                if let Some(image) = preview {
+                    let paint = vec![Paint::Image { image, rect }];
+                    layers.push(page_view(0.0, 0.0, width, height, paint).into_any_element());
+                    continue;
+                }
             }
             let shown = page
                 .lines
@@ -2998,7 +3015,9 @@ impl Render for Reader {
         #[cfg(target_os = "ios")]
         let turning = self.advance_comic_zoom(now) || turning;
         #[cfg(target_os = "ios")]
-        self.bind_comic_pinch(window, cx);
+        if !self.comic_page() {
+            self.comic_zoom.clear();
+        }
         let faded = self
             .turn
             .faded_from
@@ -3031,7 +3050,7 @@ impl Render for Reader {
             // 录屏第 52、72 秒：设置面板开着时右上角的书签还在。界面栏收着时，有书签的页也留着它，
             // 随这一页滑进来显现（第 92.5 秒）。
             let shown = self.presence(now, FADE, |o| {
-                matches!(o, Overlay::Chrome | Overlay::Settings)
+                o == Overlay::Chrome || (o == Overlay::Settings && !self.comic_page())
             });
             let on_page = if self.overlay == Overlay::None && self.is_bookmarked() {
                 let fade_in = faded.map_or(1.0, |(_, _, started)| {
@@ -3047,6 +3066,7 @@ impl Render for Reader {
                 window.request_animation_frame();
             }
             let bookmark = shown.max(on_page);
+            let native_chrome = self.native_chrome(chrome, bookmark, width, height);
             let update_appearance = || {
                 let status_bar_changed = crate::ios::set_status_bar(
                     self.overlay == Overlay::None,
@@ -3056,11 +3076,7 @@ impl Render for Reader {
                         gpui_ios::StatusBarContentStyle::Dark
                     },
                 );
-                crate::native::chrome(
-                    window,
-                    self.native_chrome(chrome, bookmark, width, height),
-                    status_bar_changed,
-                );
+                crate::native::chrome(window, native_chrome, status_bar_changed);
                 crate::native::listening::sync(self.listening.status(), chrome > 0.0);
                 match self.overlay {
                     Overlay::Contents => crate::native::update_contents(&self.native_contents()),
@@ -3086,7 +3102,7 @@ impl Render for Reader {
                 update_appearance();
             }
             if !appearance_pending {
-                self.sync_comic_strip(chrome);
+                self.sync_comic_strip(chrome, native_chrome.comic.and_then(|comic| comic.position));
             }
             if self.drive_selection(now) {
                 window.request_animation_frame();

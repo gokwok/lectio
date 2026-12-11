@@ -128,6 +128,8 @@ pub enum Event {
     },
     /// 卷页接管触摸时页面上的一次点按，逻辑点。
     PageTap(f32, f32),
+    ComicDrag(gpui::TouchDragEvent),
+    ComicPinch(comic::PinchGesture),
     /// 卷页接管触摸时页面上的长按和按住后的拖动，逻辑点。
     PagePress(Press, f32, f32),
     /// 配音播放条上的关闭、重新生成、删除。
@@ -152,7 +154,7 @@ pub struct Chrome {
     pub close: Bounds<Pixels>,
     pub bookmark: Bounds<Pixels>,
     pub more: Bounds<Pixels>,
-    pub comic_buttons: Option<[Bounds<Pixels>; 2]>,
+    pub comic: Option<comic::Controls>,
     pub scrub: Option<Bounds<Pixels>>,
     pub back: Option<(Bounds<Pixels>, usize)>,
     /// ✕ 和“…”的不透明度。书签另给，设置面板打开时只有它留着。
@@ -273,9 +275,8 @@ struct Views {
     close: Retained<UIButton>,
     bookmark: Retained<UIButton>,
     more: Retained<UIButton>,
-    comic_settings: Retained<UIButton>,
-    comic_pages: Retained<UIButton>,
-    comic_search: Retained<UIButton>,
+    comic_touch: Retained<UIView>,
+    comic_toolbar: comic::Toolbar,
     comic_strip: comic::Strip,
     back: Retained<UIButton>,
     chrome: Option<Chrome>,
@@ -400,17 +401,19 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             views.back.setFrame(frame);
         }
         let (mut revealed, mut held_back) = (status_bar_changed, false);
-        let comic = chrome.comic_buttons.is_some();
-        let [pages, search] = chrome.comic_buttons.unwrap_or([chrome.close; 2]);
-        let comic_opacity = if comic { chrome.opacity } else { 0.0 };
+        let comic = chrome.comic.is_some();
+        views.comic_touch.setHidden(!comic);
+        let bookmark_opacity = if comic {
+            (chrome.bookmark_opacity - chrome.opacity).max(0.0)
+        } else {
+            chrome.bookmark_opacity
+        };
+        views.comic_toolbar.sync(chrome.comic, chrome.opacity);
         let menu_opacity = if comic { 0.0 } else { chrome.opacity };
         for (button, frame, opacity) in [
             (&views.close, chrome.close, chrome.opacity),
-            (&views.bookmark, chrome.bookmark, chrome.bookmark_opacity),
+            (&views.bookmark, chrome.bookmark, bookmark_opacity),
             (&views.more, chrome.more, menu_opacity),
-            (&views.comic_settings, chrome.more, comic_opacity),
-            (&views.comic_pages, pages, comic_opacity),
-            (&views.comic_search, search, comic_opacity),
         ] {
             button.setFrame(cg_rect(frame));
             button.setAlpha(f64::from(opacity));
@@ -426,14 +429,12 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             window.request_animation_frame();
         }
         if previous.is_none_or(|previous| previous.bookmarked != chrome.bookmarked) {
-            highlights::accessibility_label(
-                &views.bookmark,
-                if chrome.bookmarked {
-                    "Remove Bookmark"
-                } else {
-                    "Add Bookmark"
-                },
-            );
+            let title = if chrome.bookmarked {
+                "Remove Bookmark"
+            } else {
+                "Add Bookmark"
+            };
+            highlights::accessibility_label(&views.bookmark, title);
             let image = if chrome.bookmarked {
                 // 录屏第 12 秒的红书签，#F2483B，比 systemRed 暗一点。玻璃按钮不理 baseForegroundColor，
                 // 只能把颜色画进图里。
@@ -449,6 +450,7 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
             views
                 .bookmark
                 .setConfiguration(Some(&glass_configuration(image.as_deref(), mtm)));
+            views.comic_toolbar.set_bookmark(title, image.as_deref());
         }
         if previous.is_none_or(|previous| previous.dark != chrome.dark) {
             let style = interface_style(chrome.dark);
@@ -463,7 +465,7 @@ pub fn chrome(window: &Window, chrome: Chrome, status_bar_changed: bool) {
                 previous.menu != chrome.menu
                     || previous.zoom != chrome.zoom
                     || previous.direction_override != chrome.direction_override
-                    || previous.comic_buttons.is_some()
+                    || previous.comic.is_some()
             })
         {
             let mut page_items: Vec<_> = chrome
@@ -513,16 +515,10 @@ pub fn restore_shell_appearance() {
         let views = slot.as_mut()?;
         views.chrome = None;
         // 按钮浮层一直留在窗口上：关书时不收起，关书过渡和下一次开书的第一帧里都还看得见上一次的 ✕ 和书签。
+        views.comic_touch.setHidden(true);
         views.comic_strip.reset();
-        for button in [
-            &views.close,
-            &views.bookmark,
-            &views.more,
-            &views.back,
-            &views.comic_settings,
-            &views.comic_pages,
-            &views.comic_search,
-        ] {
+        views.comic_toolbar.sync(None, 0.0);
+        for button in [&views.close, &views.bookmark, &views.more, &views.back] {
             button.setAlpha(0.0);
             button.setHidden(true);
         }
@@ -805,16 +801,14 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         UIControlEvents::PrimaryActionTriggered,
     );
     let bookmark = glass_button("bookmark");
-    bookmark.addAction_forControlEvents(
-        &action(
-            || {
-                light_impact();
-                emit(Event::ToggleBookmark);
-            },
-            mtm,
-        ),
-        UIControlEvents::PrimaryActionTriggered,
+    let toggle_bookmark = action(
+        || {
+            light_impact();
+            emit(Event::ToggleBookmark);
+        },
+        mtm,
     );
+    bookmark.addAction_forControlEvents(&toggle_bookmark, UIControlEvents::PrimaryActionTriggered);
     let more = glass_button("ellipsis");
     highlights::accessibility_label(&more, "Menu");
     more.setShowsMenuAsPrimaryAction(true);
@@ -824,30 +818,10 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         &glass_configuration(None, mtm),
         Some(&action(|| emit(Event::ReturnFromJump), mtm)),
     );
-    let comic_settings = glass_button("slider.horizontal.3");
-    let comic_pages = glass_button("square.grid.2x2");
-    let comic_search = glass_button("magnifyingglass");
-    for (button, name, event) in [
-        (&comic_settings, "Reading Settings", Event::OpenSettings),
-        (&comic_pages, "Pages", Event::OpenContents),
-        (&comic_search, "Search Book", Event::OpenSearch),
-    ] {
-        highlights::accessibility_label(button, name);
-        button.addAction_forControlEvents(
-            &action(move || emit(event.clone()), mtm),
-            UIControlEvents::PrimaryActionTriggered,
-        );
-    }
+    let comic_touch = comic::touch_view(&overlay, mtm);
+    let comic_toolbar = comic::Toolbar::new(&overlay, &toggle_bookmark, mtm);
     let comic_strip = comic::Strip::new(&overlay, mtm);
-    for button in [
-        &close,
-        &bookmark,
-        &more,
-        &back,
-        &comic_settings,
-        &comic_pages,
-        &comic_search,
-    ] {
+    for button in [&close, &bookmark, &more, &back] {
         button.setHidden(true);
         overlay.addSubview(button);
     }
@@ -861,9 +835,8 @@ fn attach(window: &Window, mtm: MainThreadMarker) -> Option<Views> {
         close,
         bookmark,
         more,
-        comic_settings,
-        comic_pages,
-        comic_search,
+        comic_touch,
+        comic_toolbar,
         comic_strip,
         back,
         chrome: None,

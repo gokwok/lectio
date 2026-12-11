@@ -70,7 +70,14 @@ impl Reader {
                 && (rect.y + dy..rect.y + dy + rect.height).contains(&y))
             .then_some(at)
         });
-        at.is_some_and(|at| self.open_image_zoom(at))
+        let Some(at) = at else {
+            return false;
+        };
+        if self.scrolling || !self.comic_page() {
+            return self.open_image_zoom(at);
+        }
+        self.zoom_comic_at(gpui::point(x, y));
+        true
     }
 
     fn zoom_pages(&self) -> [Option<ZoomPage>; 2] {
@@ -121,9 +128,6 @@ impl Reader {
     }
 
     fn open_image_zoom(&mut self, at: Position) -> bool {
-        if self.zoom_comic_at(at) {
-            return true;
-        }
         let Some(image) = self.page(at).and_then(Self::zoom_image) else {
             return false;
         };
@@ -149,20 +153,22 @@ impl Reader {
     }
 
     fn scrub_bounds(&self) -> Option<Bounds<Pixels>> {
-        (self.overlay == super::Overlay::Chrome
-            && self.shown_generation == self.generation
-            && self.total_pages().is_some_and(|total| total > 1))
-        .then(|| {
-            #[cfg(target_os = "ios")]
-            if self.comic_page() {
-                return self.comic_strip_bounds();
-            }
-            let (start, end) = self.progress_track();
-            bounds(
-                point(px(start), px(self.page_height - 956.0 + PROGRESS_Y - 22.0)),
-                size(px(end - start), px(44.0)),
-            )
-        })
+        if self.overlay != super::Overlay::Chrome || self.shown_generation != self.generation {
+            return None;
+        }
+        let total = self.total_pages()?;
+        if total < 2 {
+            return None;
+        }
+        #[cfg(target_os = "ios")]
+        if self.comic_page() {
+            return Some(self.comic_strip_layout(total).0.dilate(px(8.0)));
+        }
+        let (start, end) = self.progress_track();
+        Some(bounds(
+            point(px(start), px(self.page_height - 956.0 + PROGRESS_Y - 22.0)),
+            size(px(end - start), px(44.0)),
+        ))
     }
 
     pub(super) fn scrub_touch(&mut self, event: &TouchDragEvent, cx: &mut Context<Self>) -> bool {
@@ -179,6 +185,7 @@ impl Reader {
                 crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
                 self.clear_selection();
                 self.clear_queued_curls();
+                self.comic_zoom.clear();
             }
             self.scroll.velocity = 0.0;
         } else if self.scrub_page.is_none() {
@@ -193,14 +200,16 @@ impl Reader {
             self.scrub_page = None;
             return true;
         };
-        let comic = cfg!(target_os = "ios") && self.comic_page();
         let (start, end) = self.progress_track();
         let (center_start, center_travel) =
             (start + PROGRESS_HEIGHT / 2.0, end - start - PROGRESS_HEIGHT);
         #[cfg(target_os = "ios")]
-        let (center_start, center_travel) = if comic {
-            let bounds = self.comic_strip_bounds();
-            (f32::from(bounds.origin.x), f32::from(bounds.size.width))
+        let (center_start, center_travel) = if self.comic_page() {
+            let (bounds, inset) = self.comic_strip_layout(total);
+            (
+                f32::from(bounds.origin.x) + inset,
+                f32::from(bounds.size.width) - 2.0 * inset,
+            )
         } else {
             (center_start, center_travel)
         };
@@ -211,17 +220,20 @@ impl Reader {
         } else {
             1.0 - fraction
         };
-        let page = if comic {
-            ((fraction * total as f32) as usize).min(total - 1)
-        } else {
-            (fraction * (total - 1) as f32).round() as usize
-        };
+        let page = (fraction * (total - 1) as f32).round() as usize;
         if event.phase != TouchPhase::Ended {
             self.scrub_page = Some(page + 1);
             return true;
         }
 
         self.scrub_page = None;
+        #[cfg(target_os = "ios")]
+        if self.comic_page() {
+            self.set_overlay(Overlay::None);
+            if self.page_number(self.reading_at()) == Some(page + 1) {
+                return true;
+            }
+        }
         let mut index = page;
         for (spine_index, starts) in self.folios.iter().enumerate() {
             let Some(starts) = starts else { break };
@@ -233,9 +245,6 @@ impl Reader {
                     },
                     cx,
                 );
-                if comic {
-                    self.set_overlay(super::Overlay::None);
-                }
                 break;
             }
             index -= starts.len();
@@ -610,6 +619,8 @@ impl Reader {
             Event::CurlBegan => self.curl_began(),
             Event::CurlEnded { forward, completed } => self.curl_ended(forward, completed),
             Event::PageTap(x, y) => self.tap(x, y, cx),
+            Event::ComicDrag(event) => return self.touch(&event, cx),
+            Event::ComicPinch(gesture) => self.pinch_comic(gesture),
             Event::PagePress(press, x, y) => self.long_press(press, gpui::point(px(x), px(y))),
             Event::Dubbing(command) => self.dubbing_command(command, cx),
             Event::Listening(command) => self.listening_command(command, cx),
@@ -743,8 +754,9 @@ impl Reader {
         let safe = self.layout_key.as_ref().map(|key| key.safe);
         let left = safe.map_or(0.0, |safe| f32::from(safe.left)) + BUTTON_CENTER_X;
         let right = width - (safe.map_or(0.0, |safe| f32::from(safe.right)) + BUTTON_CENTER_X);
-        let header = safe.map_or(HEADER_Y, |safe| (f32::from(safe.top) + 27.0).max(42.0));
-        let strip = self.comic_strip_bounds();
+        let header = safe.map_or(HEADER_Y, |safe| {
+            (f32::from(safe.top) + BUTTON / 2.0).max(42.0)
+        });
         crate::native::Chrome {
             close: if comic {
                 circle(left, header, BUTTON)
@@ -756,20 +768,29 @@ impl Reader {
             } else {
                 circle(width - BUTTON_CENTER_X, HEADER_Y, BUTTON)
             },
-            more: if comic {
-                circle(right - 104.0, header, BUTTON)
-            } else {
-                circle(
-                    width - 440.0 + MORE_CENTER.0,
-                    height - 956.0 + MORE_CENTER.1,
-                    MORE_BUTTON,
-                )
-            },
-            comic_buttons: comic.then(|| {
-                [
-                    circle(left + 52.0, header, BUTTON),
-                    circle(right - 52.0, header, BUTTON),
-                ]
+            more: circle(
+                width - 440.0 + MORE_CENTER.0,
+                height - 956.0 + MORE_CENTER.1,
+                MORE_BUTTON,
+            ),
+            comic: comic.then(|| {
+                let tool_width = ((right - left - 66.0) / 3.0).clamp(BUTTON, 52.0);
+                let position = if controls > 0.0 && self.shown_generation == self.generation {
+                    self.page_number(self.reading_at()).zip(self.total_pages())
+                } else {
+                    None
+                };
+                native::comic::Controls {
+                    pages: circle(left + 56.0, header, BUTTON),
+                    tools: bounds(
+                        point(
+                            px(right + BUTTON / 2.0 - 3.0 * tool_width),
+                            px(header - BUTTON / 2.0),
+                        ),
+                        size(px(3.0 * tool_width), px(BUTTON)),
+                    ),
+                    position,
+                }
             }),
             scrub: self.scrub_bounds(),
             back: self
@@ -778,13 +799,15 @@ impl Reader {
                 .filter(|_| {
                     !self.overlay.is_sheet()
                         && !self.curl_in_flight()
-                        && (!comic || self.overlay == Overlay::Chrome)
+                        && (!comic
+                            || (self.overlay == Overlay::Chrome && self.scrub_page.is_none()))
                 })
                 .and_then(|(locator, _)| {
                     let page = self.page_number(*locator)?;
                     let frame = if comic {
+                        let strip = self.comic_strip_layout(self.total_pages()?).0;
                         bounds(
-                            point(strip.origin.x, strip.origin.y - px(46.0)),
+                            point(px(left - BUTTON / 2.0), strip.origin.y - px(46.0)),
                             size(px(160.0), px(38.0)),
                         )
                     } else {

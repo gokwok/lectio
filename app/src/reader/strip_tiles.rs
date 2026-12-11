@@ -10,7 +10,7 @@ use gpui::{
     Window, canvas, point, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
-use lectio_core::typeset::PageImage;
+use lectio_core::typeset::Rect;
 use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 
@@ -48,15 +48,14 @@ impl StripTiles {
 
     pub(in crate::reader) fn view(
         &self,
-        image: &PageImage,
-        y: f32,
+        href: &str,
+        rect: Rect,
         preview: Option<Arc<RenderImage>>,
     ) -> Option<AnyElement> {
         let mut bands = Vec::new();
-        let rect = image.rect;
         for tile in self.wanted[..self.visible]
             .iter()
-            .filter(|t| t.strip.href == image.href)
+            .filter(|t| t.strip.href == href)
         {
             let clip_top =
                 rect.height * (f64::from(tile.index) / f64::from(tile.strip.bands)) as f32;
@@ -116,7 +115,7 @@ impl StripTiles {
             )
             .absolute()
             .left(px(rect.x))
-            .top(px(y + rect.y))
+            .top(px(rect.y))
             .w(px(rect.width))
             .h(px(rect.height))
             .into_any_element(),
@@ -148,8 +147,9 @@ impl Reader {
                         as u32,
                     bands: (2.0 * rect.height / rect.width).ceil().max(1.0) as u32,
                 };
+                let rect = self.scroll_image_rect(rect, y);
                 let visible = |screen_y: f32| {
-                    ((screen_y - y - rect.y) / rect.height).clamp(0.0, 1.0) * strip.bands as f32
+                    ((screen_y - rect.y) / rect.height).clamp(0.0, 1.0) * strip.bands as f32
                 };
                 let first = visible(0.0).floor() as u32;
                 let end = (visible(self.page_height).ceil() as u32).min(strip.bands);

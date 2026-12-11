@@ -38,6 +38,7 @@ objc2-ui-kit = { workspace = true, features = [
     "UIBarButtonItem",
     "UIBarItem",
     "UIEditMenuInteraction",
+    "UIEvent",
     "UIImagePickerController",
     "UIInteraction",
     "UIBarCommon",
@@ -48,7 +49,6 @@ objc2-ui-kit = { workspace = true, features = [
     "UINavigationController",
     "UINavigationItem",
     "UIPageViewController",
-    "UIPinchGestureRecognizer",
     "UIRefreshControl",
     "UISearchBar",
     "UISearchController",
@@ -56,10 +56,11 @@ objc2-ui-kit = { workspace = true, features = [
     "UISelectionFeedbackGenerator",
     "UIStackView",
     "UITextLoupeSession",
+    "UITouch",
     "UIViewControllerTransition",
     "UIZoomTransitionOptions",
 ] }
-objc2-foundation = { workspace = true, features = ["NSBundle", "NSCache", "NSData", "NSKeyValueCoding", "NSObjCRuntime", "NSRunLoop", "NSUserDefaults", "NSValue"] }
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSCache", "NSData", "NSKeyValueCoding", "NSObjCRuntime", "NSRunLoop", "NSSet", "NSUserDefaults", "NSValue"] }
 objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
 objc2-quartz-core = { workspace = true, features = [
     "CABase", "CADisplayLink", "CAFrameRateRange", "CAGradientLayer", "CAMediaTiming",

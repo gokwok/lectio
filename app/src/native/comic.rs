@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, MainThreadBound};
+use gpui::{Bounds, Pixels, Point, TouchDragEvent, TouchPhase, point, px};
 use lectio_core::epub::{Epub, PageDirection};
 use lectio_core::flow::Locator;
 use lectio_core::library::PageTurn;
@@ -13,30 +14,304 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::{CFData, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSArray, NSCache, NSIndexPath, NSInteger, NSString};
+use objc2_foundation::{NSArray, NSCache, NSIndexPath, NSInteger, NSSet, NSString};
 use objc2_ui_kit::{
     NSIndexPathUIKitAdditions, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityTraitButton, UIAccessibilityTraitSelected, UIButton, UIButtonConfiguration,
-    UICollectionView, UICollectionViewCell, UICollectionViewDataSource, UICollectionViewDelegate,
-    UICollectionViewFlowLayout, UICollectionViewScrollPosition, UIColor, UIContentUnavailableView,
-    UIControlEvents, UIEdgeInsets, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
-    UIImage, UIImageView, UIModalPresentationStyle, UIScrollViewContentInsetAdjustmentBehavior,
-    UIScrollViewDelegate, UISegmentedControl, UISemanticContentAttribute,
-    UISheetPresentationControllerDetent, UISwitch, UIView, UIViewAutoresizing, UIViewContentMode,
-    UIViewController,
+    UIAccessibilityTraitButton, UIAccessibilityTraitSelected, UIAction, UIButton,
+    UIButtonConfiguration, UICollectionView, UICollectionViewCell, UICollectionViewDataSource,
+    UICollectionViewDelegate, UICollectionViewFlowLayout, UICollectionViewScrollPosition, UIColor,
+    UIContentUnavailableView, UIControlEvents, UICornerConfiguration, UIEdgeInsets, UIEvent,
+    UIFont, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold, UIGlassEffect,
+    UIGlassEffectStyle, UIImage, UIImageView, UILabel, UIModalPresentationStyle,
+    UIScrollViewContentInsetAdjustmentBehavior, UIScrollViewDelegate, UISegmentedControl,
+    UISemanticContentAttribute, UISheetPresentationControllerDetent, UISwitch, UITouch, UIView,
+    UIViewAutoresizing, UIViewContentMode, UIViewController, UIVisualEffectView,
 };
 
 use super::{
-    BUTTON_SYMBOL, Event, SHEET, SheetContent, action, brightness_slider, direction_menu, emit,
-    empty_state, glass_configuration, highlights, label, present, root_controller,
+    BUTTON_SYMBOL, Event, SHEET, SheetContent, action, brightness_slider, cg_rect, direction_menu,
+    emit, empty_state, glass_configuration, highlights, label, present, root_controller,
     set_sheet_appearance, symbol,
 };
 use crate::localization::{tr, tr_numbers};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PinchGesture {
+    Started(Point<f32>),
+    Moved { center: Point<f32>, factor: f32 },
+    Ended,
+    Cancelled,
+}
+
+// GPUI 的拖动事件只保留第一根手指，漫画要在同一层决定翻页还是缩放。
+#[derive(Clone, Copy)]
+enum Contact {
+    Drag(Point<Pixels>),
+    Pinch(f32),
+}
+
+define_class!(
+    #[unsafe(super(UIView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LectioComicTouchView"]
+    #[ivars = Cell<Option<Contact>>]
+    struct TouchView;
+
+    impl TouchView {
+        #[unsafe(method(touchesBegan:withEvent:))]
+        fn began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            self.update(touches, event, TouchPhase::Started);
+        }
+
+        #[unsafe(method(touchesMoved:withEvent:))]
+        fn moved(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            self.update(touches, event, TouchPhase::Moved);
+        }
+
+        #[unsafe(method(touchesEnded:withEvent:))]
+        fn ended(&self, touches: &NSSet<UITouch>, _event: &UIEvent) {
+            self.finish(touches, TouchPhase::Ended);
+        }
+
+        #[unsafe(method(touchesCancelled:withEvent:))]
+        fn cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            self.finish(touches, TouchPhase::Cancelled);
+        }
+    }
+);
+
+impl TouchView {
+    fn update(&self, touches: &NSSet<UITouch>, event: &UIEvent, phase: TouchPhase) {
+        let contacts = event.touchesForView(self);
+        let contacts = contacts.as_deref().unwrap_or(touches);
+        if contacts.count() > 2 {
+            self.finish(touches, TouchPhase::Cancelled);
+            return;
+        }
+        let mut points = contacts.iter().map(|touch| {
+            let p = touch.locationInView(Some(self));
+            point(p.x as f32, p.y as f32)
+        });
+        let Some(a) = points.next() else { return };
+        if let Some(b) = points.next() {
+            let distance = (b.x - a.x).hypot(b.y - a.y);
+            let center = (a + b) * 0.5;
+            if let Some(Contact::Pinch(start)) = self.ivars().get() {
+                emit(Event::ComicPinch(PinchGesture::Moved {
+                    center,
+                    factor: distance / start,
+                }));
+            } else if phase == TouchPhase::Started {
+                self.ivars().set(Some(Contact::Pinch(distance.max(1.0))));
+                emit(Event::ComicPinch(PinchGesture::Started(center)));
+            }
+            return;
+        }
+        let position = point(px(a.x), px(a.y));
+        if phase == TouchPhase::Started {
+            self.ivars().set(Some(Contact::Drag(position)));
+        }
+        if let Some(Contact::Drag(start_position)) = self.ivars().get() {
+            emit(Event::ComicDrag(TouchDragEvent {
+                phase,
+                start_position,
+                position,
+            }));
+        }
+    }
+
+    fn finish(&self, touches: &NSSet<UITouch>, phase: TouchPhase) {
+        // 捏合时先松开一指就结束，余下的手指不能触发点按或翻页。
+        match self.ivars().take() {
+            Some(Contact::Drag(start_position)) => {
+                let Some(touch) = touches.anyObject() else {
+                    return;
+                };
+                let p = touch.locationInView(Some(self));
+                emit(Event::ComicDrag(TouchDragEvent {
+                    phase,
+                    start_position,
+                    position: point(px(p.x as f32), px(p.y as f32)),
+                }));
+            }
+            Some(Contact::Pinch(_)) => emit(Event::ComicPinch(if phase == TouchPhase::Ended {
+                PinchGesture::Ended
+            } else {
+                PinchGesture::Cancelled
+            })),
+            None => {}
+        }
+    }
+}
+
+pub(super) fn touch_view(overlay: &UIView, mtm: MainThreadMarker) -> Retained<UIView> {
+    let view = TouchView::alloc(mtm).set_ivars(Cell::new(None));
+    let view: Retained<TouchView> =
+        unsafe { msg_send![super(view), initWithFrame: overlay.bounds()] };
+    view.setAutoresizingMask(
+        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+    );
+    view.setMultipleTouchEnabled(true);
+    view.setHidden(true);
+    overlay.addSubview(&view);
+    Retained::into_super(view)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Controls {
+    pub pages: Bounds<Pixels>,
+    pub tools: Bounds<Pixels>,
+    pub position: Option<(usize, usize)>,
+}
+
+fn glass_capsule(mtm: MainThreadMarker) -> Retained<UIVisualEffectView> {
+    let view = UIVisualEffectView::initWithEffect(
+        UIVisualEffectView::alloc(mtm),
+        Some(&UIGlassEffect::effectWithStyle(
+            UIGlassEffectStyle::Regular,
+            mtm,
+        )),
+    );
+    view.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+    view
+}
+
+fn tool_icon(image: Option<&UIImage>, mtm: MainThreadMarker) -> Retained<UIButtonConfiguration> {
+    let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    config.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    config.setImage(image);
+    config.setContentInsets(objc2_ui_kit::NSDirectionalEdgeInsets {
+        top: 0.0,
+        leading: 0.0,
+        bottom: 0.0,
+        trailing: 0.0,
+    });
+    config
+}
+
+pub(super) struct Toolbar {
+    pages: Retained<UIButton>,
+    tools: Retained<UIVisualEffectView>,
+    settings: Retained<UIButton>,
+    search: Retained<UIButton>,
+    bookmark: Retained<UIButton>,
+    position: Retained<UILabel>,
+    shown: Cell<Option<Controls>>,
+}
+
+impl Toolbar {
+    pub(super) fn new(overlay: &UIView, toggle: &UIAction, mtm: MainThreadMarker) -> Self {
+        let pages = UIButton::buttonWithConfiguration_primaryAction(
+            &glass_configuration(symbol("square.grid.2x2", BUTTON_SYMBOL).as_deref(), mtm),
+            Some(&action(|| emit(Event::OpenContents), mtm)),
+        );
+        highlights::accessibility_label(&pages, "Pages");
+        let tools = glass_capsule(mtm);
+        let button = |icon, command: &UIAction| {
+            let button = UIButton::buttonWithConfiguration_primaryAction(
+                &tool_icon(symbol(icon, BUTTON_SYMBOL).as_deref(), mtm),
+                Some(command),
+            );
+            tools.contentView().addSubview(&button);
+            button
+        };
+        let settings = button(
+            "slider.horizontal.3",
+            &action(|| emit(Event::OpenSettings), mtm),
+        );
+        let search = button("magnifyingglass", &action(|| emit(Event::OpenSearch), mtm));
+        let bookmark = button("bookmark", toggle);
+        highlights::accessibility_label(&settings, "Reading Settings");
+        highlights::accessibility_label(&search, "Search Book");
+
+        let position = UILabel::new(mtm);
+        unsafe {
+            position.setFont(Some(&UIFont::monospacedDigitSystemFontOfSize_weight(
+                14.0,
+                UIFontWeightSemibold,
+            )));
+            position.setTextColor(Some(&UIColor::whiteColor()));
+        }
+        position.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.12, 0.77)));
+        position.setCornerConfiguration(&UICornerConfiguration::capsuleConfiguration());
+        position.setClipsToBounds(true);
+        position.setTextAlignment(NSTextAlignment::Center);
+        position.setUserInteractionEnabled(false);
+        for view in [&*pages as &UIView, &*tools, &*position] {
+            view.setHidden(true);
+            overlay.addSubview(view);
+        }
+        Self {
+            pages,
+            tools,
+            settings,
+            search,
+            bookmark,
+            position,
+            shown: Cell::new(None),
+        }
+    }
+
+    pub(super) fn set_bookmark(&self, title: &str, image: Option<&UIImage>) {
+        highlights::accessibility_label(&self.bookmark, title);
+        self.bookmark
+            .setConfiguration(Some(&tool_icon(image, self.bookmark.mtm())));
+    }
+
+    pub(super) fn sync(&self, controls: Option<Controls>, opacity: f32) {
+        let Some(controls) = controls.filter(|_| opacity > 0.0) else {
+            if self.shown.take().is_some() {
+                self.pages.setHidden(true);
+                self.tools.setHidden(true);
+                self.position.setHidden(true);
+            }
+            return;
+        };
+        if self.shown.replace(Some(controls)) != Some(controls) {
+            self.pages.setFrame(cg_rect(controls.pages));
+            let frame = cg_rect(controls.tools);
+            self.tools.setFrame(frame);
+            let width = frame.size.width / 3.0;
+            for (i, button) in [&self.settings, &self.search, &self.bookmark]
+                .iter()
+                .enumerate()
+            {
+                button.setFrame(rect(i as f64 * width, 0.0, width, frame.size.height));
+            }
+            self.pages.setHidden(false);
+            self.tools.setHidden(false);
+            self.position.setHidden(controls.position.is_none());
+            if let Some((current, total)) = controls.position {
+                self.position.setText(Some(&NSString::from_str(&tr_numbers(
+                    "{0} of {1}",
+                    &[current, total],
+                ))));
+                self.position.setAccessibilityLabel(
+                    Some(&NSString::from_str(&tr_numbers(
+                        "Page {0} of {1}",
+                        &[current, total],
+                    ))),
+                    self.position.mtm(),
+                );
+                let width = (self.position.intrinsicContentSize().width + 22.0).ceil();
+                self.position.setFrame(rect(
+                    frame.origin.x + frame.size.width - width,
+                    frame.origin.y + frame.size.height + 5.0,
+                    width,
+                    24.0,
+                ));
+            }
+        }
+        for view in [&*self.pages as &UIView, &*self.tools, &*self.position] {
+            view.setAlpha(f64::from(opacity));
+        }
+    }
+}
+
 pub(crate) struct ComicPage {
     pub locator: Locator,
     pub href: Option<String>,
+    pub aspect: f64,
 }
 
 pub(crate) struct Thumbnails {
@@ -544,9 +819,10 @@ pub(crate) fn open(
 }
 
 pub(super) struct Strip {
-    bar: Retained<UIView>,
+    bar: Retained<UIVisualEffectView>,
     pages: Retained<UIView>,
     marker: Retained<UIView>,
+    marked_page: Cell<Option<usize>>,
     preview: Retained<UIView>,
     shown: RefCell<Option<StripPages>>,
     preview_page: Cell<Option<usize>>,
@@ -566,28 +842,29 @@ pub(crate) struct StripState<'a> {
     pub preview: Option<usize>,
     pub rtl: bool,
     pub frame: CGRect,
+    pub inset: f64,
     pub opacity: f32,
 }
 
 impl Strip {
     pub(super) fn new(overlay: &UIView, mtm: MainThreadMarker) -> Self {
-        let bar = UIView::new(mtm);
+        let bar = glass_capsule(mtm);
+        bar.setUserInteractionEnabled(false);
         let pages = UIView::new(mtm);
         let marker = UIView::new(mtm);
         let preview = UIView::new(mtm);
-        for (view, radius) in [(&bar, 12.0), (&marker, 4.0), (&preview, 12.0)] {
-            view.layer().setCornerRadius(radius);
-            view.setUserInteractionEnabled(false);
-        }
-        bar.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.14, 0.94)));
-        outline(&bar, &UIColor::colorWithWhite_alpha(1.0, 0.13), 1.0);
-        bar.addSubview(&pages);
-        marker.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(1.0, 0.14)));
-        outline(&marker, &UIColor::colorWithWhite_alpha(1.0, 0.88), 1.5);
-        bar.addSubview(&marker);
+        bar.contentView().addSubview(&pages);
+        marker.layer().setCornerRadius(3.0);
+        marker.layer().setShadowOpacity(0.45);
+        marker.layer().setShadowRadius(3.0);
+        marker.layer().setShadowOffset(CGSize::new(0.0, 1.0));
+        marker.setBackgroundColor(Some(&UIColor::whiteColor()));
+        bar.contentView().addSubview(&marker);
+        preview.layer().setCornerRadius(12.0);
+        preview.setUserInteractionEnabled(false);
         preview.setBackgroundColor(Some(&UIColor::colorWithWhite_alpha(0.12, 0.98)));
         outline(&preview, &UIColor::colorWithWhite_alpha(1.0, 0.16), 1.0);
-        for view in [&bar, &preview] {
+        for view in [&*bar as &UIView, &*preview] {
             view.setHidden(true);
             overlay.addSubview(view);
         }
@@ -595,6 +872,7 @@ impl Strip {
             bar,
             pages,
             marker,
+            marked_page: Cell::new(None),
             preview,
             shown: RefCell::new(None),
             preview_page: Cell::new(None),
@@ -604,14 +882,16 @@ impl Strip {
     pub(super) fn reset(&self) {
         self.sync(None);
         self.shown.borrow_mut().take();
-        for child in self.pages.subviews() {
-            child.removeFromSuperview();
+        self.marked_page.set(None);
+        for container in [&self.pages, &self.marker] {
+            for child in container.subviews() {
+                child.removeFromSuperview();
+            }
         }
     }
 
     pub(super) fn sync(&self, state: Option<StripState<'_>>) {
-        let Some(state) = state.filter(|state| !state.pages.is_empty() && state.opacity > 0.0)
-        else {
+        let Some(state) = state.filter(|state| state.pages.len() > 1 && state.opacity > 0.0) else {
             if !self.bar.isHidden() {
                 self.bar.setHidden(true);
                 self.preview.setHidden(true);
@@ -627,6 +907,7 @@ impl Strip {
             preview,
             rtl,
             frame,
+            inset,
             opacity,
         } = state;
         let width = frame.size.width;
@@ -642,26 +923,27 @@ impl Strip {
                 || shown.rtl != rtl
         });
         let count = pages.len();
+        let track = width - 2.0 * inset;
         if changed {
             self.pages.setFrame(rect(0.0, 0.0, width, height));
             for child in self.pages.subviews() {
                 child.removeFromSuperview();
             }
-            let samples = count.min((width / 12.0).floor().clamp(1.0, 30.0) as usize);
-            let slot = width / samples as f64;
-            let thumb_width = (slot - 4.0).clamp(1.0, height * 0.7);
+            let samples = count.min((track / 16.0).round().max(1.0) as usize + 1);
+            let slot = track / (samples - 1) as f64;
+            let thumb_width = (slot - 1.0).clamp(1.0, 18.0);
             for sample in 0..samples {
-                let mut index = (sample * (count - 1) + (samples - 1) / 2) / (samples - 1).max(1);
+                let mut index = (sample * (count - 1) + (samples - 1) / 2) / (samples - 1);
                 if rtl {
                     index = count - 1 - index;
                 }
-                let thumb = image_tile(2.0, mtm);
-                thumb.setContentMode(UIViewContentMode::ScaleAspectFill);
+                let thumb = image_tile(1.0, mtm);
+                thumb.setBackgroundColor(Some(&UIColor::clearColor()));
                 thumb.setFrame(rect(
-                    (sample as f64 + 0.5) * slot - thumb_width / 2.0,
-                    6.0,
+                    inset + sample as f64 * slot - thumb_width / 2.0,
+                    (height - 23.0) / 2.0,
                     thumb_width,
-                    (height - 12.0).max(1.0),
+                    23.0,
                 ));
                 self.pages.addSubview(&thumb);
                 thumbnails.show(pages[index].href.as_deref(), &thumb, false);
@@ -672,26 +954,41 @@ impl Strip {
                 height,
                 rtl,
             });
+            self.marked_page.set(None);
             self.clear_preview();
         }
 
         let number = preview.unwrap_or(current).min(count - 1);
+        let page = &pages[number];
+        let aspect = page.aspect.clamp(0.5, 2.25);
         let slot = if rtl { count - 1 - number } else { number };
-        let fraction = (slot as f64 + 0.5) / count as f64;
-        let marker_width = (width / count as f64).clamp(10.0, height * 0.7 + 6.0);
-        let marker_x = (fraction * width - marker_width / 2.0)
-            .clamp(2.0, (width - marker_width - 2.0).max(2.0));
-        self.marker
-            .setFrame(rect(marker_x, 3.0, marker_width, (height - 6.0).max(1.0)));
+        let x = inset + track * slot as f64 / (count - 1) as f64;
+        if self.marked_page.replace(Some(number)) != Some(number) {
+            for child in self.marker.subviews() {
+                child.removeFromSuperview();
+            }
+            let h = (40.0 / aspect).min(32.0);
+            let w = h * aspect;
+            self.marker.setFrame(rect(
+                x - (w + 3.0) / 2.0,
+                (height - h - 3.0) / 2.0,
+                w + 3.0,
+                h + 3.0,
+            ));
+            let thumb = image_tile(1.5, mtm);
+            thumb.setFrame(rect(1.5, 1.5, w, h));
+            self.marker.addSubview(&thumb);
+            thumbnails.show(page.href.as_deref(), &thumb, true);
+        }
 
         self.preview.setHidden(preview.is_none());
         if preview.is_none() {
             self.clear_preview();
             return;
         }
-        let w = width.min(112.0);
-        let h = 158.0;
-        let preview_x = (fraction * width - w / 2.0).clamp(0.0, width - w);
+        let w = width.min((126.0 * aspect).clamp(82.0, 162.0) + 12.0);
+        let h = ((w - 12.0).max(1.0) / aspect).min(146.0) + 32.0;
+        let preview_x = (x - w / 2.0).clamp(0.0, width - w);
         self.preview.setFrame(rect(
             frame.origin.x + preview_x,
             frame.origin.y - h - 10.0,
@@ -706,7 +1003,7 @@ impl Strip {
             let art = image_tile(6.0, mtm);
             art.setFrame(rect(6.0, 6.0, (w - 12.0).max(1.0), h - 32.0));
             self.preview.addSubview(&art);
-            thumbnails.show(pages[number].href.as_deref(), &art, true);
+            thumbnails.show(page.href.as_deref(), &art, true);
 
             let position = label(
                 &tr_numbers("{0} of {1}", &[number + 1, count]),
@@ -748,7 +1045,7 @@ pub(crate) fn open_settings(scrolling: bool, direction: Option<PageDirection>) -
         return false;
     };
     let width = root_view.bounds().size.width;
-    let height = 238.0;
+    let height = 216.0;
     view.setFrame(rect(0.0, 0.0, width, height));
     set_sheet_appearance(&controller, true);
 
@@ -768,9 +1065,18 @@ pub(crate) fn open_settings(scrolling: bool, direction: Option<PageDirection>) -
         &UIColor::labelColor(),
         mtm,
     );
-    heading.setFrame(rect(24.0, 16.0, width - 96.0, 44.0));
+    heading.setFrame(rect(24.0, 16.0, width - 152.0, 44.0));
     heading.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
     view.addSubview(&heading);
+
+    let share = UIButton::buttonWithConfiguration_primaryAction(
+        &glass_configuration(symbol("square.and.arrow.up", BUTTON_SYMBOL).as_deref(), mtm),
+        Some(&action(|| emit(Event::Share), mtm)),
+    );
+    highlights::accessibility_label(&share, "Share");
+    share.setFrame(rect(width - 116.0, 16.0, 44.0, 44.0));
+    share.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
+    view.addSubview(&share);
 
     let sun =
         UIImageView::initWithImage(UIImageView::alloc(mtm), symbol("sun.max", 20.0).as_deref());
@@ -820,24 +1126,30 @@ pub(crate) fn open_settings(scrolling: bool, direction: Option<PageDirection>) -
     );
     view.addSubview(&scroll);
 
+    let direction_text = label(
+        &tr("Page Direction"),
+        16.0,
+        unsafe { UIFontWeightRegular },
+        &UIColor::labelColor(),
+        mtm,
+    );
+    direction_text.setFrame(rect(24.0, 160.0, width - 190.0, 44.0));
+    direction_text.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+    direction_text.setIsAccessibilityElement(false, mtm);
+    view.addSubview(&direction_text);
     let direction_button_config = UIButtonConfiguration::plainButtonConfiguration(mtm);
-    direction_button_config.setTitle(Some(&NSString::from_str(&tr("Page Direction"))));
-    direction_button_config.setBaseForegroundColor(Some(&UIColor::labelColor()));
+    direction_button_config.setBaseForegroundColor(Some(&UIColor::secondaryLabelColor()));
     let direction_button =
         UIButton::buttonWithConfiguration_primaryAction(&direction_button_config, None);
-    direction_button.setMenu(Some(&direction_menu(direction, mtm)));
+    highlights::accessibility_label(&direction_button, "Page Direction");
     direction_button.setShowsMenuAsPrimaryAction(true);
-    let fitted = direction_button.sizeThatFits(CGSize::new(width - 96.0, 44.0));
-    direction_button.setFrame(rect(12.0, 160.0, fitted.width, 44.0));
+    direction_button.setChangesSelectionAsPrimaryAction(true);
+    direction_button.setMenu(Some(&direction_menu(direction, mtm)));
+    direction_button
+        .setContentHorizontalAlignment(objc2_ui_kit::UIControlContentHorizontalAlignment::Trailing);
+    direction_button.setFrame(rect(12.0, 160.0, width - 24.0, 44.0));
+    direction_button.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
     view.addSubview(&direction_button);
-    let share = UIButton::buttonWithConfiguration_primaryAction(
-        &glass_configuration(symbol("square.and.arrow.up", BUTTON_SYMBOL).as_deref(), mtm),
-        Some(&action(|| emit(Event::Share), mtm)),
-    );
-    highlights::accessibility_label(&share, "Share");
-    share.setFrame(rect(width - 64.0, 160.0, 44.0, 44.0));
-    share.setAutoresizingMask(UIViewAutoresizing::FlexibleLeftMargin);
-    view.addSubview(&share);
     if let Some(sheet) = controller.sheetPresentationController() {
         let detent_height = RcBlock::new(move |_| height);
         let detent = UISheetPresentationControllerDetent::customDetentWithIdentifier_resolver(

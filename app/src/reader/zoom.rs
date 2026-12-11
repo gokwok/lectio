@@ -1,14 +1,12 @@
 use std::time::{Duration, Instant};
 
-use gpui::{AsyncApp, Context, Point, TouchDragEvent, TouchPhase, WeakEntity, Window, point};
+use gpui::{Context, Point, TouchDragEvent, TouchPhase, point};
 use lectio_core::typeset::Rect;
-use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_ui_kit::{UIGestureRecognizerState, UIPinchGestureRecognizer, UIView};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{LONG_PRESS, Overlay, Paint, Position, Reader, TOUCH_SLOP};
+use super::{
+    CONTENT_BOTTOM, CONTENT_TOP, LONG_PRESS, Overlay, Paint, Position, Reader, TOUCH_SLOP,
+};
+use crate::native::comic::PinchGesture;
 
 const MAX_ZOOM: f32 = 4.0;
 const SETTLE_DURATION: Duration = Duration::from_millis(200);
@@ -66,56 +64,7 @@ struct Settle {
     since: Instant,
 }
 
-struct PinchHandler {
-    reader: WeakEntity<Reader>,
-    cx: AsyncApp,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "LectioComicPinchTarget"]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = PinchHandler]
-    struct PinchTarget;
-
-    unsafe impl NSObjectProtocol for PinchTarget {}
-
-    impl PinchTarget {
-        #[unsafe(method(pinched:))]
-        fn pinched(&self, gesture: &UIPinchGestureRecognizer) {
-            let state = gesture.state();
-            let center = gesture.locationInView(gesture.view().as_deref());
-            let center = point(center.x as f32, center.y as f32);
-            let factor = gesture.scale() as f32;
-            let reader = self.ivars().reader.clone();
-            let mut cx = self.ivars().cx.clone();
-            cx.foreground_executor()
-                .clone()
-                .spawn(async move {
-                    let _ = reader.update(&mut cx, |reader, cx| {
-                        reader.pinch_comic(state, center, factor, cx);
-                    });
-                })
-                .detach();
-        }
-    }
-);
-
-struct Binding {
-    recognizer: Retained<UIPinchGestureRecognizer>,
-    _target: Retained<PinchTarget>,
-}
-
-impl Drop for Binding {
-    fn drop(&mut self) {
-        if let Some(view) = self.recognizer.view() {
-            view.removeGestureRecognizer(&self.recognizer);
-        }
-    }
-}
-
 pub(super) struct ComicZoom {
-    binding: Option<Binding>,
     frame: Option<Frame>,
     pinch: Option<Pinch>,
     pan: Option<Pan>,
@@ -125,7 +74,6 @@ pub(super) struct ComicZoom {
 impl ComicZoom {
     pub(super) fn new() -> Self {
         Self {
-            binding: None,
             frame: None,
             pinch: None,
             pan: None,
@@ -142,50 +90,6 @@ impl ComicZoom {
 }
 
 impl Reader {
-    pub(super) fn bind_comic_pinch(&mut self, window: &Window, cx: &Context<Self>) {
-        let enabled = self.comic_page()
-            && !self.scrolling
-            && !self.overlay.is_sheet()
-            && self.scrub_page.is_none()
-            && !self.curl_in_flight();
-        if !enabled {
-            self.comic_zoom.binding = None;
-            self.comic_zoom.clear();
-            return;
-        }
-        if self.comic_zoom.binding.is_some() {
-            return;
-        }
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::UiKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        // GPUI's UIKit window handle points to the Metal view.
-        let view = unsafe { &*handle.ui_view.as_ptr().cast::<UIView>() };
-        let target = PinchTarget::alloc(mtm).set_ivars(PinchHandler {
-            reader: cx.weak_entity(),
-            cx: cx.to_async(),
-        });
-        let target: Retained<PinchTarget> = unsafe { msg_send![super(target), init] };
-        let recognizer = unsafe {
-            UIPinchGestureRecognizer::initWithTarget_action(
-                UIPinchGestureRecognizer::alloc(mtm),
-                Some(&target),
-                Some(sel!(pinched:)),
-            )
-        };
-        view.addGestureRecognizer(&recognizer);
-        self.comic_zoom.binding = Some(Binding {
-            recognizer,
-            _target: target,
-        });
-    }
-
     fn comic_art(&self, at: Position) -> Option<(&str, Rect)> {
         let page = self.page(at)?;
         let [image] = page.images.as_slice() else {
@@ -214,6 +118,16 @@ impl Reader {
     }
 
     fn bounded_detail(&self, mut detail: Detail) -> Detail {
+        if self.scrolling {
+            // 滚动时整段可见内容一起缩放，不移动书中的阅读位置。
+            let extra = detail.scale - 1.0;
+            detail.offset.x = detail.offset.x.clamp(-self.page_width * extra, 0.0);
+            detail.offset.y = detail.offset.y.clamp(
+                -(self.page_height - CONTENT_BOTTOM).max(CONTENT_TOP) * extra,
+                -CONTENT_TOP * extra,
+            );
+            return detail;
+        }
         let Some(fit) = self.comic_detail_bounds() else {
             return Detail::FIT;
         };
@@ -241,7 +155,7 @@ impl Reader {
             overview.focused = overview.leaves[usize::from(center.x >= self.page_width * 0.5)];
             return Some(overview);
         }
-        if self.spread {
+        if self.scrolling || self.spread {
             return None;
         }
         let spread = self.comic_spreads.at(self.at)?;
@@ -304,48 +218,42 @@ impl Reader {
         self.set_overlay(Overlay::None);
     }
 
-    fn pinch_comic(
-        &mut self,
-        state: UIGestureRecognizerState,
-        center: Point<f32>,
-        factor: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if state == UIGestureRecognizerState::Began {
-            if self.comic_zoom.binding.is_none()
-                || self.comic_zoom.settle.is_some()
-                || self.overlay.is_sheet()
-            {
-                return;
+    pub(super) fn pinch_comic(&mut self, gesture: PinchGesture) {
+        match gesture {
+            PinchGesture::Started(center) => {
+                if !self.comic_page() || self.overlay.is_sheet() || self.curl_in_flight() {
+                    return;
+                }
+                self.waiting.clear();
+                self.clear_queued_curls();
+                self.scroll.velocity = 0.0;
+                self.scrub_page = None;
+                let original = self.comic_zoom.frame;
+                self.replace_comic_frame(original);
+                let Some((href, _)) = self.comic_art(self.at) else {
+                    return;
+                };
+                if self.page_images.get(href).is_none() {
+                    return;
+                }
+                crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
+                let overview = self.overview(center);
+                self.comic_zoom.pinch = Some(Pinch {
+                    original,
+                    center,
+                    overview,
+                });
             }
-            let Some((href, _)) = self.comic_art(self.at) else {
-                return;
-            };
-            if self.page_images.get(href).is_none() {
-                return;
-            }
-            crate::tabs::emit(crate::shell::ShellEvent::ReadingActivity);
-            let original = self.comic_zoom.frame;
-            let overview = self.overview(center);
-            self.replace_comic_frame(original);
-            self.comic_zoom.pinch = Some(Pinch {
-                original,
-                center,
-                overview,
-            });
-        }
-        let Some(pinch) = &self.comic_zoom.pinch else {
-            return;
-        };
-        match state {
-            UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
+            PinchGesture::Moved { center, factor } => {
+                let Some(pinch) = &self.comic_zoom.pinch else {
+                    return;
+                };
                 let start = match pinch.original {
                     Some(Frame::Overview(_)) => {
                         if let Some(mut overview) = pinch.overview {
                             overview.amount = (1.0 - (factor - 1.0) * 1.5).clamp(0.0, 1.0);
                             self.comic_zoom.frame = Some(Frame::Overview(overview));
                         }
-                        cx.notify();
                         return;
                     }
                     Some(Frame::Detail(detail)) => detail,
@@ -363,9 +271,11 @@ impl Reader {
                     })
                 };
             }
-            UIGestureRecognizerState::Ended => {
+            PinchGesture::Ended => {
+                let Some(pinch) = self.comic_zoom.pinch.take() else {
+                    return;
+                };
                 let zoomed_out = matches!(pinch.original, Some(Frame::Overview(_)));
-                self.comic_zoom.pinch = None;
                 match self.comic_zoom.frame {
                     Some(Frame::Overview(overview)) => {
                         let fit = if zoomed_out {
@@ -387,13 +297,12 @@ impl Reader {
                     _ => {}
                 }
             }
-            UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
-                self.comic_zoom.frame = pinch.original;
-                self.comic_zoom.pinch = None;
+            PinchGesture::Cancelled => {
+                if let Some(pinch) = self.comic_zoom.pinch.take() {
+                    self.comic_zoom.frame = pinch.original;
+                }
             }
-            _ => return,
         }
-        cx.notify();
     }
 
     fn settle_comic_frame(&mut self, from: Frame, to: Frame) {
@@ -485,7 +394,8 @@ impl Reader {
             TouchPhase::Ended => {
                 if let Some(pan) = self.comic_zoom.pan.take().filter(|pan| !pan.moved) {
                     if matches!(frame, Frame::Detail(_)) && pan.since.elapsed() >= LONG_PRESS {
-                        self.zoom_comic_at(self.at);
+                        self.settle_comic_frame(frame, Frame::Detail(Detail::FIT));
+                        self.set_overlay(Overlay::None);
                         cx.notify();
                         return true;
                     }
@@ -526,45 +436,25 @@ impl Reader {
         true
     }
 
-    pub(super) fn zoom_comic_at(&mut self, at: Position) -> bool {
-        let (_, mut rect) = match self.comic_art(at) {
-            Some((href, rect))
-                if self.comic_page() && !self.scrolling && self.page_images.get(href).is_some() =>
-            {
-                (href, rect)
-            }
-            _ => return false,
-        };
-        if let Some((_, dx)) = self.leaves(self.at).find(|(leaf, _)| *leaf == at) {
-            rect.x += dx;
-        } else {
-            return false;
-        }
-        let old = self.comic_zoom.frame;
-        self.replace_comic_frame(old);
+    pub(super) fn zoom_comic_at(&mut self, focus: Point<f32>) {
+        self.replace_comic_frame(None);
         let scale = 2.5;
-        let offset = point(
-            self.page_width * 0.5 - (rect.x + rect.width * 0.5) * scale,
-            self.page_height * 0.5 - (rect.y + rect.height * 0.5) * scale,
-        );
+        let offset = point(self.page_width * 0.5, self.page_height * 0.5) - focus * scale;
         let detail = self.bounded_detail(Detail { scale, offset });
-        let (from, to) = match old {
-            Some(Frame::Detail(detail)) => (Frame::Detail(detail), Frame::Detail(Detail::FIT)),
-            Some(Frame::Overview(overview)) => (
-                Frame::Overview(overview),
-                Frame::Overview(Overview {
-                    amount: 0.0,
-                    focused: at,
-                    ..overview
-                }),
-            ),
-            None => (Frame::Detail(Detail::FIT), Frame::Detail(detail)),
-        };
-        self.settle_comic_frame(from, to);
-        true
+        self.settle_comic_frame(Frame::Detail(Detail::FIT), Frame::Detail(detail));
+    }
+
+    pub(super) fn zoom_scroll_rect(&self, rect: Rect) -> Rect {
+        match self.comic_zoom.frame {
+            Some(Frame::Detail(detail)) => detail.rect(rect),
+            _ => rect,
+        }
     }
 
     pub(super) fn comic_zoom_paint(&self) -> Option<Vec<Paint>> {
+        if self.scrolling {
+            return None;
+        }
         let image = |at, rect| {
             let (href, _) = self.comic_art(at)?;
             let image = self.page_images.get(href)?;
@@ -591,7 +481,10 @@ impl Reader {
         if self.comic_zoom.pinch.is_none()
             && self.comic_zoom.settle.is_none()
             && let Some(Frame::Detail(detail)) = self.comic_zoom.frame
-            && self.leaves(self.at).any(|(leaf, _)| leaf == at)
+            && self
+                .visible_pages()
+                .into_iter()
+                .any(|(leaf, _, _)| leaf == at)
         {
             return detail.scale;
         }
