@@ -5,10 +5,75 @@ use std::path::Path;
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageEncoder, RgbImage};
-use lectio_core::epub::Epub;
+use lectio_core::epub::{Epub, PageDirection};
 use lectio_core::flow::{BlockKind, Locator, load_chapter};
-use lectio_core::library::{Library, ReadingPosition, Sort};
+use lectio_core::library::{Library, ReadingPosition, Sort, StoreEdition};
+use lectio_core::store;
 use lectio_core::typeset::{ImagePageLayout, Page, Rect, layout_image_pages};
+
+#[test]
+fn download_a_fixed_layout_kindle_comic_and_resume_after_redownload() -> anyhow::Result<()> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let directory = tempfile::tempdir()?;
+    let library = Library::open(&directory.path().join("library.sqlite"))?;
+    let edition = StoreEdition {
+        id: 42,
+        hash: "panels".into(),
+    };
+    // KindleGen 双格式样本含隐藏的分格放大图，第三页用 SVG 包图，末页复用第一张图。
+    let file = File::open(fixtures.join("panel-pages.mobi"))?;
+    let staged = directory.path().join("lectio-store-download");
+    std::fs::write(&staged, store::read_download(file, None, |_| {})?)?;
+    let id = library.import_store(&staged, 100, &edition)?;
+    let record = library.books(Sort::Recent, None)?.remove(0);
+    assert_eq!(record.title, "Panel Pages");
+    assert_eq!(record.store_edition.as_ref(), Some(&edition));
+    let path = record.file.unwrap();
+    let mut book = Epub::open(&path)?;
+    assert_eq!(book.page_direction, PageDirection::Rtl);
+    assert_eq!(book.spine.len(), 4);
+    assert_eq!(book.toc.len(), 4);
+    let originals = [
+        "lantern-keeper",
+        "small-hours",
+        "notes-on-rain",
+        "lantern-keeper",
+    ];
+    for (i, original) in originals.into_iter().enumerate() {
+        assert_eq!(book.toc[i].href, book.spine[i].href);
+        let blocks = load_chapter(&mut book, i)?;
+        let [block] = blocks.as_slice() else {
+            panic!("expected one visible image on page {i}");
+        };
+        let BlockKind::Image {
+            href,
+            caption: None,
+            ..
+        } = &block.kind
+        else {
+            panic!("expected an image page");
+        };
+        let mut source = Epub::open(&fixtures.join(format!("{original}.epub")))?;
+        let expected = source.read(&source.cover_image.clone().unwrap())?;
+        let image = book.read(href)?;
+        assert!(image.starts_with(&expected));
+        if i == 0 {
+            assert_eq!(image, std::fs::read(record.cover.as_ref().unwrap())?);
+        }
+    }
+    drop(book);
+    let place = Locator {
+        spine_index: 2,
+        char_offset: 0,
+    };
+    library.open_book(&id, &record.title, 101)?;
+    library.save_progress(&id, place, Some(0.5), None)?;
+    library.remove_downloads(std::slice::from_ref(&id))?;
+    assert!(!path.exists());
+    assert_eq!(library.import_store(&staged, 102, &edition)?, id);
+    assert_eq!(library.open_book(&id, &record.title, 103)?, place);
+    Ok(())
+}
 
 #[test]
 fn image_books_keep_their_page_order_and_reopen_after_resize() {

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{Read, Write as _};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -137,6 +138,7 @@ struct Header<'a> {
     encoding: usize,
     text_len: usize,
     text_records: usize,
+    flows: Vec<Range<usize>>,
     exth: BTreeMap<usize, &'a [u8]>,
 }
 
@@ -180,15 +182,41 @@ impl<'a> Header<'a> {
         {
             bail!(DrmProtected);
         }
-        Ok(Self {
+        let mut header = Self {
             record,
             start,
             version: u32_at(record, 0x24)?,
             encoding: u32_at(record, 0x1c)?,
             text_len: u32_at(record, 4)?,
             text_records: u16_at(record, 8)?,
+            flows: Vec::new(),
             exth,
-        })
+        };
+        if header.version == 8
+            && let Some(fdst) = header.index(0xc0).and_then(|index| pdb.record(index).ok())
+            && fdst.starts_with(b"FDST")
+        {
+            let header_len = u32_at(fdst, 4)?;
+            let count = u32_at(fdst, 8)?;
+            bytes(fdst, header_len, count * 8)?;
+            ensure!(count > 0, "Missing KF8 text flow");
+            let mut previous = 0;
+            for i in 0..count {
+                let start = u32_at(fdst, header_len + i * 8)?;
+                let end = u32_at(fdst, header_len + i * 8 + 4)?;
+                ensure!(start == previous && start <= end, "Invalid KF8 flow range");
+                header.flows.push(start..end);
+                previous = end;
+            }
+            // KindleGen 的 PalmDOC 长度可能只含正文，后续 CSS 和 SVG 仍在同一组压缩记录中。
+            header.text_len = header.text_len.max(previous);
+        } else if header.version == 8 {
+            ensure!(
+                u32_at(record, 0xc4).unwrap_or(1) <= 1,
+                "Missing KF8 FDST record"
+            );
+        }
+        Ok(header)
     }
 
     fn index(&self, offset: usize) -> Option<usize> {
@@ -588,6 +616,7 @@ struct Markup<'a> {
     anchors: BTreeMap<Target, String>,
     flows: Vec<Option<Asset<'a>>>,
     images: Vec<Option<Asset<'a>>>,
+    fixed_layout: bool,
 }
 
 static PAGEBREAK: LazyLock<Regex> = LazyLock::new(|| {
@@ -681,31 +710,17 @@ fn legacy_parts(text: &[u8]) -> Vec<Part> {
     parts
 }
 
-// https://wiki.mobileread.com/wiki/KF8 and KindleUnpack's reconstruction notes describe FDST and SKEL/FRAG.
+// https://wiki.mobileread.com/wiki/KF8 and KindleUnpack's reconstruction notes describe SKEL/FRAG.
 fn kf8_parts<'a>(pdb: &Pdb<'_>, header: &Header<'_>, text: &'a [u8]) -> Result<Content<'a>> {
-    let mut flows = vec![text];
-    if let Some(record) = header.index(0xc0).and_then(|index| pdb.record(index).ok())
-        && record.starts_with(b"FDST")
-    {
-        let header_len = u32_at(record, 4)?;
-        let count = u32_at(record, 8)?;
-        bytes(record, header_len, count * 8)?;
-        flows.clear();
-        let mut previous = 0;
-        for i in 0..count {
-            let start = u32_at(record, header_len + i * 8)?;
-            let end = u32_at(record, header_len + i * 8 + 4)?;
-            ensure!(start == previous, "Non-contiguous KF8 flows");
-            flows.push(text.get(start..end).context("Invalid KF8 flow range")?);
-            previous = end;
-        }
-    } else {
-        ensure!(
-            u32_at(header.record, 0xc4).unwrap_or(1) <= 1,
-            "Missing KF8 FDST record"
-        );
+    let mut flows: Vec<_> = header
+        .flows
+        .iter()
+        .map(|range| &text[range.clone()])
+        .collect();
+    if flows.is_empty() {
+        flows.push(text);
     }
-    let body = *flows.first().context("Missing KF8 text flow")?;
+    let body = flows[0];
     let Some(skel) = header.index(0xfc) else {
         ensure!(header.index(0xf8).is_none(), "Missing KF8 skeleton index");
         return Ok(Content {
@@ -1014,6 +1029,24 @@ impl Markup<'_> {
     ) -> Result<()> {
         ensure!(depth < 256, "Kindle markup is nested too deeply");
         let tag = element.value().name();
+        // KindleGen 把分格放大用的副本和隐藏占位符留在页面里。保留目录锚点，避免再排出一页。
+        if self.fixed_layout
+            && (element.attr("data-amznremoved-m8") == Some("true")
+                || element.attr("style").is_some_and(|style| {
+                    style
+                        .split(';')
+                        .filter_map(|s| s.split_once(':'))
+                        .any(|(name, value)| {
+                            name.trim().eq_ignore_ascii_case("display")
+                                && value.trim().eq_ignore_ascii_case("none")
+                        })
+                }))
+        {
+            if let Some(marker) = element.attr("data-lectio-position") {
+                write!(out, "<span id=\"{}\"/>", escape(marker))?;
+            }
+            return Ok(());
+        }
         if matches!(
             tag,
             "script"
@@ -1053,7 +1086,13 @@ impl Markup<'_> {
                 .and_then(|index| self.resource("embed", index))
                 .map(str::to_owned)
                 .or_else(|| {
-                    let value = element.attr("src").or_else(|| element.attr("href"))?;
+                    // SVG 的 xlink:href 带命名空间，attr("href") 只匹配无命名空间的属性。
+                    let value = element.attr("src").or_else(|| {
+                        element
+                            .value()
+                            .attrs()
+                            .find_map(|(name, value)| (name == "href").then_some(value))
+                    })?;
                     let src = self.rewrite_resources(value);
                     self.images
                         .iter()
@@ -1204,12 +1243,10 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
         header.version
     );
     let kf8 = header.version == 8;
-    ensure!(
-        !header
-            .string(122)
-            .is_some_and(|flag| flag.eq_ignore_ascii_case("true")),
-        "Fixed-layout Kindle books aren't supported"
-    );
+    let fixed_layout = header
+        .string(122)
+        .or_else(|| legacy.string(122))
+        .is_some_and(|flag| flag.eq_ignore_ascii_case("true"));
     let text = header.text(&pdb)?;
     ensure!(
         !text.starts_with(b"%MOP"),
@@ -1296,6 +1333,7 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
         anchors,
         images,
         flows: Vec::new(),
+        fixed_layout,
     };
     for (i, flow) in flows.into_iter().enumerate() {
         let data = decode(flow, header.encoding);
@@ -1352,10 +1390,8 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
     let mut zip = zip::ZipWriter::new(File::create(destination)?);
     let compressed =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    zip.start_file(
-        "mimetype",
-        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-    )?;
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("mimetype", stored)?;
     zip.write_all(b"application/epub+zip")?;
     zip.start_file("META-INF/container.xml", compressed)?;
     zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1367,7 +1403,7 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
     );
     for (i, asset) in markup.images.iter().enumerate() {
         let Some(asset) = asset else { continue };
-        zip.start_file(&asset.path, compressed)?;
+        zip.start_file(&asset.path, if fixed_layout { stored } else { compressed })?;
         zip.write_all(&asset.data)?;
         let property = if cover == Some(i) {
             r#" properties="cover-image""#
@@ -1396,6 +1432,7 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
     }
 
     let mut spine = String::new();
+    let mut has_page_image = false;
     let mut headings = Vec::new();
     let mut inline_contents = Vec::new();
     let mut guide = None;
@@ -1441,6 +1478,9 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
             }
         }
         xhtml.push_str("</html>");
+        if fixed_layout && !has_page_image {
+            has_page_image = xhtml.contains("<img ") || xhtml.contains("<image ");
+        }
         let properties = if xhtml.contains("<svg ") {
             r#" properties="svg""#
         } else {
@@ -1455,6 +1495,10 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
         write!(spine, r#"<itemref idref="part-{i}"/>"#)?;
         headings.extend(part_headings);
     }
+    ensure!(
+        !fixed_layout || has_page_image,
+        "Fixed-layout Kindle book has no readable page images"
+    );
     if toc.is_empty() {
         toc = if inline_contents.is_empty() {
             headings
@@ -1509,6 +1553,16 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
         format!("<dc:creator>{}</dc:creator>", escape(name))
     });
     let lang = escape(&language);
+    let direction = if fixed_layout
+        && header
+            .string(527)
+            .or_else(|| legacy.string(527))
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("rtl"))
+    {
+        r#" page-progression-direction="rtl""#
+    } else {
+        ""
+    };
     zip.start_file("book.opf", compressed)?;
     write!(
         zip,
@@ -1517,7 +1571,7 @@ pub(crate) fn convert(source: &Path, destination: &Path, id: &str) -> Result<()>
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="identifier">urn:sha256:{id}</dc:identifier>
 <dc:title>{title_xml}</dc:title>{creator}<dc:language>{lang}</dc:language>
 <meta property="dcterms:modified">1970-01-01T00:00:00Z</meta></metadata>
-<manifest>{manifest}</manifest><spine>{spine}</spine></package>"#
+<manifest>{manifest}</manifest><spine{direction}>{spine}</spine></package>"#
     )?;
     zip.finish()?;
     Ok(())

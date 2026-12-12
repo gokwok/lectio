@@ -456,15 +456,8 @@ impl Shell {
                 edition,
                 filename,
             } => {
-                if pdf::is_pdf_path(path.as_ref()) {
-                    self.import_store_pdf(path, edition, filename, cx);
-                    return;
-                }
-                let result = self
-                    .library
-                    .import_store(path.as_ref(), unix_now(), &edition);
-                crate::tabs::store_download_finished(&edition, &result);
-                result.map(|_| ())
+                self.import_download(path, edition, filename, cx);
+                return;
             }
             ShellEvent::SetView(view) => {
                 self.state.view = view;
@@ -708,7 +701,7 @@ impl Shell {
     }
 
     #[cfg(target_os = "ios")]
-    fn import_store_pdf(
+    fn import_download(
         &self,
         path: Rc<tempfile::TempPath>,
         edition: StoreEdition,
@@ -719,7 +712,13 @@ impl Shell {
         let library_path = self.library_path.clone();
         let task = cx.background_spawn({
             let edition = edition.clone();
-            async move { import_pdf(&library_path, &source, filename.as_deref(), Some(&edition)) }
+            async move {
+                if pdf::is_pdf_path(&source) {
+                    import_pdf(&library_path, &source, filename.as_deref(), Some(&edition))
+                } else {
+                    Library::open(&library_path)?.import_store(&source, unix_now(), &edition)
+                }
+            }
         });
         cx.spawn(async move |shell, cx| {
             let result = task.await;
