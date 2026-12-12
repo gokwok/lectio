@@ -28,16 +28,18 @@ use objc2_foundation::{
 use rand::seq::SliceRandom;
 use url::Url;
 
+use crate::appearance::RadioStyle;
 use crate::localization::{tr, tr_numbers};
 use crate::shell::{Shell, ShellEvent};
 use crate::tabs;
 
+mod tuner;
 mod websdr;
 
 #[derive(Clone, Debug)]
 pub enum Event {
     Select(&'static Station),
-    /// CD机页点开的台：和 Select 一样开播，只是不弹播放页。
+    /// CD 机和收音机直接开播，不弹播放页。
     Play(&'static Station),
     ShowPlayer,
     Toggle,
@@ -45,6 +47,8 @@ pub enum Event {
     Close,
     MotionChanged,
     StyleChanged,
+    Approach(Option<&'static Station>),
+    Prepared(&'static Station, Vec<Url>),
     ItemEnded {
         item: u64,
         finished: bool,
@@ -75,8 +79,23 @@ pub struct Snapshot {
     pub title: Option<String>,
 }
 
+fn is_playlist(url: &Url) -> bool {
+    url.path().ends_with(".m3u8") || url.path().ends_with("/hls")
+}
+
+struct Standby {
+    station: &'static Station,
+    urls: Vec<Url>,
+    stream: Option<tuner::Stream>,
+    _expiry: Task<()>,
+}
+
 pub struct Radio {
+    standby: Option<Standby>,
+    stream: Option<tuner::Stream>,
+    stream_frames: isize,
     player: Retained<AVPlayer>,
+    sound: Arc<tuner::Sound>,
     snapshot: Option<Snapshot>,
     selection: u64,
     item: u64,
@@ -101,6 +120,10 @@ impl Radio {
     pub fn new(mtm: MainThreadMarker) -> Self {
         let player = unsafe { AVPlayer::new(mtm) };
         Self {
+            standby: None,
+            stream: None,
+            stream_frames: 0,
+            sound: Arc::new(tuner::Sound::new(&player)),
             player,
             snapshot: None,
             selection: 0,
@@ -133,6 +156,21 @@ impl Radio {
                 Some(snapshot) if snapshot.station == station => self.set_playing(true, cx),
                 _ => self.select(station, cx),
             },
+            Event::Approach(station) => self.approach(station, cx),
+            Event::Prepared(station, urls) => {
+                let Some(standby) = self.standby.as_mut().filter(|s| s.station == station) else {
+                    return;
+                };
+                let Some(url) = urls.first() else { return };
+                if url.scheme() != "https" || is_playlist(url) {
+                    return;
+                }
+                let Some(address) = NSURL::URLWithString(&NSString::from_str(url.as_str())) else {
+                    return;
+                };
+                standby.stream = Some(tuner::Stream::new(&self.sound, &address));
+                standby.urls = urls;
+            }
             Event::Toggle => {
                 if let Some(snapshot) = &self.snapshot {
                     self.set_playing(!snapshot.wants_play, cx);
@@ -150,6 +188,40 @@ impl Radio {
             }
             _ => {}
         }
+    }
+
+    fn approach(&mut self, station: Option<&'static Station>, cx: &mut Context<Shell>) {
+        let Some(station) = station else {
+            self.standby = None;
+            return;
+        };
+        if self.dubbing
+            || !matches!(station.source, Source::Stream(_))
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| !s.wants_play || s.station == station)
+            || self.standby.as_ref().is_some_and(|s| s.station == station)
+        {
+            return;
+        }
+        let expiry = cx.spawn(async move |_, cx| {
+            let urls = cx
+                .background_executor()
+                .spawn(async move { radio::resolve(station.source) })
+                .await;
+            if let Ok(urls) = urls {
+                emit(Event::Prepared(station, urls));
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            emit(Event::Approach(None));
+        });
+        self.standby = Some(Standby {
+            station,
+            urls: Vec::new(),
+            stream: None,
+            _expiry: expiry,
+        });
     }
 
     fn select(&mut self, station: &'static Station, cx: &mut Context<Shell>) {
@@ -171,7 +243,15 @@ impl Radio {
         self.seconds = 0.0;
         self.broadcast = None;
         self.loading = matches!(station.source, Source::Stream(_) | Source::Archive(_));
-        if self.loading {
+        if let Some(slot) = self
+            .standby
+            .as_ref()
+            .filter(|s| s.station == station && s.stream.is_some())
+        {
+            let urls = slot.urls.clone();
+            self.resolved(self.selection, Ok(urls));
+        } else if self.loading {
+            self.standby = None;
             let selection = self.selection;
             let work = cx
                 .background_executor()
@@ -182,6 +262,7 @@ impl Radio {
             })
             .detach();
         } else {
+            self.standby = None;
             self.apply_playback();
         }
         self.start_clock(cx);
@@ -227,6 +308,7 @@ impl Radio {
 
     /// 长按迷你条选「关闭音频播放器」：停播、忘掉这个台，锁屏卡片和迷你条一起收掉。
     fn close(&mut self) {
+        self.standby = None;
         self.clear_item();
         self.selection += 1;
         self.snapshot = None;
@@ -239,6 +321,8 @@ impl Radio {
     }
 
     fn clear_item(&mut self) {
+        self.stream = None;
+        self.stream_frames = 0;
         self.item += 1;
         if let Some(websdr) = &self.websdr {
             websdr.stop();
@@ -256,15 +340,33 @@ impl Radio {
     }
 
     fn next_item(&mut self) {
+        self.open_item(true);
+    }
+
+    fn open_item(&mut self, allow_stream: bool) {
         self.clear_item();
         let Some(url) = self.pending.pop_front() else {
             self.interrupt();
             return;
         };
+        let ready = self
+            .standby
+            .take()
+            .filter(|slot| {
+                self.snapshot
+                    .as_ref()
+                    .is_some_and(|s| slot.station == s.station)
+                    && slot.urls.first() == Some(&url)
+            })
+            .and_then(|slot| slot.stream);
+        let live = allow_stream
+            && !is_playlist(&url)
+            && !self.is_archive()
+            && RadioStyle::stored() == RadioStyle::Tuner;
         let mut playback_url = url.as_str().to_owned();
-        // iOS 27 的媒体 ATS 例外仍会拦住裸 IP。只转发这一条音频流，让其他请求继续使用原来的 ATS 策略。
+        // URLSession 不享受播放器的媒体 ATS 例外，AVPlayer 本身也不能直连 HTTP 裸 IP。
         if url.scheme() == "http"
-            && matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+            && (live || matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))))
         {
             let Ok((relay, local_url)) = LiveRelay::new(url.clone()) else {
                 self.interrupt();
@@ -288,6 +390,15 @@ impl Radio {
                     snapshot.station.id, self.item
                 );
             }
+        }
+        if live {
+            #[cfg(debug_assertions)]
+            if ready.is_some() {
+                eprintln!("[FM] using pre-tuned stream");
+            }
+            self.stream = Some(ready.unwrap_or_else(|| tuner::Stream::new(&self.sound, &address)));
+            self.apply_playback();
+            return;
         }
         let item = unsafe { AVPlayerItem::playerItemWithURL(&address, self.player.mtm()) };
         if let Some(snapshot) = &mut self.snapshot {
@@ -315,8 +426,24 @@ impl Radio {
                 )
             });
         }
+        self.sound.attach(&item);
         unsafe { self.player.replaceCurrentItemWithPlayerItem(Some(&item)) };
         self.apply_playback();
+    }
+
+    pub fn style_changed(&mut self) {
+        self.standby = None;
+        self.sound.style_changed();
+        if self.snapshot.as_ref().is_some_and(|s| {
+            matches!(s.station.source, Source::Stream(_)) && s.status != Status::Interrupted
+        }) && !self.loading
+            && let Some(url) = self.last_url.clone()
+            && !is_playlist(&url)
+            && self.stream.is_some() != (RadioStyle::stored() == RadioStyle::Tuner)
+        {
+            self.pending.push_front(url);
+            self.next_item();
+        }
     }
 
     fn finish_item(&mut self, finished: bool) {
@@ -335,6 +462,7 @@ impl Radio {
     }
 
     fn interrupt(&mut self) {
+        self.standby = None;
         self.clock = None;
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.status = Status::Interrupted;
@@ -392,8 +520,12 @@ impl Radio {
         }
         self.last_progress = Instant::now();
         if self.dubbing || !snapshot.wants_play {
+            self.standby = None;
             if let Some(websdr) = &self.websdr {
                 websdr.stop();
+            }
+            if self.stream.take().is_some() {
+                self.relay = None;
             }
             unsafe { self.player.pause() };
             snapshot.status = Status::Paused;
@@ -410,6 +542,18 @@ impl Radio {
             }
             let _ = session.setActive_error(true);
         }
+        if let Some(stream) = &self.stream {
+            stream.play();
+            return;
+        }
+        if matches!(snapshot.station.source, Source::Stream(_))
+            && unsafe { self.player.currentItem().is_none() }
+            && let Some(url) = self.last_url.clone()
+        {
+            self.pending.push_front(url);
+            self.next_item();
+            return;
+        }
         match snapshot.station.source {
             Source::Archive(_) | Source::Stream(_) => unsafe { self.player.play() },
             Source::WebSdr { .. } | Source::NumbersSchedule => {
@@ -418,6 +562,7 @@ impl Radio {
                 self.websdr = Some(websdr::Playback::start(
                     snapshot.station,
                     self.websdr.take(),
+                    self.sound.clone(),
                 ));
             }
         }
@@ -428,13 +573,15 @@ impl Radio {
             return;
         }
         self.clock = Some(cx.spawn(async move |shell, cx| {
+            let mut delay = 100;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(500))
+                    .timer(Duration::from_millis(delay))
                     .await;
-                if shell.update(cx, |shell, _| shell.radio_tick()).is_err() {
+                let Ok(connecting) = shell.update(cx, |shell, _| shell.radio_tick()) else {
                     break;
-                }
+                };
+                delay = if connecting { 100 } else { 500 };
             }
         }));
     }
@@ -474,6 +621,34 @@ impl Radio {
             if snapshot.status == Status::Interrupted {
                 self.interrupt();
             }
+            return;
+        }
+        if let Some(stream) = &self.stream {
+            let (frames, title) = stream.progress();
+            let now = Instant::now();
+            if frames < 0
+                || (frames == self.stream_frames
+                    && now.duration_since(self.last_progress) > Duration::from_secs(7))
+            {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[FM] native stream fallback station={} frames={frames}",
+                    snapshot.station.id
+                );
+                if let Some(url) = self.last_url.clone() {
+                    self.pending.push_front(url);
+                }
+                self.open_item(false);
+                return;
+            }
+            if frames > self.stream_frames {
+                self.stream_frames = frames;
+                self.last_progress = now;
+                snapshot.status = Status::Playing;
+            } else if now.duration_since(self.last_progress) > Duration::from_secs(1) {
+                snapshot.status = Status::Connecting;
+            }
+            snapshot.title = title;
             return;
         }
         let Some(item) = (unsafe { self.player.currentItem() }) else {

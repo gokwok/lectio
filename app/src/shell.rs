@@ -315,7 +315,8 @@ impl Shell {
                 let show = matches!(event, Event::Select(_) | Event::ShowPlayer);
                 let motion = matches!(event, Event::MotionChanged);
                 if matches!(event, Event::StyleChanged) {
-                    crate::tabs::restyle_radio(self.radio.snapshot());
+                    self.radio.style_changed();
+                    crate::tabs::restyle_radio(&self.radio);
                     return;
                 }
                 let before = self.radio.snapshot().cloned();
@@ -574,7 +575,7 @@ impl Shell {
     }
 
     #[cfg(target_os = "ios")]
-    pub(crate) fn radio_tick(&mut self) {
+    pub(crate) fn radio_tick(&mut self) -> bool {
         let before = self.radio.snapshot().cloned();
         #[cfg(debug_assertions)]
         let location = {
@@ -593,6 +594,9 @@ impl Shell {
             &location,
         );
         self.radio_updated(before.as_ref());
+        self.radio
+            .snapshot()
+            .is_some_and(|s| s.status == crate::radio::Status::Connecting)
     }
 
     #[cfg(target_os = "ios")]
@@ -1216,7 +1220,7 @@ impl Render for Shell {
                 },
             ),
             &self.shelf,
-            self.radio.snapshot(),
+            &self.radio,
         );
         #[cfg(target_os = "ios")]
         if self.foreground && !self.import_presentations.is_empty() {

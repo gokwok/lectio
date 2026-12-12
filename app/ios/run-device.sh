@@ -104,7 +104,7 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$target_dir/aarch64-apple-ios/$profile/lectio" "$app/lectio"
 cp "$root/app/ios/Info.plist" "$app/Info.plist"
-cp -R "$root/app/ios/"*.lproj "$root/app/ios/RadioCovers" "$app/"
+cp -R "$root/app/ios/"*.lproj "$root/app/ios/RadioCovers" "$root/app/ios/Receiver" "$app/"
 xcrun ibtool --minimum-deployment-target 26.0 --target-device iphone --target-device ipad \
     --compile "$app/LaunchScreen.storyboardc" "$root/app/ios/LaunchScreen.storyboard"
 xcrun actool "$root/app/ios/Lectio.icon" --compile "$app" --platform iphoneos \

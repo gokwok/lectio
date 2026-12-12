@@ -510,6 +510,7 @@
 "Stop" = "停止";
 "Radio Style" = "电台样式";
 "CD Player" = "CD机";
+"FM Receiver" = "收音机";
 "Now Playing" = "正在播放";
 "Now Playing: {0}" = "正在播放：{0}";
 "FM Motion" = "电台动效";
@@ -641,3 +642,17 @@
 "Follow Book" = "跟随图书";
 "Left to Right" = "从左向右";
 "Right to Left" = "从右向左";
+"Power" = "电源";
+"Dial light" = "刻度灯";
+"Tuning speed" = "调谐速度";
+"Automatic tuning" = "自动调谐";
+"Volume" = "音量";
+"Bass" = "低音";
+"Treble" = "高音";
+"Band" = "波段";
+"Tuning" = "调谐";
+"Station" = "电台";
+"Sleep timer" = "定时关机";
+"Antenna" = "天线";
+"On" = "开启";
+"Slow" = "慢速";

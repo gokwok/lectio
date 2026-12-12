@@ -29,11 +29,16 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub fn start(station: &'static Station, previous: Option<Self>) -> Self {
+    pub fn start(
+        station: &'static Station,
+        previous: Option<Self>,
+        sound: Arc<super::tuner::Sound>,
+    ) -> Self {
         let (send, updates) = mpsc::channel();
         let connection = Arc::new(Connection {
             stopped: AtomicBool::new(false),
             socket: Mutex::new(None),
+            sound,
         });
         let worker = Arc::clone(&connection);
         let thread = thread::spawn(move || {
@@ -72,6 +77,7 @@ impl Playback {
 struct Connection {
     stopped: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
+    sound: Arc<super::tuner::Sound>,
 }
 
 impl Connection {
@@ -247,7 +253,7 @@ impl Connection {
                         let _ = send.send(Update::Status(Status::Connecting));
                     }
                     if output.is_none() {
-                        output = Some(AudioOutput::new(rate)?);
+                        output = Some(AudioOutput::new(rate, self.sound.clone())?);
                     }
                     output.as_mut().unwrap().schedule(&samples)
                 })?;
@@ -268,13 +274,15 @@ struct AudioOutput {
     node: Retained<AVAudioPlayerNode>,
     format: Retained<AVAudioFormat>,
     rate: u16,
+    tone: [f32; 4],
+    sound: Arc<super::tuner::Sound>,
     scheduled: u64,
     rendered: u64,
     playing: bool,
 }
 
 impl AudioOutput {
-    fn new(rate: u16) -> Result<Self> {
+    fn new(rate: u16, sound: Arc<super::tuner::Sound>) -> Result<Self> {
         unsafe {
             let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
@@ -295,6 +303,8 @@ impl AudioOutput {
                 format,
                 rate,
                 scheduled: 0,
+                tone: [0.0; 4],
+                sound,
                 rendered: 0,
                 playing: false,
             })
@@ -317,6 +327,7 @@ impl AudioOutput {
             for (output, &sample) in channel.iter_mut().zip(pcm) {
                 *output = f32::from(sample) / 32768.0;
             }
+            self.sound.filter(channel, self.rate, &mut self.tone);
             self.node
                 .scheduleBuffer_completionHandler(&buffer, ptr::null_mut());
         }

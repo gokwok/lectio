@@ -122,15 +122,17 @@ impl RadioMotion {
 pub enum RadioStyle {
     Grid,
     CdPlayer,
+    Tuner,
 }
 
 impl RadioStyle {
-    pub const ALL: [Self; 2] = [Self::Grid, Self::CdPlayer];
+    pub const ALL: [Self; 3] = [Self::Grid, Self::CdPlayer, Self::Tuner];
     const KEY: &str = "LectioRadioStyle";
 
     pub fn stored() -> Self {
         match NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str(Self::KEY)) {
             1 => Self::CdPlayer,
+            2 => Self::Tuner,
             _ => Self::Grid,
         }
     }
@@ -139,6 +141,7 @@ impl RadioStyle {
         match self {
             Self::Grid => "Grid",
             Self::CdPlayer => "CD Player",
+            Self::Tuner => "FM Receiver",
         }
     }
 
@@ -146,6 +149,7 @@ impl RadioStyle {
         let value = match self {
             Self::Grid => 0,
             Self::CdPlayer => 1,
+            Self::Tuner => 2,
         };
         NSUserDefaults::standardUserDefaults()
             .setInteger_forKey(value, &NSString::from_str(Self::KEY));

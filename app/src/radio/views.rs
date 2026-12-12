@@ -937,6 +937,7 @@ pub struct Views {
     mini: RefCell<Option<MiniPlayer>>,
     sheet: RefCell<Option<Rc<NowPlaying>>>,
     discs: RefCell<Option<Retained<DiscStage>>>,
+    tuner: RefCell<Option<Retained<UIViewController>>>,
 }
 
 impl Views {
@@ -945,19 +946,25 @@ impl Views {
             mini: RefCell::new(None),
             sheet: RefCell::new(None),
             discs: RefCell::new(None),
+            tuner: RefCell::new(None),
         }
     }
 
     /// 电台标签页的根页面，按设置里的样式建。
     pub fn page(
         &self,
-        snapshot: Option<&Snapshot>,
+        playback: &super::Radio,
         mtm: MainThreadMarker,
     ) -> Retained<UIViewController> {
+        self.discs.take();
+        self.tuner.take();
+        let snapshot = playback.snapshot();
         match RadioStyle::stored() {
-            RadioStyle::Grid => {
-                self.discs.replace(None);
-                station_list(mtm)
+            RadioStyle::Grid => station_list(mtm),
+            RadioStyle::Tuner => {
+                let controller = super::tuner::page(playback, mtm);
+                self.tuner.replace(Some(controller.clone()));
+                controller
             }
             RadioStyle::CdPlayer => {
                 let stations = STATIONS.iter().collect();
@@ -968,16 +975,35 @@ impl Views {
         }
     }
 
+    pub fn is_tuner(&self) -> bool {
+        self.tuner.borrow().is_some()
+    }
+
+    pub fn accessory(&self, tabs: &UITabBarController, on_radio: bool) {
+        let hide = self.is_tuner() && on_radio;
+        let mini = self.mini.borrow();
+        let accessory = mini.as_ref().filter(|_| !hide).map(|mini| &*mini.accessory);
+        if tabs.bottomAccessory().is_some() != accessory.is_some() {
+            tabs.setBottomAccessory_animated(accessory, !on_radio);
+        }
+    }
+
     pub fn update(&self, tabs: &UITabBarController, snapshot: &Snapshot) {
+        let mut on_radio = false;
+        if let Some(controller) = self.tuner.borrow().as_ref() {
+            super::tuner::update(controller, Some(snapshot));
+            on_radio = controller.navigationController().is_some_and(|nav| {
+                unsafe { tabs.selectedViewController() }.as_deref() == Some(&**nav)
+            });
+        }
         if let Some(stage) = self.discs.borrow().as_ref() {
             stage.update(Some(snapshot));
         }
-        let mut mini = self.mini.borrow_mut();
-        let mini = mini.get_or_insert_with(|| MiniPlayer::new(tabs.mtm()));
-        mini.update(snapshot);
-        if tabs.bottomAccessory().is_none() {
-            tabs.setBottomAccessory_animated(Some(&mini.accessory), true);
-        }
+        self.mini
+            .borrow_mut()
+            .get_or_insert_with(|| MiniPlayer::new(tabs.mtm()))
+            .update(snapshot);
+        self.accessory(tabs, on_radio);
         let mut sheet = self.sheet.borrow_mut();
         if let Some(player) = sheet.as_ref() {
             if player.controller.presentingViewController().is_some() {
@@ -992,6 +1018,10 @@ impl Views {
         if let Some(stage) = self.discs.borrow().as_ref() {
             stage.update(None);
         }
+        if let Some(controller) = self.tuner.borrow().as_ref() {
+            super::tuner::update(controller, None);
+        }
+        self.mini.take();
         tabs.setBottomAccessory_animated(None, true);
         if let Some(player) = self.sheet.borrow_mut().take()
             && player.controller.presentingViewController().is_some()

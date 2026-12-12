@@ -4,6 +4,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=ios/Translate.swift");
+    println!("cargo:rerun-if-changed=ios/Tuner.swift");
+    println!("cargo:rerun-if-changed=ios/TunerAudio.swift");
+    println!("cargo:rerun-if-changed=ios/TunerStream.swift");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
         return;
     }
@@ -27,13 +30,15 @@ fn main() {
         ])
         .args(["-target", triple, "-module-name", "LectioTranslate", "-o"])
         .arg(&library)
-        .arg("ios/Translate.swift")
+        .args([
+            "ios/Translate.swift",
+            "ios/Tuner.swift",
+            "ios/TunerAudio.swift",
+            "ios/TunerStream.swift",
+        ])
         .status()
         .expect("xcrun swiftc");
-    assert!(
-        status.success(),
-        "swiftc failed to compile ios/Translate.swift"
-    );
+    assert!(status.success(), "swiftc failed to compile iOS components");
     let sdk_path = Command::new("xcrun")
         .args(["--sdk", sdk, "--show-sdk-path"])
         .output()

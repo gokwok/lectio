@@ -238,7 +238,7 @@ pub fn sync(
     reading: Option<&str>,
     landing: CoverLanding,
     shelf: &Rc<Shelf>,
-    radio: Option<&RadioSnapshot>,
+    radio: &crate::radio::Radio,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -256,7 +256,7 @@ pub fn sync(
         store.update_library(&shelf.books);
         let views = build(root, shelf, &store, radio, mtm);
         VIEWS.with(|slot| *slot.borrow_mut() = Some(views));
-        if let Some(radio) = radio {
+        if let Some(radio) = radio.snapshot() {
             update_radio(radio);
         }
     }
@@ -556,7 +556,7 @@ fn build(
     root: Retained<UIViewController>,
     shelf: &Rc<Shelf>,
     store: &Rc<Store>,
-    radio_snapshot: Option<&RadioSnapshot>,
+    playback: &crate::radio::Radio,
     mtm: MainThreadMarker,
 ) -> Views {
     let radio = Rc::new(fm::Views::new());
@@ -591,7 +591,7 @@ fn build(
             let content = match tab {
                 Tab::Home => Retained::into_super(home.clone()),
                 Tab::Library => library.controller.clone(),
-                Tab::Radio => radio.page(radio_snapshot, mtm),
+                Tab::Radio => radio.page(playback, mtm),
                 Tab::BookStore | Tab::Search => unreachable!("书店和搜索在上面已经返回"),
             };
             content.setTitle(Some(&title));
@@ -609,7 +609,10 @@ fn build(
             unsafe { navigation.setTabBarItem(Some(&item)) };
             match tab {
                 Tab::Library => library_navigation = Some(navigation.clone()),
-                Tab::Radio => radio_navigation = Some(navigation.clone()),
+                Tab::Radio => {
+                    navigation.setNavigationBarHidden_animated(radio.is_tuner(), false);
+                    radio_navigation = Some(navigation.clone());
+                }
                 _ => {}
             }
             Retained::into_super(navigation)
@@ -722,7 +725,7 @@ pub(crate) fn update_radio(snapshot: &RadioSnapshot) {
 }
 
 /// 设置里换了电台样式：电台标签页当场换成新样式的页面，下次露面时完整播一次入场。
-pub(crate) fn restyle_radio(snapshot: Option<&RadioSnapshot>) {
+pub(crate) fn restyle_radio(playback: &crate::radio::Radio) {
     let Some((navigation, radio)) = VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref()?;
@@ -730,7 +733,8 @@ pub(crate) fn restyle_radio(snapshot: Option<&RadioSnapshot>) {
     }) else {
         return;
     };
-    let content = radio.page(snapshot, navigation.mtm());
+    let content = radio.page(playback, navigation.mtm());
+    navigation.setNavigationBarHidden_animated(radio.is_tuner(), false);
     content.setTitle(Some(&NSString::from_str(&tr("FM"))));
     content
         .navigationItem()
@@ -943,6 +947,9 @@ define_class!(
         #[unsafe(method(tabBarController:didSelectViewController:))]
         fn did_select(&self, tabs: &UITabBarController, _controller: &UIViewController) {
             if let Some(&(_, _, tab)) = TABS.get(tabs.selectedIndex()) {
+                if let Some(radio) = VIEWS.with(|v| Some(v.borrow().as_ref()?.radio.clone())) {
+                    radio.accessory(tabs, tab == Tab::Radio);
+                }
                 emit(ShellEvent::SelectTab(tab));
             }
         }
